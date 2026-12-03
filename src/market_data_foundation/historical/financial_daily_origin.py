@@ -31,10 +31,19 @@ from market_data_foundation.historical.public_web_transport import (
     header_aware,
     raise_io,
 )
+from market_data_foundation.historical.treasury_archives import (
+    TREASURY_ARCHIVES as TREASURY_ARCHIVES,
+)
+from market_data_foundation.historical.treasury_archives import (
+    archive_url,
+    archive_years,
+    response_byte_limit,
+)
 
 BOARD = "https://www.federalreserve.gov/monetarypolicy/openmarket.htm"
 NYFED = "https://markets.newyorkfed.org/api/rates/"
 TREASURY = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
+TREASURY_FIELDS = {"DGS2": "BC_2YEAR", "DGS10": "BC_10YEAR", "DFII10": "TC_10YEAR"}
 DERIVED = "mdf:financial-conditions:treasury-10y-inflation-compensation:r1"
 BINDING_ID = "mdf.binding.financial-conditions.origin-dev@r1"
 APPROVED = ("DFEDTARL", "DFEDTARU", "EFFR", "SOFR", "DGS2", "DGS10", "DFII10", "T10YIE")
@@ -242,7 +251,7 @@ def policies(raw):
         raise FinancialError("financial_policy_table_invalid") from None
 
 
-def points(raw, sid, start, end, *, period="month"):
+def points(raw, sid, start, end, *, period="month", archive=None):
     selected_dates = dates(start, end)
     extra = dict(
         source_publication_at=None, source_available_at=None, binding_id=BINDING_ID
@@ -301,17 +310,51 @@ def points(raw, sid, start, end, *, period="month"):
             root = ET.fromstring(raw)
             if root.tag != "{http://www.w3.org/2005/Atom}feed":
                 raise ValueError
-            key = {"DGS2": "BC_2YEAR", "DGS10": "BC_10YEAR", "DFII10": "TC_10YEAR"}[sid]
+            key = TREASURY_FIELDS[sid]
+            seen_dates = set()
+            other_curve = "BC_" if sid == "DFII10" else "TC_"
+            if archive and any(
+                len(
+                    entry.findall(
+                        ".//{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}properties"
+                    )
+                )
+                != 1
+                for entry in root.findall("{http://www.w3.org/2005/Atom}entry")
+            ):
+                raise ValueError
             for node in root.findall(
                 ".//{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}properties"
             ):
                 row = {child.tag.split("}")[-1]: child for child in node}
                 at = (row["NEW_DATE"].text or "")[:10]
                 day(at)
-                if at[:4] != start[:4] if period == "year" else at[:7] != start[:7]:
-                    raise ValueError
-                if not start <= at <= end:
-                    continue
+                if archive:
+                    # Validate every row against the exact shared file's years.
+                    # Date-only historical entries remain legitimate field gaps.
+                    if (
+                        not archive[0] <= int(at[:4]) <= archive[1]
+                        or at in seen_dates
+                        or len(row) != len(node)
+                        or any(name.startswith(other_curve) for name in row)
+                        or any(
+                            name
+                            not in {
+                                "NEW_DATE",
+                                "Id",
+                                "DailyTreasuryRealYieldCurveRateDataId",
+                            }
+                            and not name.startswith(key[:3])
+                            for name in row
+                        )
+                    ):
+                        raise ValueError
+                    seen_dates.add(at)
+                else:
+                    if at[:4] != start[:4] if period == "year" else at[:7] != start[:7]:
+                        raise ValueError
+                    if not start <= at <= end:
+                        continue
                 # Some official historical entries have only a date/display
                 # field. An absent maturity is not zero or an explicit null;
                 # retain the other dates and describe this gap in metadata.
@@ -326,11 +369,14 @@ def points(raw, sid, start, end, *, period="month"):
                 )
                 if cell.text is None and not null:
                     raise ValueError
+                value = None if null else number(cell.text)
+                if not start <= at <= end:
+                    continue
                 records.append(
                     DailyPoint(
                         sid,
                         at,
-                        None if null else number(cell.text),
+                        value,
                         dict(extra, native_field=key),
                     )
                 )
@@ -354,9 +400,36 @@ def request_for(sid, start, end, *, period="month"):
             parameters=dict(startDate=start, endDate=end),
         )
     if sid in {"DGS2", "DGS10", "DFII10"}:
+        if start[:4] != end[:4]:
+            raise FinancialError("financial_origin_one_year_window_required")
+        curve = (
+            "par-real-yield-curve-rates" if sid == "DFII10" else "par-yield-curve-rates"
+        )
+        url = archive_url(curve, int(start[:4]))
+        if url is None:
+            raise FinancialError("financial_origin_archive_year_unavailable")
+        return dict(
+            url=url,
+            parameters={},
+        )
+    raise FinancialError("financial_origin_not_direct")
+
+
+def points_for_request(raw, sid, start, end, request):
+    """Replay the exact wire contract, including retained query-era batches."""
+    legacy = sid in TREASURY_FIELDS and request.get("url") == TREASURY
+    period = (
+        "year"
+        if sid in TREASURY_FIELDS
+        and (not legacy or "field_tdr_date_value" in request.get("parameters", {}))
+        else "month"
+    )
+    if legacy:
+        # Keep the old descriptor and month/year scope checks unchanged. Do not
+        # rewrite retained requests, bindings, metadata or their content hashes.
         if start[:4] != end[:4] if period == "year" else start[:7] != end[:7]:
             raise FinancialError("financial_origin_one_month_window_required")
-        return dict(
+        expected = dict(
             url=TREASURY,
             parameters=dict(
                 data="daily_treasury_real_yield_curve"
@@ -369,10 +442,25 @@ def request_for(sid, start, end, *, period="month"):
                 ),
             ),
         )
-    raise FinancialError("financial_origin_not_direct")
+    else:
+        expected = request_for(sid, start, end, period=period)
+    if request != expected:
+        raise FinancialError("financial_origin_batch_invalid")
+    if type(raw) is not bytes or len(raw) > response_byte_limit(request["url"]):
+        raise FinancialError("financial_origin_response_too_large")
+    return points(
+        raw,
+        sid,
+        start,
+        end,
+        period=period,
+        archive=archive_years(request["url"])
+        if sid in TREASURY_FIELDS and not legacy
+        else None,
+    )
 
 
-def metadata(sid, parsed, *, raw=None, start=None, end=None):
+def metadata(sid, parsed, *, raw=None, start=None, end=None, archive=False):
     result = dict(
         binding(sid),
         id=sid,
@@ -383,8 +471,12 @@ def metadata(sid, parsed, *, raw=None, start=None, end=None):
         response_last_observation=parsed[-1].observation_date if parsed else None,
         range_basis="response coverage only; not full provider history",
     )
+    if archive:
+        # Archive URLs do not encode the requested subwindow. Keep disjoint
+        # empty/equal-result windows distinct without changing legacy hashes.
+        result["acquisition_window"] = dict(start=start, end=end)
     if raw is not None and sid in {"DGS2", "DGS10", "DFII10"}:
-        key = {"DGS2": "BC_2YEAR", "DGS10": "BC_10YEAR", "DFII10": "TC_10YEAR"}[sid]
+        key = TREASURY_FIELDS[sid]
         absent = []
         for node in ET.fromstring(raw).findall(
             ".//{http://schemas.microsoft.com/ado/2007/08/"
@@ -415,25 +507,23 @@ def validate(batch):
         expected_request = dict(
             url=DERIVED, parameters=dict(start=batch.start, end=batch.end)
         )
+        if batch.request != expected_request:
+            raise FinancialError("financial_origin_batch_invalid")
     else:
-        period = (
-            "year"
-            if "field_tdr_date_value" in batch.request.get("parameters", {})
-            else "month"
-        )
-        parsed = points(
-            batch.raw, batch.series_id, batch.start, batch.end, period=period
-        )
-        expected_request = request_for(
-            batch.series_id, batch.start, batch.end, period=period
+        parsed = points_for_request(
+            batch.raw, batch.series_id, batch.start, batch.end, batch.request
         )
     expected_meta = metadata(
-        batch.series_id, parsed, raw=batch.raw, start=batch.start, end=batch.end
+        batch.series_id,
+        parsed,
+        raw=batch.raw,
+        start=batch.start,
+        end=batch.end,
+        archive=batch.series_id in TREASURY_FIELDS and batch.request["url"] != TREASURY,
     )
     if (
         not binding(batch.series_id)["storage_permitted"]
         or batch.origin != binding(batch.series_id)["origin"]
-        or batch.request != expected_request
         or batch.points != parsed
         or batch.metadata != expected_meta
         or batch.metadata_raw != canonical(expected_meta).encode()
@@ -462,6 +552,7 @@ def direct_transport(request, *, on_headers=None):
             response = fetch_public(
                 url,
                 "board" if u.hostname == "www.federalreserve.gov" else "treasury",
+                max_bytes=response_byte_limit(url),
                 timeout=30,
                 accept="text/html"
                 if u.hostname == "www.federalreserve.gov"
@@ -550,6 +641,7 @@ class OriginSource(DailyFredSource):
         if not spec["storage_permitted"]:
             raise FinancialError(spec["classification"])
         req = request_for(sid, start, end, period=period)
+        self._max_response_bytes = response_byte_limit(req["url"])
         key = canonical(req)
         if key not in self.cache:
             from types import SimpleNamespace
@@ -557,10 +649,20 @@ class OriginSource(DailyFredSource):
             self._control = self.controls[urlsplit(req["url"]).hostname]
             # _read retains validated HTTP bytes before semantic parsing; unlike
             # FRED, original publishers also return HTML/XML, not only JSON.
-            self.cache[key] = self._read(SimpleNamespace(**req))
-        raw, at, attempts = self.cache[key]
-        parsed = points(raw, sid, start, end, period=period)
-        meta = metadata(sid, parsed, raw=raw, start=start, end=end)
+            captured = self._read(SimpleNamespace(**req))
+        else:
+            captured = self.cache[key]
+        raw, at, attempts = captured
+        try:
+            parsed = points_for_request(raw, sid, start, end, req)
+        except FinancialError:
+            self.cache.pop(key, None)
+            raise
+        # A malformed HTTP-200 response must not poison later explicit retries.
+        self.cache[key] = captured
+        meta = metadata(
+            sid, parsed, raw=raw, start=start, end=end, archive=sid in TREASURY_FIELDS
+        )
         return DailyBatch(
             sid,
             start,
@@ -577,7 +679,8 @@ class OriginSource(DailyFredSource):
         )
 
     def _validate_wire(self, raw):
-        return None
+        if type(raw) is not bytes or len(raw) > self._max_response_bytes:
+            raise FinancialError("financial_origin_response_too_large")
 
     @classmethod
     def live(cls, *, control_directory, live_opt_in=False, **options):

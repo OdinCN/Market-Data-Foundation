@@ -28,7 +28,7 @@ from market_data_foundation.historical.financial_daily_credit import (
 from market_data_foundation.historical.financial_daily_origin import (
     derive,
     derived_points,
-    points,
+    points_for_request,
 )
 from market_data_foundation.historical.financial_daily_runtime import (
     DEFAULT_CONTROL,
@@ -184,14 +184,12 @@ def retained_batch(store, seed):
             if origin == "credit_archive"
             else derived_points(raw, start, end)
             if origin == "mdf_derived"
-            else points(
+            else points_for_request(
                 raw,
                 sid,
                 start,
                 end,
-                period="year"
-                if "field_tdr_date_value" in seed["request"].get("parameters", {})
-                else "month",
+                seed["request"],
             )
         )
     batch = DailyBatch(

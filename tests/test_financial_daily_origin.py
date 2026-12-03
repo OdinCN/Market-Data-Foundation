@@ -1,6 +1,7 @@
 """Original-publisher semantics and scoped reads, without source/LAN access."""
 
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -17,6 +18,7 @@ from market_data_foundation.historical.financial_daily_origin import (
     APPROVED,
     BINDING_ID,
     BOARD,
+    TREASURY_ARCHIVES,
     OriginSource,
     binding,
     derive,
@@ -115,6 +117,25 @@ xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"><entry><content>
     </m:properties></content></entry></feed>'''.encode()
 
 
+def treasury_archive_raw(*days, real=False, value="4.20", null=False):
+    """Synthetic archive Atom entity, with separate nominal and real curves."""
+    root = ET.fromstring(treasury_raw())
+    root.clear()
+    for at in days or ("2026-10-30",):
+        entry = ET.fromstring(treasury_raw(at, value, null)).find("{*}entry")
+        properties = entry.find(".//{*}properties")
+        identifier = "DailyTreasuryRealYieldCurveRateDataId" if real else "Id"
+        ET.SubElement(
+            properties,
+            "{http://schemas.microsoft.com/ado/2007/08/dataservices}" + identifier,
+        ).text = str(len(root) + 1)
+        for cell in list(properties):
+            if cell.tag.split("}")[-1].startswith("BC_" if real else "TC_"):
+                properties.remove(cell)
+        root.append(entry)
+    return ET.tostring(root)
+
+
 def test_treasury_native_fields_null_zero_negative_and_scope_are_not_fred():
     raw = treasury_raw()
     assert points(raw, "DGS10", "2026-10-30", "2026-10-30")[0].value == Decimal("4.20")
@@ -140,16 +161,14 @@ def test_treasury_native_fields_null_zero_negative_and_scope_are_not_fred():
 
 @pytest.mark.parametrize("sid", ["DGS2", "DGS10"])
 def test_annual_treasury_retains_reliable_dates_when_one_date_has_no_maturity(sid):
-    import xml.etree.ElementTree as ET
-
-    root = ET.fromstring(treasury_raw(date="2010-10-08"))
-    absent = ET.fromstring(treasury_raw(date="2010-10-11")).find("{*}entry")
+    root = ET.fromstring(treasury_archive_raw("2010-10-08"))
+    absent = ET.fromstring(treasury_archive_raw("2010-10-11")).find("{*}entry")
     properties = absent.find(".//{*}properties")
     for cell in list(properties):
         if cell.tag.split("}")[-1] != "NEW_DATE":
             properties.remove(cell)
     root.append(absent)
-    root.append(ET.fromstring(treasury_raw(date="2010-10-12")).find("{*}entry"))
+    root.append(ET.fromstring(treasury_archive_raw("2010-10-12")).find("{*}entry"))
     raw = ET.tostring(root)
     source = OriginSource(
         controls={"home.treasury.gov": Control()},
@@ -160,7 +179,9 @@ def test_annual_treasury_retains_reliable_dates_when_one_date_has_no_maturity(si
     validate(batch)
     assert [p.observation_date for p in batch.points] == ["2010-10-08", "2010-10-12"]
     assert batch.metadata["native_field_absent_dates"] == ["2010-10-11"]
-    assert batch.request["parameters"]["field_tdr_date_value"] == "2010"
+    assert batch.request == dict(
+        url=TREASURY_ARCHIVES + "par-yield-curve-rates-2010-2019.xml", parameters={}
+    )
     snap = dict(
         values=[],
         batches=[
@@ -299,11 +320,14 @@ def test_narrow_failure_does_not_poison_other_days_and_later_batch_not_global_ra
     )
 
 
-def test_origin_requests_are_exact_and_unsupported_months_are_explicit():
+def test_origin_requests_are_exact_and_unsupported_years_are_explicit():
     r = request_for("DGS10", "2026-10-23", "2026-10-30")
-    assert r["parameters"]["field_tdr_date_value_month"] == "202610"
-    with pytest.raises(FinancialError, match="one_month_window_required"):
-        request_for("DGS10", "2026-10-30", "2026-11-02")
+    assert r == dict(
+        url=TREASURY_ARCHIVES + "par-yield-curve-rates-2026.xml", parameters={}
+    )
+    assert request_for("DGS10", "2026-10-30", "2026-11-02") == r
+    with pytest.raises(FinancialError, match="one_year_window_required"):
+        request_for("DGS10", "2025-12-31", "2026-01-02")
     assert binding("EFFR")["fred_code_role"] == "metric_mapping_only"
     assert binding("DFEDTARL")["binding_id"] == BINDING_ID
 
@@ -314,7 +338,7 @@ def test_original_http_failure_is_bounded_and_does_not_poison_another_origin():
         transport=lambda r: (
             ClaimsResponse(503, b"")
             if r.url == BOARD
-            else ClaimsResponse(200, treasury_raw())
+            else ClaimsResponse(200, treasury_archive_raw())
         ),
         clock=lambda: AT,
         sleep=lambda _: None,
@@ -368,7 +392,7 @@ def test_beijing_next_day_retains_historical_subwindow_without_future_capture(si
             }
         ).encode()
         if sid in {"EFFR", "SOFR"}
-        else treasury_raw(date="2026-11-04")
+        else treasury_archive_raw("2026-11-04", real=sid == "DFII10")
     )
     requests = []
 
