@@ -100,6 +100,15 @@ def parser():
     correction.add_argument(
         "--revision", help="pin a visible new batch by ID or source/ID"
     )
+    roster = routes.add_parser("stock-roster", help="A-share roster and lifecycle")
+    roster.add_argument("exchange", type=str.upper, choices=("SH", "SZ", "BJ"))
+    roster.add_argument("code", type=security_code)
+    roster.add_argument(
+        "--day",
+        type=trading_day,
+        help="member day (defaults to the product roster day)",
+    )
+    roster.add_argument("--revision", help="pin a visible roster snapshot ID")
     calendar = routes.add_parser("calendar-day", help="A-share trading calendar day")
     calendar.add_argument("day", type=calendar_query_day)
     calendar.add_argument(
@@ -162,6 +171,18 @@ def lookup(conn, args):
             **context,
         )
 
+    if args.asset == "stock-roster":
+        from market_data_foundation.historical.lineage_roster import lookup_stock_roster
+
+        return lookup_stock_roster(
+            conn,
+            exchange=args.exchange,
+            code=args.code,
+            day=args.day,
+            archive_roots=args.archive_root,
+            **context,
+        )
+
     if args.asset == "calendar-day":
         from market_data_foundation.historical.lineage_calendar import (
             lookup_calendar_day,
@@ -183,7 +204,15 @@ def lookup(conn, args):
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.asset == "stock-roster":
+        from market_data_foundation.historical.tdx_p0_jobs import MARKETS
+        from market_data_foundation.historical.tdx_p0_roster import a_share
+
+        market = next(key for key, name in MARKETS.items() if name == args.exchange)
+        if not a_share(market, args.code):
+            cli.error("stock-roster code does not match the selected A-share exchange")
     with connect() as conn, conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         fact = lookup(conn, args)
