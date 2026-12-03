@@ -7,13 +7,16 @@ import tomllib
 from datetime import date, datetime
 from pathlib import Path
 
+from market_data_foundation.historical import (
+    lineage_macro_agencies,
+    lineage_macro_releases,
+)
 from market_data_foundation.historical.bls_cpi_material_store import (
     BUCKET,
     GARAGE_ENDPOINT,
     GarageCredentials,
 )
-from market_data_foundation.historical.bls_timeseries_profile import CPI_PROFILE
-from market_data_foundation.historical.cpi_timeseries_store import GarageCpiRawStore
+from market_data_foundation.historical.lineage_garage import archive_reader
 from market_data_foundation.historical.record_lineage import evidence_report
 from market_data_foundation.storage.postgres_runtime_config import DEFAULT_RUNTIME_PATH
 from market_data_foundation.storage.tdx_p0 import connect
@@ -66,10 +69,12 @@ def parser():
     macro.add_argument("series_id")
     macro.add_argument("month", type=month_start)
     macro.add_argument("--revision", type=positive_revision)
+    for adapter in (lineage_macro_agencies, lineage_macro_releases):
+        adapter.register_routes(routes, revision_type=positive_revision)
     return root
 
 
-def garage_reader():
+def garage_reader(asset):
     with DEFAULT_RUNTIME_PATH.open("rb") as source:
         configured = tomllib.load(source)
     binding = configured["s3"]
@@ -86,13 +91,14 @@ def garage_reader():
         raise RuntimeError("lineage_garage_binding_mismatch")
     with _SECRET.open("rb") as source:
         keys = tomllib.load(source)["s3"]
-    return GarageCpiRawStore(
-        GarageCredentials(keys["access_key_id"], keys["secret_access_key"]),
-        profile=CPI_PROFILE,
-    ).read_retained
+    return archive_reader(
+        asset, GarageCredentials(keys["access_key_id"], keys["secret_access_key"])
+    )
 
 
 def lookup(conn, args):
+    if hasattr(args, "lineage_lookup"):
+        return args.lineage_lookup(conn, args)
     context = dict(cutoff=args.as_of, revision=args.revision)
     if args.asset == "retail":
         from market_data_foundation.historical.lineage_macro import lookup_retail
@@ -115,19 +121,21 @@ def lookup(conn, args):
     )
 
 
-def main():
-    args = parser().parse_args()
+def main(argv=None):
+    args = parser().parse_args(argv)
     with connect() as conn, conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         fact = lookup(conn, args)
     garage_get = None
     if (
         args.verify_originals
-        and args.asset == "macro"
         and fact
-        and any(x["backend"] == "garage" for x in fact["originals"])
+        and any(
+            row["backend"] == "garage"
+            for row in (*fact["originals"], *fact.get("retained_materials", ()))
+        )
     ):
-        garage_get = garage_reader()
+        garage_get = garage_reader(fact["asset"])
     result = evidence_report(
         fact,
         verify=args.verify_originals,
@@ -139,7 +147,11 @@ def main():
         return 1
     if args.verify_originals and (
         not result["originals"]
-        or any(x["verification"] != "verified" for x in result["originals"])
+        or result.get("evidence_gaps")
+        or any(
+            row["verification"] != "verified"
+            for row in (*result["originals"], *result.get("retained_materials", ()))
+        )
     ):
         return 3
     return 0
