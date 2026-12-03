@@ -347,7 +347,8 @@ def query(
         history = matching_changes(
             m, changes.get((m["market"], m["instrument"]), ()), name_term
         )
-        listed = m.get("evidence", {}).get("listing_date")
+        lifecycle_evidence = m.get("evidence", {})
+        listed = lifecycle_evidence.get("listing_date")
         prior = [
             name
             for name, observed in observations.get((m["market"], m["instrument"]), ())
@@ -387,6 +388,9 @@ def query(
                 dict(
                     m,
                     membership_state=official_state,
+                    listing_date=listed,
+                    delist_date=lifecycle_evidence.get("delist_date"),
+                    lifecycle_valid_through=lifecycle_evidence.get("valid_through"),
                     roster_membership_state=roster_state,
                     directory_membership_state=directory_state,
                     roster_verified_at=proof["observed_at"]
