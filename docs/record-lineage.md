@@ -34,3 +34,18 @@ uv run --locked python -m scripts.mdf_record_lineage \
 默认选择在截止时点已发布的最近一次更正。`--revision` 接受更正后的批次号或 `来源/批次号`。两侧的值、批次和发布时间单独返回。
 
 本地归档根目录应包含 P0 日 K 回包。程序检查更正前后的回包摘要、请求标识和行值。原件缺失或不匹配时，结果指出缺证据的一侧，核验命令返回 `3`。
+
+## A 股逐日交易日历
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_CALENDAR_CUTOFF" --verify-originals \
+  --archive-root "$MDF_CALENDAR_ARCHIVE_ROOT" \
+  --archive-root "$MDF_TDX_ARCHIVE_ROOT" calendar-day "$MDF_CALENDAR_DAY"
+```
+
+命令分别返回 `mdf_calendar.days_at` 的官方日程、已发布的正成交量见证及对应原件。官方日程默认按 `--as-of` 查询。`--revision` 可用带时区的公告 `available_at` 固定官方版本，成交见证继续按 `--as-of` 查询。
+
+连接角色须能读取现有公告与成交证据表，执行账户须能读取配置的归档目录。见证查询和公告查询沿用同一个只读事务。
+
+没有可见的正成交量见证时，成交状态显示为未核验。公告或成交回包无法绑定时，核验结果会列出证据缺口。用法及字段见 [逐日日历 SQL](tdx-trading-calendar-sql.md)。
