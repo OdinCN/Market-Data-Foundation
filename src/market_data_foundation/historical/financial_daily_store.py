@@ -29,7 +29,8 @@ from market_data_foundation.historical.financial_daily_source import (
 from market_data_foundation.historical.verified_garage_raw import VerifiedGarageRawStore
 
 SCHEMA = "mdf_financial_conditions_daily_dev_r1"
-REVISION = "financial.daily.physical.r3"
+REVISION = "financial.daily.physical.r4"
+THIRD_REVISION = "financial.daily.physical.r3"
 SECOND_REVISION = "financial.daily.physical.r2"
 PREVIOUS_REVISION = "financial.daily.physical.r1"
 LOCK_ID = 7312026110503
@@ -124,6 +125,7 @@ class PostgresDailyStore:
                 if versions in (
                     [(PREVIOUS_REVISION, DATASET_ID, DEFINITION_REVISION)],
                     [(SECOND_REVISION, DATASET_ID, DEFINITION_REVISION)],
+                    [(THIRD_REVISION, DATASET_ID, DEFINITION_REVISION)],
                 ):
                     self._upgrade(versions[0][0])
                     return dict(
@@ -160,9 +162,12 @@ class PostgresDailyStore:
         return dict(state="prepared", schema=s, schema_revision=REVISION)
 
     def _upgrade(self, previous=PREVIOUS_REVISION):
-        scripts = ([UPGRADE] if previous == PREVIOUS_REVISION else []) + [
-            DDL.with_name("003_credit.sql")
-        ]
+        scripts = []
+        if previous == PREVIOUS_REVISION:
+            scripts.append(UPGRADE)
+        if previous != THIRD_REVISION:
+            scripts.append(DDL.with_name("003_credit.sql"))
+        scripts.append(DDL.with_name("004_revision_fields.sql"))
         for script in scripts:
             for sql in script.read_text().split(";"):
                 if sql.strip():
@@ -171,6 +176,13 @@ class PostgresDailyStore:
             f"UPDATE {self.schema}.schema_metadata SET schema_revision=%s",
             (REVISION,),
         )
+
+    def _has_revision_fields(self):
+        # The product remains readable and writable on r3 until explicitly migrated.
+        return self.connection.execute(
+            f"SELECT schema_revision=%s FROM {self.schema}.schema_metadata",
+            (REVISION,),
+        ).fetchone() == (True,)
 
     def _safe_batch(self, batch):
         validate_batch(batch)
@@ -278,9 +290,14 @@ class PostgresDailyStore:
                             batch.metadata.get("is_copyrighted"),
                         ),
                     )
+                    revision_fields = self._has_revision_fields()
+                    # Older writers may still append rows with only the JSON.
+                    identity = "provider_extra->>'semantic_identity'"
+                    if revision_fields:
+                        identity = f"COALESCE(semantic_identity,{identity})"
                     prior_rows = self.connection.execute(
                         f"""SELECT DISTINCT ON(observation_date) observation_date,
-                        revision,value,observed_at,provider_extra
+                        revision,value,observed_at,{identity}
                         FROM {self.schema}.revisions WHERE series_id=%s
                         AND observation_date BETWEEN %s AND %s
                         ORDER BY observation_date,revision DESC""",
@@ -290,33 +307,50 @@ class PostgresDailyStore:
                     pending_rows = []
                     for point in batch.points:
                         prior = prior_by_date.get(day(point.observation_date))
+                        semantic_identity = point.provider_extra.get(
+                            "semantic_identity"
+                        )
                         if (
                             prior
                             and prior[1] == point.value
-                            and prior[3].get("semantic_identity")
-                            == point.provider_extra.get("semantic_identity")
+                            and prior[3] == semantic_identity
                         ):
                             continue
                         if prior and batch.observed_at <= prior[2]:
                             raise FinancialError("financial_observation_order_conflict")
                         version = prior[0] + 1 if prior else 1
-                        pending_rows.append(
-                            (
-                                point.series_id,
-                                day(point.observation_date),
-                                version,
-                                point.value,
-                                Jsonb(point.provider_extra),
-                                bid,
-                                batch.observed_at,
-                            )
+                        record = (
+                            point.series_id,
+                            day(point.observation_date),
+                            version,
+                            point.value,
+                            Jsonb(point.provider_extra),
+                            bid,
+                            batch.observed_at,
                         )
+                        if revision_fields:
+                            effective_date = point.provider_extra.get(
+                                "policy_effective_date"
+                            )
+                            record += (
+                                day(effective_date) if effective_date else None,
+                                semantic_identity,
+                            )
+                        pending_rows.append(record)
                         inserted.append(version)
                     if pending_rows:
+                        columns = (
+                            "series_id,observation_date,revision,value,provider_extra,"
+                            "batch_id,observed_at"
+                        )
+                        values = "%s,%s,%s,%s,%s,%s,%s"
+                        if revision_fields:
+                            columns += ",policy_effective_date,semantic_identity"
+                            values += ",%s,%s"
                         with self.connection.cursor() as cursor:
                             cursor.executemany(
-                                f"INSERT INTO {self.schema}.revisions "
-                                "VALUES(%s,%s,%s,%s,%s,%s,%s,NULL)",
+                                f"INSERT INTO {self.schema}.revisions ({columns}) "
+                                f"VALUES({values})",
                                 pending_rows,
                             )
             # Confirmation follows the returned data commit. An interrupted
@@ -438,12 +472,18 @@ class PostgresDailyStore:
         cutoff = instant(as_of or self.clock())
         s = self.schema
         with self.read_snapshot():
+            policy_date = (
+                "r.policy_effective_date"
+                if self._has_revision_fields()
+                else "NULL::date"
+            )
             values = self.connection.execute(
                 f"""
                 SELECT DISTINCT ON(r.series_id, r.observation_date) r.series_id,
                 r.observation_date, r.revision, r.value, r.provider_extra, r.batch_id,
                 r.observed_at, r.available_at, b.raw_locator, b.metadata_locator,
-                b.origin, b.request, b.is_copyrighted FROM {s}.revisions r
+                b.origin, b.request, b.is_copyrighted, {policy_date}
+                FROM {s}.revisions r
                 JOIN {s}.batches b USING(batch_id) WHERE
                 r.series_id=ANY(%s) AND r.observation_date BETWEEN %s AND %s AND
                 r.available_at IS NOT NULL AND r.{basis}_at<=%s ORDER BY r.series_id,

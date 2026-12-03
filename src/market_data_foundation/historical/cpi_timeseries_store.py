@@ -24,6 +24,10 @@ from psycopg.types.json import Jsonb
 from market_data_foundation.historical.bls_cpi_material_store import (
     BUCKET,
 )
+from market_data_foundation.historical.bls_revision_fields import (
+    revision_field_columns,
+    revision_fields,
+)
 from market_data_foundation.historical.bls_timeseries_profile import (
     CONSUMPTION_PROFILE,
     CPI_PROFILE,
@@ -336,6 +340,9 @@ def _revision_ddl(*, profile=CPI_PROFILE):
         else f"index_value {comparison} 0 {zero_guard}"
     )
     percents = percents + "," if percents else ""
+    provider_fields = "".join(
+        f"        {column},\n" for column in revision_field_columns(profile)
+    )
     return f"""CREATE TABLE IF NOT EXISTS {profile.schema}.revisions (
         series_id text NOT NULL CHECK(series_id IN ({admitted})),
         month date NOT NULL CHECK(EXTRACT(DAY FROM month)=1),
@@ -352,7 +359,7 @@ def _revision_ddl(*, profile=CPI_PROFILE):
         version_status text NOT NULL DEFAULT 'active'
             CHECK(version_status IN ('active','withdrawn')),
         evidence_url text,
-        CHECK(version_status != 'withdrawn' OR
+{provider_fields}        CHECK(version_status != 'withdrawn' OR
             ({level} IS NULL AND evidence_url IS NOT NULL)),
         PRIMARY KEY(series_id,month,revision)
     )"""
@@ -696,6 +703,15 @@ class PostgresTimeSeriesStore:
                 actual = {name: {} for name in expected}
                 for table, column, data_type in rows:
                     actual[table][column] = data_type
+                extended_revisions = {
+                    **revisions,
+                    **{
+                        name: spec[0]
+                        for name, spec in revision_fields(self.profile).items()
+                    },
+                }
+                if actual["revisions"] == extended_revisions:
+                    expected["revisions"] = extended_revisions
                 if actual != expected:
                     raise CpiStorageError("cpi_timeseries_schema_shape_mismatch")
                 self.connection.execute(_rates_view_sql(profile=self.profile))
