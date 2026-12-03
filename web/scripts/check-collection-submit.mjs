@@ -504,10 +504,27 @@ async function exerciseCrossAsset(page, baseRow, backend, other, id, pause) {
       .status,
     200,
   );
-  for (const [target, count, day] of [
-    [backend, 25, "2026-12-01"],
-    [other.backend, 22, "2026-12-02"],
+  const selectedTimes = await Promise.all(
+    [backend, other.backend].map(async (target) => {
+      const stored = await target.exchange({ control: "stored" });
+      assert.equal(stored.status, 200);
+      const selected = stored.body.records.find((job) => job.request_id === id);
+      assert(selected, "selected job must exist in the fixture journal");
+      const createdAt = Date.parse(selected.created_at);
+      assert(
+        Number.isFinite(createdAt),
+        "selected job must have a creation time",
+      );
+      return createdAt;
+    }),
+  );
+  const latestSelected = Math.max(...selectedTimes);
+  // Clones must sort ahead of both selected jobs regardless of the run date.
+  for (const [target, count, offset] of [
+    [backend, 25, 1000],
+    [other.backend, 22, 2000],
   ]) {
+    const createdAt = new Date(latestSelected + offset).toISOString();
     for (let i = 0; i < count; i++)
       assert.equal(
         (
@@ -516,7 +533,7 @@ async function exerciseCrossAsset(page, baseRow, backend, other, id, pause) {
             id,
             target_id: "00000000-0000-4000-9000-" + String(i).padStart(12, "0"),
             origin: "manual",
-            created_at: day + "T01:00:00Z",
+            created_at: createdAt,
           })
         ).status,
         200,
