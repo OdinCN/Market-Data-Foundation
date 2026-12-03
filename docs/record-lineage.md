@@ -1,4 +1,4 @@
-# CPI 与零售销售业务记录溯源
+# 宏观业务记录溯源
 
 在配置好 MDF-DEV 数据库及归档的环境中，按业务键和带时区的截止时间查询已发布记录。查询使用 PostgreSQL 可重复读的只读事务。原件核验通过既有 Garage 绑定或显式允许的本地归档根目录读取留存内容。
 
@@ -20,3 +20,5 @@ uv run --locked python -m scripts.mdf_record_lineage \
 | Census 零售销售 | 本地响应封装中 `raw` 的 UTF-8 字节 | JSON Pointer 指向原表格单元 |
 
 默认选择截止时点可用的版本。`--revision` 可固定一个已发布修订。省略 `--verify-originals` 可只检查记录和原件定位。输出包含采集批次、观测时间、发布可用时间、原件摘要和核验结果。退出码 `0` 表示找到记录且通过所请求的核验，`1` 表示截止时点无记录，`2` 表示参数错误，`3` 表示记录已找到但原件核验未全部通过。
+
+其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
