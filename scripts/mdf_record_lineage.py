@@ -52,6 +52,13 @@ def trading_day(value):
     raise argparse.ArgumentTypeError("trading day must use YYYY-MM-DD")
 
 
+def calendar_query_day(value):
+    day = trading_day(value)
+    if not date(1990, 1, 1) <= day <= date(2100, 12, 31):
+        raise argparse.ArgumentTypeError("calendar day must be between 1990 and 2100")
+    return day
+
+
 def security_code(value):
     if not re.fullmatch(r"[0-9]{6}", value):
         raise argparse.ArgumentTypeError("security code must contain six digits")
@@ -92,6 +99,13 @@ def parser():
     correction.add_argument("day", type=trading_day)
     correction.add_argument(
         "--revision", help="pin a visible new batch by ID or source/ID"
+    )
+    calendar = routes.add_parser("calendar-day", help="A-share trading calendar day")
+    calendar.add_argument("day", type=calendar_query_day)
+    calendar.add_argument(
+        "--revision",
+        type=cutoff_time,
+        help="pin a visible official calendar publication",
     )
     for adapter in (lineage_macro_agencies, lineage_macro_releases):
         adapter.register_routes(routes, revision_type=positive_revision)
@@ -146,6 +160,15 @@ def lookup(conn, args):
             day=args.day,
             archive_roots=args.archive_root,
             **context,
+        )
+
+    if args.asset == "calendar-day":
+        from market_data_foundation.historical.lineage_calendar import (
+            lookup_calendar_day,
+        )
+
+        return lookup_calendar_day(
+            conn, day=args.day, archive_roots=args.archive_root, **context
         )
 
     from market_data_foundation.historical.lineage_macro import lookup_macro
