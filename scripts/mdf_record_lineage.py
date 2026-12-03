@@ -1,0 +1,149 @@
+"""Look up a retained business fact and optionally verify its archived evidence."""
+
+import argparse
+import json
+import re
+import tomllib
+from datetime import date, datetime
+from pathlib import Path
+
+from market_data_foundation.historical.bls_cpi_material_store import (
+    BUCKET,
+    GARAGE_ENDPOINT,
+    GarageCredentials,
+)
+from market_data_foundation.historical.bls_timeseries_profile import CPI_PROFILE
+from market_data_foundation.historical.cpi_timeseries_store import GarageCpiRawStore
+from market_data_foundation.historical.record_lineage import evidence_report
+from market_data_foundation.storage.postgres_runtime_config import DEFAULT_RUNTIME_PATH
+from market_data_foundation.storage.tdx_p0 import connect
+
+_SECRET = DEFAULT_RUNTIME_PATH.with_name("secret.toml")
+
+
+def cutoff_time(value):
+    try:
+        cutoff = datetime.fromisoformat(value)
+        if cutoff.utcoffset() is not None:
+            return cutoff
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("cutoff must be a timestamp with a timezone")
+
+
+def month_start(value):
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value + "-01")
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError("month must use YYYY-MM")
+
+
+def positive_revision(value):
+    try:
+        revision = int(value)
+        if revision > 0:
+            return revision
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("revision must be a positive integer")
+
+
+def parser():
+    root = argparse.ArgumentParser(description=__doc__)
+    root.add_argument("--as-of", type=cutoff_time, required=True)
+    root.add_argument("--verify-originals", action="store_true")
+    root.add_argument("--archive-root", type=Path, action="append", default=[])
+    routes = root.add_subparsers(dest="asset", required=True)
+    retail = routes.add_parser("retail")
+    retail.add_argument("month", type=month_start)
+    retail.add_argument("category_code")
+    retail.add_argument("data_type_code")
+    retail.add_argument("--revision", type=positive_revision)
+    macro = routes.add_parser("macro")
+    macro.add_argument("family", choices=("cpi",))
+    macro.add_argument("series_id")
+    macro.add_argument("month", type=month_start)
+    macro.add_argument("--revision", type=positive_revision)
+    return root
+
+
+def garage_reader():
+    with DEFAULT_RUNTIME_PATH.open("rb") as source:
+        configured = tomllib.load(source)
+    binding = configured["s3"]
+    if configured["storage"]["backend"] != "s3" or any(
+        binding[key] != expected
+        for key, expected in (
+            ("endpoint_url", GARAGE_ENDPOINT),
+            ("bucket", BUCKET),
+            ("region", "garage"),
+            ("key_prefix", ""),
+            ("addressing_style", "path"),
+        )
+    ):
+        raise RuntimeError("lineage_garage_binding_mismatch")
+    with _SECRET.open("rb") as source:
+        keys = tomllib.load(source)["s3"]
+    return GarageCpiRawStore(
+        GarageCredentials(keys["access_key_id"], keys["secret_access_key"]),
+        profile=CPI_PROFILE,
+    ).read_retained
+
+
+def lookup(conn, args):
+    context = dict(cutoff=args.as_of, revision=args.revision)
+    if args.asset == "retail":
+        from market_data_foundation.historical.lineage_macro import lookup_retail
+
+        return lookup_retail(
+            conn,
+            month=args.month,
+            category_code=args.category_code,
+            data_type_code=args.data_type_code,
+            **context,
+        )
+    from market_data_foundation.historical.lineage_macro import lookup_macro
+
+    return lookup_macro(
+        conn,
+        family=args.family,
+        series_id=args.series_id,
+        month=args.month,
+        **context,
+    )
+
+
+def main():
+    args = parser().parse_args()
+    with connect() as conn, conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        fact = lookup(conn, args)
+    garage_get = None
+    if (
+        args.verify_originals
+        and args.asset == "macro"
+        and fact
+        and any(x["backend"] == "garage" for x in fact["originals"])
+    ):
+        garage_get = garage_reader()
+    result = evidence_report(
+        fact,
+        verify=args.verify_originals,
+        local_roots=args.archive_root,
+        garage_get=garage_get,
+    )
+    print(json.dumps(result, ensure_ascii=False, default=str, indent=2))
+    if fact is None:
+        return 1
+    if args.verify_originals and (
+        not result["originals"]
+        or any(x["verification"] != "verified" for x in result["originals"])
+    ):
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

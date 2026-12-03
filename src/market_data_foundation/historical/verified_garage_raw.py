@@ -63,6 +63,21 @@ class VerifiedGarageRawStore:
         except Exception:
             raise self._error("raw_transport_failed") from None
 
+    def read_retained(self, locator, sha):
+        """Use the fixed binding and one GET to read an already retained original."""
+        if (
+            not isinstance(sha, str)
+            or re.fullmatch(r"[0-9a-f]{64}", sha) is None
+            or locator != self.locator(sha)
+        ):
+            raise ValueError("raw_locator_not_admitted")
+        status, raw = self._send("GET", sha)
+        if status == 404:
+            return None
+        if status != 200 or not raw:
+            raise self._error("raw_read_failed")
+        return raw
+
     def _read(self, sha, raw):
         status, found = self._send("GET", sha, maximum=len(raw))
         if status == 404:
