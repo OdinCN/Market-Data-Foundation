@@ -21,6 +21,11 @@ from urllib.parse import parse_qsl, urlsplit
 import requests
 from urllib3.exceptions import TimeoutError as StreamTimeout
 
+from market_data_foundation.historical.treasury_archives import (
+    archive_years,
+    response_byte_limit,
+)
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -71,7 +76,8 @@ PATHS = {
     "board": ({"www.federalreserve.gov"}, r"/monetarypolicy/openmarket\.htm"),
     "treasury": (
         {"home.treasury.gov"},
-        r"/resource-center/data-chart-center/interest-rates/pages/xml",
+        r"/resource-center/data-chart-center/interest-rates/"
+        r"daily-treasury-rate-archives/par-(?:real-)?yield-curve-rates-[0-9-]+\.xml",
     ),
     "credit_archive": (
         {"raw.githubusercontent.com"},
@@ -116,22 +122,9 @@ def validate(url, route):
         query = parse_qsl(u.query, strict_parsing=True)
         if len(dict(query)) != len(query):
             raise ValueError
-        if route == "treasury":
-            params = dict(query)
-            if params.pop("data", None) not in {
-                "daily_treasury_yield_curve",
-                "daily_treasury_real_yield_curve",
-            }:
-                raise ValueError
-            if len(params) != 1 or not any(
-                key in params and re.fullmatch(pattern, params[key])
-                for key, pattern in [
-                    ("field_tdr_date_value", r"\d{4}"),
-                    ("field_tdr_date_value_month", r"\d{6}"),
-                ]
-            ):
-                raise ValueError
-        elif route == "dol":
+        if route == "treasury" and archive_years(url) is None:
+            raise ValueError
+        if route == "dol":
             if not (
                 u.hostname == "www.dol.gov"
                 and u.path == "/ui/data.pdf"
@@ -259,6 +252,8 @@ def fetch_public(
     if (
         type(max_bytes) is not int
         or not 1 <= max_bytes <= 8 * 1024 * 1024
+        or route == "treasury"
+        and max_bytes > response_byte_limit(url)
         or type(timeout) not in {float, int}
         or not 0 < timeout <= max_timeout
         or accept

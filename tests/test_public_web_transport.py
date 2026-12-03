@@ -84,10 +84,84 @@ def test_treasury_waits_for_xml_within_the_existing_deadline(inline_worker):
     wire[0].append(dict(blocks=[b"<feed/>"]))
     url = (
         "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
-        "pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month=202611"
+        "daily-treasury-rate-archives/par-yield-curve-rates-2026.xml"
     )
     assert web.fetch_public(url, "treasury", timeout=30).status == 200
     assert wire[1][0].calls[0][1]["timeout"] == (5, 30)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+        "daily-treasury-rate-archives/" + suffix
+        for suffix in (
+            "par-yield-curve-rates-2026.xml?data=other",
+            "par-real-yield-curve-rates-2026.xml?year=2026",
+            "par-yield-curve-rates-2026.xml#fragment",
+            "par-yield-curve-rates-26.xml",
+            "par-yield-curve-rates-202611.xml",
+            "par-yield-curve-rates-2006.xml",
+            "par-real-yield-curve-rates-2019.xml",
+            "par-yield-curve-rates-2022.xml",
+            "par-yield-curve-rates-1990-2023.xml",
+            "par-real-yield-curve-rates-2003-2023.xml",
+            "par-yield-curve-rates-2006-2019.xml",
+            "par-real-yield-curve-rates-2000-2009.xml",
+            "par-yield-curve-rates-2003-2009.xml",
+            "par-yield-curve-rates-2010-2020.xml",
+            "bill-rates-2026.xml",
+            "par-yield-curve-rates-2026.xml/other",
+            "../daily-treasury-rate-archives/par-yield-curve-rates-2026.xml",
+        )
+    ]
+    + [
+        "https://other.example/resource-center/data-chart-center/interest-rates/"
+        "daily-treasury-rate-archives/par-yield-curve-rates-2026.xml",
+        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+        "pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value=2026",
+    ],
+)
+def test_treasury_live_route_rejects_unregistered_archives_before_io(monkeypatch, url):
+    monkeypatch.setattr(
+        web.subprocess, "Popen", lambda *_a, **_k: pytest.fail("no process/network")
+    )
+    with pytest.raises(web.PublicFetchError, match="url_invalid"):
+        web.fetch_public(url, "treasury")
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "par-yield-curve-rates-1990-1999.xml",
+        "par-yield-curve-rates-2000-2009.xml",
+        "par-yield-curve-rates-2010-2019.xml",
+        "par-yield-curve-rates-2020-2023.xml",
+        "par-real-yield-curve-rates-2003-2009.xml",
+        "par-real-yield-curve-rates-2010-2019.xml",
+        "par-real-yield-curve-rates-2020-2023.xml",
+        "par-yield-curve-rates-2024.xml",
+        "par-real-yield-curve-rates-2024.xml",
+    ],
+)
+def test_treasury_live_route_accepts_only_exact_registered_segments(filename):
+    from market_data_foundation.historical.treasury_archives import TREASURY_ARCHIVES
+
+    web.validate(TREASURY_ARCHIVES + filename, "treasury")
+
+
+@pytest.mark.parametrize("year,limit", [(2006, 4_000_000), (2024, 2_000_000)])
+def test_treasury_transport_cannot_enlarge_registered_response_limit(
+    monkeypatch, year, limit
+):
+    from market_data_foundation.historical.financial_daily_origin import request_for
+
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *a, **k: pytest.fail("unexpected child")
+    )
+    url = request_for("DGS10", f"{year}-10-30", f"{year}-10-30")["url"]
+    with pytest.raises(web.PublicFetchError, match="request_limits_invalid"):
+        web.fetch_public(url, "treasury", max_bytes=limit + 1)
 
 
 @pytest.mark.parametrize(
@@ -563,6 +637,9 @@ def test_adapter_unknown_cleanup_keeps_same_shared_ledger(kind, tmp_path, monkey
         ("dol_pdf", "dol", 150, "application/pdf", 8 * 1024 * 1024),
         ("board", "board", 30, "text/html", 2_000_000),
         ("treasury", "treasury", 30, "application/xml", 2_000_000),
+        ("treasury_real", "treasury", 30, "application/xml", 2_000_000),
+        ("treasury_historical", "treasury", 30, "application/xml", 4_000_000),
+        ("treasury_real_historical", "treasury", 30, "application/xml", 4_000_000),
         ("archive", "credit_archive", 30, "text/csv", 2_000_000),
     ],
 )
@@ -616,14 +693,15 @@ def test_actual_document_adapters_preserve_limits_formats_and_request_identity(
         reply = origin.direct_transport(
             SimpleNamespace(url=origin.BOARD, parameters={})
         ).body
-    elif kind == "treasury":
+    elif kind.startswith("treasury"):
+        year = "2006" if "historical" in kind else "2026"
         reply = origin.direct_transport(
             SimpleNamespace(
-                url=origin.TREASURY,
-                parameters={
-                    "data": "daily_treasury_yield_curve",
-                    "field_tdr_date_value_month": "202610",
-                },
+                **origin.request_for(
+                    "DFII10" if "real" in kind else "DGS10",
+                    year + "-10-30",
+                    year + "-11-02",
+                )
             )
         ).body
     else:
@@ -642,6 +720,112 @@ def test_actual_document_adapters_preserve_limits_formats_and_request_identity(
         and args[9] == accept
     )
     assert wire[1][0].calls[0][1]["verify"] is True
+
+
+@pytest.mark.parametrize("sid", ["DGS10", "DFII10"])
+@pytest.mark.parametrize("size", [3_476_506, 4_000_000])
+def test_large_registered_treasury_archive_through_normal_job_retention_and_recovery(
+    inline_worker, tmp_path, monkeypatch, sid, size
+):
+    from market_data_foundation.historical.bls_cpi_material_store import (
+        GarageCredentials,
+    )
+    from market_data_foundation.historical.financial_daily_origin import (
+        direct_transport,
+        validate,
+    )
+    from market_data_foundation.historical.financial_daily_store import (
+        GarageDailyRawStore,
+    )
+    from market_data_foundation.web import financial_daily_jobs as jobs
+    from tests.test_financial_daily_jobs import command
+    from tests.test_financial_daily_origin import treasury_archive_raw
+    from tests.test_treasury_archives import recovery_store, source
+
+    wire, starts = inline_worker
+    raw = treasury_archive_raw("2006-10-30", "2009-12-31", real=sid == "DFII10")
+    raw += b" " * (size - len(raw))
+    wire[0].append(dict(blocks=[raw[i : i + 16384] for i in range(0, len(raw), 16384)]))
+    objects, storage_calls = {}, []
+
+    def storage_transport(method, url, headers, body, maximum, timeout):
+        storage_calls.append((method, maximum))
+        if method == "PUT":
+            objects[url] = body
+            return 200, b""
+        if url not in objects:
+            return 404, b""
+        assert len(objects[url]) <= maximum
+        return 200, objects[url]
+
+    garage = GarageDailyRawStore(
+        GarageCredentials("fixture-access", "fixture-secret"),
+        transport=storage_transport,
+    )
+    provider = source(
+        direct_transport,
+        raw_sink=lambda _r, response, *_: garage.put_verified(response.body),
+    )
+    saved = []
+
+    def save(batch):
+        validate(batch)
+        saved.append(batch)
+        return dict(batch_id=batch.batch_id)
+
+    service = SimpleNamespace(
+        source=provider,
+        store=SimpleNamespace(
+            raw_store=garage,
+            save=save,
+            record_attempt=lambda *a, **k: None,
+            close=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(jobs, "coverage", lambda *a, **k: {})
+    runner = jobs.FinancialJobs(tmp_path, service_factory=lambda **k: service)
+    result = runner.submit(
+        dict(command(), start="2006-10-29", end="2006-10-31"), selected=(sid,)
+    )
+    assert result["state"] == "complete" and result["provider_requests"] == 1
+    assert len(starts) == len(saved) == 1 and int(starts[0][7]) == 4_000_000
+    batch = saved[0]
+    assert batch.raw == raw and len(batch.raw) == size
+    assert [p.observation_date for p in batch.points] == ["2006-10-30"]
+    assert ("GET", size) in storage_calls
+    store, seed, replayed, _ = recovery_store(batch, raw_store=garage)
+    assert jobs.retained_batch(store, seed) == batch
+    store.recover(batch.batch_id)
+    assert replayed == [batch]
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip", "deflate"])
+@pytest.mark.parametrize("year,limit", [(2006, 4_000_000), (2024, 2_000_000)])
+def test_treasury_stream_caps_wire_and_decoded_bytes(
+    inline_worker, year, limit, encoding
+):
+    import gzip
+    import zlib
+
+    from market_data_foundation.historical.financial_daily import FinancialError
+    from market_data_foundation.historical.financial_daily_origin import (
+        direct_transport,
+        request_for,
+    )
+
+    wire, _ = inline_worker
+    raw = b"x" * (limit + 1)
+    encoded = (
+        gzip.compress(raw)
+        if encoding == "gzip"
+        else zlib.compress(raw)
+        if encoding == "deflate"
+        else raw
+    )
+    wire[0].append(dict(headers={"Content-Encoding": encoding}, blocks=[encoded]))
+    request = SimpleNamespace(**request_for("DGS10", f"{year}-10-30", f"{year}-10-30"))
+    with pytest.raises(FinancialError, match="financial_origin_response_too_large"):
+        direct_transport(request)
 
 
 @pytest.mark.parametrize("route", ["bea", "bls"])

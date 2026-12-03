@@ -259,7 +259,7 @@ def test_financial_daily_derived_equal_value_retains_changed_input_versions():
         derive,
     )
     from tests.test_financial_daily import Control
-    from tests.test_financial_daily_origin import treasury_raw
+    from tests.test_financial_daily_origin import treasury_archive_raw
 
     service = build_service(
         write=True, schema="test_financial_daily_legs_" + uuid4().hex[:10]
@@ -267,12 +267,19 @@ def test_financial_daily_derived_equal_value_retains_changed_input_versions():
     try:
         service.store.migrate()
         for i in range(2):
-            raw = treasury_raw(value="4.20" if i == 0 else "4.30")
-            if i:
-                raw = raw.replace(b"-0.12", b"-0.02")
+
+            def transport(request):
+                raw = treasury_archive_raw(
+                    real="par-real-" in request.url,
+                    value="4.20" if i == 0 else "4.30",
+                )
+                if i:
+                    raw = raw.replace(b"-0.12", b"-0.02")
+                return ClaimsResponse(200, raw)
+
             source = OriginSource(
                 controls={"home.treasury.gov": Control()},
-                transport=lambda _request: ClaimsResponse(200, raw),
+                transport=transport,
             )
             for sid in ("DGS10", "DFII10"):
                 service.store.save(source.fetch(sid, "2026-10-30", "2026-10-30"))

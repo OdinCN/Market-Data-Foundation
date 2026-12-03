@@ -376,20 +376,18 @@ class PostgresDailyStore:
         elif origin not in {"fred", "controlled_fixture"}:
             from market_data_foundation.historical.financial_daily_origin import (
                 derived_points,
-                points,
+                points_for_request,
             )
 
             parsed = (
                 derived_points(raw, start.isoformat(), end.isoformat())
                 if origin == "mdf_derived"
-                else points(
+                else points_for_request(
                     raw,
                     sid,
                     start.isoformat(),
                     end.isoformat(),
-                    period="year"
-                    if "field_tdr_date_value" in request.get("parameters", {})
-                    else "month",
+                    request,
                 )
             )
             parsed_meta = __import__("json").loads(metadata_raw)
