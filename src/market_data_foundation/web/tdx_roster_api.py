@@ -52,6 +52,7 @@ def roster_router(runtime):
                 "缺省day采用as_of前可见的最近完整TDX目录实际观测日，上午发布后即可查询；无目录刷新凭据时采用已有交易所证据日期，不使用日线盘后日期规则。",
                 "日期选定后，与显式同日查询按同一as_of选择已发布的交易所成员证据；目录独立取不晚于请求日且截至as_of可见的完整目录，同日核验不得借用后来日期。snapshot_id固定实际返回的成员快照，directory_snapshot_id单列目录凭据，交易所原件晚到不改目录观测日。",
                 "directory_observed_day是整批TDX目录的观测日，valid_through是交易所上市/退市证据截至日；membership_state仅由该证券原始生命周期证据判定，完整目录或名称差异不能将UNKNOWN升级为在市或证明单证券在目录出现。",
+                "rows[].listing_date、delist_date、lifecycle_valid_through来自选定快照的交易所证据；缺失为null。退市日为排除边界，未记录退市日或目录未列入均不足以推断当前在市。",
                 "深沪GetCount/GetCode分页，北交所GetBJDirectory；官方在市/退市原件补生命周期，二者不是可互换来源。",
                 "北交所官方分页与新旧代码映射独立留证；已知退市区间保留，未知历史代码沿革不推造。",
                 "刷新来源目录不会延长交易所证据有效期；缺失、过期和历史未知独立报告，失败不替换完整发布。",

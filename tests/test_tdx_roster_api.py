@@ -70,6 +70,35 @@ def test_local_query_filters_and_reports_stale_missing_and_history_without_sourc
         tdx_roster.published(empty, date(2026, 11, 12), require_current=True)
 
 
+def test_lifecycle_dates_are_nullable_fields_of_the_selected_publication():
+    store = published_store()
+    retired = dict(
+        market=0,
+        instrument="000004",
+        name="国华退",
+        evidence=dict(
+            listing_date="1990-12-01",
+            delist_date="2026-07-14",
+            valid_through="2026-11-12",
+        ),
+    )
+    unknown = dict(market=1, instrument="600001", name="无日期证据", evidence={})
+    store.snapshots[0]["members"].extend((retired, unknown))
+    rows = tdx_roster.query(store, date(2026, 11, 12))["rows"]
+    known, missing, active = rows
+    assert known["listing_date"] == "1990-12-01"
+    assert known["delist_date"] == "2026-07-14"
+    assert known["lifecycle_valid_through"] == "2026-11-12"
+    assert known["membership_state"] == "DELISTED_OR_TERMINATED"
+    assert known["evidence"] == retired["evidence"]
+    for field in ("listing_date", "delist_date", "lifecycle_valid_through"):
+        assert missing[field] is None
+    assert missing["membership_state"] == "UNKNOWN"
+    assert active["listing_date"] == "2020-07-27"
+    assert active["delist_date"] is None
+    assert active["membership_state"] == "ACTIVE"
+
+
 def test_actual_router_reuses_existing_jobs_and_preserves_daily_alias(
     tmp_path, monkeypatch
 ):
@@ -92,6 +121,8 @@ def test_actual_router_reuses_existing_jobs_and_preserves_daily_alias(
     ) as client:
         value = client.get("/api/r5/tdx/roster/query?day=2026-11-12&market=2").json()
         assert value["rows"][0]["instrument"] == "920002"
+        assert value["rows"][0]["listing_date"] == "2020-07-27"
+        assert value["rows"][0]["delist_date"] is None
         assert (
             client.get("/api/r5/tdx/daily/universe").json()["snapshot_id"]
             == value["snapshot_id"]
