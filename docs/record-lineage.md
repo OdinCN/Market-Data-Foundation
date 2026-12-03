@@ -1,8 +1,8 @@
-# 宏观业务记录溯源
+# 业务记录溯源
 
 在配置好 MDF-DEV 数据库及归档的环境中，按业务键和带时区的截止时间查询已发布记录。查询使用 PostgreSQL 可重复读的只读事务。原件核验通过既有 Garage 绑定或显式允许的本地归档根目录读取留存内容。
 
-核验同时返回记录定位。`verified` 表示留存原件字节的 SHA-256 与记录摘要一致。逐值对账属于另一步核验。
+核验同时返回记录定位。`verified` 表示留存原件字节的 SHA-256 与记录摘要一致。A 股日 K 更正还会先解码行情回包，核对原始交易日、值和批次。
 
 ```bash
 uv run --locked python -m scripts.mdf_record_lineage \
@@ -22,3 +22,15 @@ uv run --locked python -m scripts.mdf_record_lineage \
 默认选择截止时点可用的版本。`--revision` 可固定一个已发布修订。省略 `--verify-originals` 可只检查记录和原件定位。输出包含采集批次、观测时间、发布可用时间、原件摘要和核验结果。退出码 `0` 表示找到记录且通过所请求的核验，`1` 表示截止时点无记录，`2` 表示参数错误，`3` 表示记录已找到但原件核验未全部通过。
 
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
+
+## A 股日 K 更正
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of 2026-12-02T08:00:00+08:00 --verify-originals \
+  --archive-root "$MDF_TDX_ARCHIVE_ROOT" stock-correction SH "$MDF_TDX_CODE" "$MDF_TDX_DAY"
+```
+
+默认选择在截止时点已发布的最近一次更正。`--revision` 接受更正后的批次号或 `来源/批次号`。两侧的值、批次和发布时间单独返回。
+
+本地归档根目录应包含 P0 日 K 回包。程序检查更正前后的回包摘要、请求标识和行值。原件缺失或不匹配时，结果指出缺证据的一侧，核验命令返回 `3`。

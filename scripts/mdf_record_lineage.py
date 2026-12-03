@@ -43,6 +43,21 @@ def month_start(value):
     raise argparse.ArgumentTypeError("month must use YYYY-MM")
 
 
+def trading_day(value):
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError("trading day must use YYYY-MM-DD")
+
+
+def security_code(value):
+    if not re.fullmatch(r"[0-9]{6}", value):
+        raise argparse.ArgumentTypeError("security code must contain six digits")
+    return value
+
+
 def positive_revision(value):
     try:
         revision = int(value)
@@ -69,6 +84,15 @@ def parser():
     macro.add_argument("series_id")
     macro.add_argument("month", type=month_start)
     macro.add_argument("--revision", type=positive_revision)
+    correction = routes.add_parser(
+        "stock-correction", help="A-share daily bar correction"
+    )
+    correction.add_argument("exchange", type=str.upper, choices=("SH", "SZ", "BJ"))
+    correction.add_argument("code", type=security_code)
+    correction.add_argument("day", type=trading_day)
+    correction.add_argument(
+        "--revision", help="pin a visible new batch by ID or source/ID"
+    )
     for adapter in (lineage_macro_agencies, lineage_macro_releases):
         adapter.register_routes(routes, revision_type=positive_revision)
     return root
@@ -110,6 +134,20 @@ def lookup(conn, args):
             data_type_code=args.data_type_code,
             **context,
         )
+    if args.asset == "stock-correction":
+        from market_data_foundation.historical.lineage_corrections import (
+            lookup_stock_correction,
+        )
+
+        return lookup_stock_correction(
+            conn,
+            exchange=args.exchange,
+            code=args.code,
+            day=args.day,
+            archive_roots=args.archive_root,
+            **context,
+        )
+
     from market_data_foundation.historical.lineage_macro import lookup_macro
 
     return lookup_macro(
