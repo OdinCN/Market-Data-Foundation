@@ -49,3 +49,17 @@ uv run --locked python -m scripts.mdf_record_lineage \
 连接角色须能读取现有公告与成交证据表，执行账户须能读取配置的归档目录。见证查询和公告查询沿用同一个只读事务。
 
 没有可见的正成交量见证时，成交状态显示为未核验。公告或成交回包无法绑定时，核验结果会列出证据缺口。用法及字段见 [逐日日历 SQL](tdx-trading-calendar-sql.md)。
+
+## A 股名册
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_ROSTER_CUTOFF" --verify-originals \
+  --archive-root "$MDF_ROSTER_ARCHIVE_ROOT" \
+  --archive-root "$MDF_TDX_ARCHIVE_ROOT" \
+  stock-roster "$MDF_ROSTER_EXCHANGE" "$MDF_ROSTER_CODE" --day "$MDF_ROSTER_DAY"
+```
+
+命令沿用产品名册的发布规则，返回官方上市或退市依据以及行情目录成员证据。省略 `--day` 时使用产品名册默认日期。`--revision` 可用快照 ID 固定生命周期和业务行发布，当日目录发布继续按截止点选择。
+
+沪深目录见证保留成员在原始回包中的位置，北交所目录见证保留压缩包及成员中的位置。原件缺失或错配会显示在对应证据上。查询使用配置的证据读取账户，执行账户需能读取指定归档目录。
