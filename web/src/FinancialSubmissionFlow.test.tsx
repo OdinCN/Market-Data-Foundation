@@ -302,9 +302,11 @@ it("resume keeps the original execution route and posts only its original reques
   );
   const resume = await screen.findByRole("button", { name: "续跑此作业" });
   expect((resume as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(
-    screen.getByRole("checkbox", { name: "我确认按原请求恢复采集" }),
-  );
+  const confirm = await screen.findByRole<HTMLInputElement>("checkbox", {
+    name: "我确认按原请求恢复采集",
+  });
+  await waitFor(() => expect(confirm.disabled).toBe(false));
+  fireEvent.click(confirm);
   await waitFor(() =>
     expect((resume as HTMLButtonElement).disabled).toBe(false),
   );
