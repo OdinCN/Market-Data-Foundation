@@ -169,6 +169,8 @@ it("cancels changes and unmounts, rejects wrong request identities and never res
       }),
     );
   const rendered = setup(transport);
+  change("开始日期", "2026-10-01");
+  change("结束日期", "2026-10-25");
   fireEvent.click(screen.getByRole("button", { name: "查询数据" }));
   expect(pending.length).toBe(1);
   change("结束日期", "2026-10-30");
