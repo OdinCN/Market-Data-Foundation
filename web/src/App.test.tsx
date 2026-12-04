@@ -399,12 +399,13 @@ it("D: projection keeps components/interfaces/assets/materials/services separate
   ).body as Catalog;
   const model = project(d, c, null);
   expect(model.components.map((c) => c.id)).toEqual(["Macro", "TDX", "KD"]);
-  expect(model.interfaces).toHaveLength(33);
+  expect(model.interfaces).toHaveLength(34);
   for (const identity of [
     "mdf.market.tdx.index.roster",
     "mdf.market.tdx.index.daily.native",
     "mdf.market.tdx.etf.directory",
     "mdf.market.tdx.etf.daily.native",
+    "mdf.market.tdx.sector.roster",
   ]) {
     expect(
       model.assets.find((a) => a.key.identity === identity)?.interfaces,

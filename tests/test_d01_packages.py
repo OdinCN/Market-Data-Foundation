@@ -165,12 +165,13 @@ def test_real_identities_source_variants_and_other_code_catalog_are_preserved(tm
         }
         directory = client.get("/api/r5/sources").json()
         assert directory["evidence_mode"] == "CODE_CONTRACTS_ONLY"
-        assert len(directory["entries"]) == 33
+        assert len(directory["entries"]) == 34
         for identity in (
             "mdf.market.tdx.index.roster",
             "mdf.market.tdx.index.daily.native",
             "mdf.market.tdx.etf.directory",
             "mdf.market.tdx.etf.daily.native",
+            "mdf.market.tdx.sector.roster",
         ):
             index = next(
                 e
@@ -194,7 +195,7 @@ def test_real_identities_source_variants_and_other_code_catalog_are_preserved(tm
                     if e["asset"]
                 }
             )
-            == 23
+            == 24
         )
 
 

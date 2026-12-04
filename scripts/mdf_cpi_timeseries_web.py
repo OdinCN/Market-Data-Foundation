@@ -161,6 +161,10 @@ def main():
         "--tdx-etf-kline-public-schema",
         help="Existing ETF public SQL reader schema; local reads only",
     )
+    parser.add_argument(
+        "--tdx-board-roster-schema",
+        help="Admitted retained board catalog schema, read only",
+    )
     parser.add_argument("--tdx-driver", type=Path)
     parser.add_argument("--tdx-endpoint")
     parser.add_argument("--allow-tdx-collect", action="store_true")
@@ -392,6 +396,13 @@ def main():
         )
 
         etf_kline_read_session = etf_kline_session(args.tdx_etf_kline_public_schema)
+    board_roster_read_session = None
+    if args.tdx_board_roster_schema:
+        from market_data_foundation.historical.tdx_board_roster_postgres import (
+            board_roster_session,
+        )
+
+        board_roster_read_session = board_roster_session(args.tdx_board_roster_schema)
     fund_roster_read_session = None
     if args.tdx_fund_public_schema:
         from market_data_foundation.historical.fund_roster_postgres import (
@@ -408,6 +419,7 @@ def main():
         index_kline_read_session=index_kline_read_session,
         fund_roster_read_session=fund_roster_read_session,
         etf_kline_read_session=etf_kline_read_session,
+        board_roster_read_session=board_roster_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
         dev_origin=tdx_runtime.options.origin
         if tdx_runtime

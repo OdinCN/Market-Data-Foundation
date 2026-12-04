@@ -2065,3 +2065,37 @@ button.strategy-switch::before {
 .collection-fields > button {
   justify-self: start;
 }
+
+.ordinary-query .tdx-board-catalog .board-directory-form {
+  display: block;
+}
+.tdx-board-catalog .board-filters,
+.tdx-board-catalog .board-result-bar,
+.tdx-board-catalog .board-result-footer {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 10px 0;
+}
+.ordinary-query .tdx-board-catalog .board-filters > label {
+  flex: 1 1 12rem;
+  max-width: 23rem;
+  margin: 0;
+}
+.ordinary-query .tdx-board-catalog .board-filters > label :is(input, select) {
+  width: 100%;
+}
+.tdx-board-catalog .board-result-bar,
+.tdx-board-catalog .board-result-footer {
+  justify-content: space-between;
+  align-items: center;
+}
+.tdx-board-catalog .board-result-bar :is(p, .tabs),
+.tdx-board-catalog .board-result-footer :is(p, label, .actions) {
+  margin: 0;
+}
+.tdx-board-catalog .board-evidence {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}

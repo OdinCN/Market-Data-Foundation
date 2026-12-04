@@ -19,6 +19,7 @@ from market_data_foundation.historical import (
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
+    tdx_board_roster_contract,
 )
 from market_data_foundation.historical.bea_pce import PCE_DEFINITION
 from market_data_foundation.historical.claims_contract import CLAIMS_DEFINITION
@@ -226,10 +227,16 @@ PACKAGES = (
     ),
     PackageMetadata(
         "tdx",
-        "TDX 日线接入包",
+        "TDX 行情接入包",
         "TDX",
-        "沪深北 A 股基础名册与原生日线。",
+        "通达信股票、指数、场内基金和板块的本地名录与原生行情能力。",
         (
+            CapabilityView(
+                capability_id=tdx_board_roster_contract.CAPABILITY_ID,
+                title=tdx_board_roster_contract.TITLE,
+                definition_ref=ref(tdx_board_roster_contract.DEFINITION),
+                required_sources=["TDX"],
+            ),
             CapabilityView(
                 capability_id=etf_kline_contract.CAPABILITY_ID,
                 title=etf_kline_contract.TITLE,
@@ -409,6 +416,7 @@ class PackageCatalog:
                 index_kline_contract.CAPABILITY_ID,
                 fund_roster_contract.CAPABILITY_ID,
                 etf_kline_contract.CAPABILITY_ID,
+                tdx_board_roster_contract.CAPABILITY_ID,
             }
         ]
 
