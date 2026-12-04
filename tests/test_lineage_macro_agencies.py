@@ -158,8 +158,8 @@ class History:
             evidence_url="https://example.invalid/withdrawal"
             if status == "withdrawn"
             else None,
-            **extra,
         )
+        values.update(extra)
         self.db.execute(
             f"INSERT INTO {schema}.revisions ({','.join(values)}) "
             f"VALUES ({','.join('?' for _ in values)})",
@@ -391,6 +391,44 @@ def test_native_units_and_shared_decimal_precision(
     history.add((case[0], case[1], comparison), value=previous)
     result = lineage.lookup(history, _args(case))
     assert result["calculations"][metric]["value"] == expected
+
+
+def test_gdp_null_source_metadata_stays_on_its_available_revision(history):
+    case = ("bea-gdp", "A019RY", date(2040, 7, 1))
+    official_null = {
+        "bea": {"DataValue": "(NA)"},
+        "retained_notes": [{"NoteText": "Synthetic source note"}],
+        "source_missing_reason": "official_null",
+    }
+    numeric = {
+        "bea": {"DataValue": "21.25"},
+        "retained_notes": [],
+        "source_missing_reason": None,
+    }
+    history.add(case, value=None, provider_extra=official_null)
+    history.add(
+        case,
+        value="21.25",
+        revision=2,
+        observed=LATER,
+        available=LATER,
+        provider_extra=numeric,
+    )
+    assert (
+        lineage.lookup(
+            history, _args(case, cutoff=AVAILABLE - timedelta(microseconds=1))
+        )
+        is None
+    )
+    at_release = lineage.lookup(history, _args(case))
+    pinned = lineage.lookup(history, _args(case, cutoff=LATER, revision=1))
+    for fact in (at_release, pinned):
+        assert fact["value"] is None
+        assert fact["availability"] == "source_unavailable"
+        assert fact["provider_extra"] == official_null
+    latest = lineage.lookup(history, _args(case, cutoff=LATER))
+    assert latest["value"] == "21.25"
+    assert latest["provider_extra"] == numeric
 
 
 def test_official_gdp_contribution_is_not_recomputed_or_scaled(history):

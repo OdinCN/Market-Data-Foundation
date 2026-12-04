@@ -15,7 +15,10 @@ from market_data_foundation.historical.bls_timeseries_profile import (
 )
 from market_data_foundation.historical.cpi_request_control import CpiRequestControl
 from market_data_foundation.historical.cpi_timeseries import month_range
-from market_data_foundation.historical.cpi_timeseries_source import CpiSourceError
+from market_data_foundation.historical.cpi_timeseries_source import (
+    CpiSourceError,
+    SourceBatch,
+)
 from market_data_foundation.historical.cpi_timeseries_store import (
     InMemoryTimeSeriesStore,
     _provider_calculations,
@@ -86,8 +89,6 @@ class Source:
         self.overrides = {}
 
     def fetch(self, series, start, end):
-        from market_data_foundation.historical.cpi_timeseries_source import SourceBatch
-
         self.calls.append((series, start, end))
         raw = response(series, month_range(start, end), self.overrides)
         return (
@@ -195,6 +196,51 @@ def test_readback_changed_only_and_same_available_cutoff(setup):
     assert store.status()["revision_count"] == 2
     assert first["points"][0]["revision"] == 1
     assert "not official first release" in first["calculation_method"]
+
+
+def test_jolts_wire_claims_follow_available_history(setup):
+    service, store, source = setup
+    month = "2040-06"
+    start = datetime(2040, 8, 1, tzinfo=UTC)
+    series_ids = (OPENINGS,)
+    cases = [
+        ([{"code": "P", "text": "Synthetic preliminary"}], {"1": "-12"}, True, None),
+        ([{"code": "R", "text": "Synthetic revised"}], {"1": "0"}, None, True),
+        ([{}], {}, None, None),
+    ]
+    for revision, (footnotes, net, _, _) in enumerate(cases, start=1):
+        source.at = start + timedelta(days=revision - 1)
+        wire = json.loads(response(series_ids, (month,)))
+        cell = wire["Results"]["series"][0]["data"][0]
+        cell["footnotes"] = footnotes
+        cell["calculations"]["net_changes"] = net
+        raw = json.dumps(wire).encode()
+        points = parse_response(raw, series_ids, month, month)
+        saved = store.save_batches(
+            (SourceBatch(points, raw, {"seriesid": list(series_ids)}, source.at, 1),)
+        )
+        assert saved["saved_points"] == 1
+        assert saved["saved_revisions"] == int(revision > 1)
+
+    assert not service.query_range(
+        month, month, series_ids=series_ids, as_of=start - timedelta(microseconds=1)
+    )["points"]
+    for revision, (footnotes, net, preliminary, revised) in enumerate(cases, start=1):
+        (point,) = service.query_range(
+            month,
+            month,
+            series_ids=series_ids,
+            as_of=start + timedelta(days=revision - 1),
+        )["points"]
+        assert point["revision"] == revision
+        assert point["provider_status"] == {
+            "preliminary": preliminary,
+            "revised": revised,
+            "footnotes": [note for note in footnotes if note],
+            "basis": "provider_footnotes_only",
+        }
+        assert point["provider_calculations"]["net_changes"] == net
+    assert not source.calls
 
 
 def test_null_gaps_zero_denominator_and_unknown_provider_status(setup):

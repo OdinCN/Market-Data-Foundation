@@ -255,6 +255,66 @@ def test_m3_dataset_and_series_are_both_parts_of_business_identity(db):
     assert call(db, M3)["collection_id"] == "synthetic-collection"
 
 
+@pytest.mark.parametrize(
+    "family,previous,new",
+    [
+        (
+            CLAIMS,
+            {"realtime_start": "2040-01-17", "realtime_end": "2040-01-23"},
+            {"realtime_start": "2040-01-24", "realtime_end": "2040-01-30"},
+        ),
+        (
+            M3,
+            {
+                "raw_sha256": digest(b"synthetic M3 source one"),
+                "time_slot_id": "fixture-slot-1",
+                "report_stage": "full",
+                "unit": "million_current_usd",
+                "seasonal_adjustment": "SA",
+                "frequency": "monthly",
+            },
+            {
+                "raw_sha256": digest(b"synthetic M3 source two"),
+                "time_slot_id": "fixture-slot-2",
+                "report_stage": "full",
+                "unit": "million_current_usd",
+                "seasonal_adjustment": "SA",
+                "frequency": "monthly",
+            },
+        ),
+    ],
+)
+def test_claims_and_m3_json_stays_on_its_selected_history_row(
+    db, family, previous, new
+):
+    first = STAMP + timedelta(seconds=1)
+    second = first + timedelta(minutes=1)
+    db.add(family, value="12", available=first, extra=previous)
+    db.add(
+        family,
+        value="24",
+        revision=2,
+        observed=first,
+        available=second,
+        extra=new,
+    )
+    assert call(db, family, cutoff=first - timedelta(microseconds=1)) is None
+    selected = call(db, family, cutoff=second - timedelta(microseconds=1))
+    pinned = call(db, family, cutoff=second, revision=1)
+    for fact in (selected, pinned):
+        assert fact["value"] == "12"
+        assert fact["source_fields"] == previous
+        if family == M3:
+            assert fact["originals"][1]["sha256"] == previous["raw_sha256"]
+            assert (
+                fact["originals"][1]["selector"]["time_slot_id"]
+                == previous["time_slot_id"]
+            )
+    latest = call(db, family, cutoff=second)
+    assert latest["value"] == "24"
+    assert latest["source_fields"] == new
+
+
 def test_claims_uses_product_arithmetic_and_same_cutoff_operands(db):
     observations = []
     for n, value in enumerate(("10.250", "4", "0", "7.125")):

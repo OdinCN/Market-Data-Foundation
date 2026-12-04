@@ -152,6 +152,14 @@ def project(snapshot, selected, start, end):
 
                 provenance = credit_binding(sid, origin=origin)
             extra = row[4] if row else {}
+            policy_date = None
+            if row and metric.policy_effective:
+                stored_date = row[13] if len(row) > 13 else None
+                policy_date = (
+                    stored_date.isoformat()
+                    if stored_date is not None
+                    else extra.get("policy_effective_date", at)
+                )
             rows.append(
                 dict(
                     dataset_id=DATASET_ID,
@@ -175,9 +183,7 @@ def project(snapshot, selected, start, end):
                     identity=provenance.get("identity"),
                     source_publication_at=None,
                     source_available_at=None,
-                    policy_effective_date=extra.get("policy_effective_date", at)
-                    if row and metric.policy_effective
-                    else None,
+                    policy_effective_date=policy_date,
                     policy_announcement_at=None,
                     revision=row[2] if row else None,
                     observed_at=row[6].isoformat() if row else None,
