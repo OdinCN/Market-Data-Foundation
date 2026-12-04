@@ -11,7 +11,10 @@ catalog remains responsible for runtime visibility and permissions. Source deep
 links must match the exact asset/revision; neither registration nor an empty
 local read authorizes a provider fallback.
 
-Read-only assets register in `READ_ONLY_RUNTIME_ASSET_READERS`. The exchange fund
+Read-only assets register in `READ_ONLY_RUNTIME_ASSET_READERS`. ETF native day/week bars use
+`mdf.market.tdx.etf.daily.native@r1` and the existing daily query route with
+`period`; their local-only assembly and bounded compatibility are documented in
+[etf-native-local-read.md](etf-native-local-read.md). The exchange fund
 directory uses `mdf.market.tdx.etf.directory@r1` and the existing ETF list read
 paths, with no collection registration. Its bounded compatibility and temporal
 identity rules are documented in [exchange-fund-roster-read.md](exchange-fund-roster-read.md).

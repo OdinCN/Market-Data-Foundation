@@ -7,7 +7,11 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 
-from market_data_foundation.historical import fund_roster_contract, index_kline_contract
+from market_data_foundation.historical import (
+    etf_kline_contract,
+    fund_roster_contract,
+    index_kline_contract,
+)
 from market_data_foundation.historical.bls_timeseries_profile import (
     CONSUMPTION_PROFILE,
     CPI_PROFILE,
@@ -1325,12 +1329,14 @@ class TimeSeriesRuntime(ReadonlyRuntime):
             index_roster = getattr(self, "index_roster_read_session", None)
             index_kline = getattr(self, "index_kline_read_session", None)
             fund_roster = getattr(self, "fund_roster_read_session", None)
+            etf_kline = getattr(self, "etf_kline_read_session", None)
             tdx_runtime = getattr(self, "tdx_runtime", None)
             for cap in self.packages.catalog.package("tdx").capabilities:
                 session = {
                     INDEX_ROSTER_CAPABILITY: index_roster,
                     index_kline_contract.CAPABILITY_ID: index_kline,
                     fund_roster_contract.CAPABILITY_ID: fund_roster,
+                    etf_kline_contract.CAPABILITY_ID: etf_kline,
                 }.get(cap.capability_id)
                 if session:
                     holding = "unknown"
@@ -1439,6 +1445,7 @@ def create_timeseries_preview(
     index_roster_read_session=None,
     index_kline_read_session=None,
     fund_roster_read_session=None,
+    etf_kline_read_session=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
@@ -1462,6 +1469,7 @@ def create_timeseries_preview(
     runtime.index_roster_read_session = index_roster_read_session
     runtime.index_kline_read_session = index_kline_read_session
     runtime.fund_roster_read_session = fund_roster_read_session
+    runtime.etf_kline_read_session = etf_kline_read_session
     runtime.packages.tdx_runtime = tdx_runtime
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
@@ -1556,6 +1564,9 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_index_kline_api import kline_router
 
     app.include_router(kline_router(read_session=index_kline_read_session))
+    from market_data_foundation.web.tdx_etf_kline_api import etf_kline_router
+
+    app.include_router(etf_kline_router(read_session=etf_kline_read_session))
     app.state.tdx_runtime = tdx_runtime
     app.state.timeseries_runtime = runtime
 
@@ -1654,6 +1665,8 @@ def create_timeseries_preview(
                     fund_roster_contract.PREFIX,
                     index_kline_contract.PREFIX,
                     index_kline_contract.INSTRUMENTS,
+                    etf_kline_contract.PREFIX,
+                    etf_kline_contract.WEEKLY,
                 )
             ):
                 if (
