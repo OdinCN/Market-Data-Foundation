@@ -3,6 +3,7 @@
 import socket
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -352,3 +353,23 @@ def test_connection_sets_read_only_repeatable_snapshot_before_any_read():
     ]
     with pytest.raises(ContractError, match="unsafe_board_kline_public_namespace"):
         board_kline_session("public", connector=Connection)
+
+
+@pytest.mark.parametrize("period", ("1w", "week"))
+def test_week_query_accepts_day_as_single_date_without_changing_catalog_cutoff(period):
+    day = date.fromisoformat(DAY)
+    cutoff = datetime.fromisoformat(AS_OF)
+    store = Mock()
+    store.catalog.return_value = BOARD_VERSION
+    store.selected_version.return_value = WEEK_VERSION
+    store.bars.return_value = {"rows": [], "total": 0}
+    service = BoardKline(store, lambda: cutoff)
+
+    result = service.query(period=period, day=day, start=day, as_of=cutoff)
+    assert result["snapshot_id"] == WEEK_VERSION
+    store.catalog.assert_called_once_with(cutoff, None, None)
+    assert store.bars.call_args.kwargs["start"] == day
+    assert store.bars.call_args.kwargs["end"] == day
+    with pytest.raises(ContractError, match="tdx_board_kline_range"):
+        service.query(period=period, day=day, end=date(2026, 12, 4))
+    assert store.bars.call_count == 1

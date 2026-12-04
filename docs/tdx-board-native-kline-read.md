@@ -2,7 +2,7 @@
 
 资产 `mdf.market.tdx.sector.daily.native@r1` 使用一个工作台查询原生日 K 和原生周 K。可从板块名录已验证的普通板块跳转，查询使用完整身份，例如 `tdx:board:sh:880302`。统计指数的字段含义见板块名录详情。
 
-- `GET /api/r5/tdx/sector/daily/query` 接受 `period=1d|1w`，支持单板块和横截面。提供成对的 `start`、`end` 时按闭区间查询，两者相同可查一个日期。周 K 将日期映射到所处交易周，保留原生周起止、原生日、实收时刻、发布时点和收周状态。
+- `GET /api/r5/tdx/sector/daily/query` 接受 `period=1d|1w`，支持单板块和横截面。提供成对的 `start`、`end` 时按闭区间查询，两者相同可查一个日期。周 K 将日期映射到所处交易周，保留原生周起止、原生日、实收时刻、发布时点和收周状态。周线 `day` 可作周内单日期别名，同时给出区间时须与该日一致。
 - `GET /api/r5/tdx/sector/daily/instruments` 查询普通板块选择器。筛选分类可用 `all`、`industry`、`concept`、`style` 和 `region`。
 - 带时区的 `as_of` 是行情和名录共同的可见截止。后续页沿用首查截止、`board_version` 及返回的行情版本。当日线结果跨发布时使用行级发布身份和首查截止实现稳定翻页。周线使用同一已选原生发布。
 - `identity_evidence=published_directory` 表示所钉名录可证该行的身份和名称。 `retained_identity` 表示普通行情关系留存该原生代码，所钉名录没有对应证据，名称留空。行情横截面覆盖本地行情留存。

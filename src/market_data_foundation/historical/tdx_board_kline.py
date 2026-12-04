@@ -196,6 +196,13 @@ class BoardKline:
         local_only="true",
     ):
         require(local_only in ("true", "false", "0", "1"), "tdx_board_kline_local_only")
+        if day is not None and PERIODS.get(period) == "1w":
+            require(
+                all(value in (None, day) for value in (start, end)),
+                "tdx_board_kline_range",
+            )
+            start = end = day
+            day = None
         require(
             (start is None) == (end is None) and (start is None or start <= end),
             "tdx_board_kline_range",

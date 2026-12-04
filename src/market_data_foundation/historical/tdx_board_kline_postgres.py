@@ -140,9 +140,9 @@ class PostgresBoardKlineStore:
     def has_data(self, cutoff):
         return self.fetch(
             self.sql(
-                """SELECT EXISTS (SELECT FROM {schema}.daily_at(%s) LIMIT 1)
-                    OR EXISTS (SELECT FROM {schema}.weekly_at(
-                        %s,NULL,NULL,NULL,NULL,NULL,0,1)) AS present"""
+                """SELECT EXISTS (SELECT FROM {schema}.weekly_at(
+                        %s,NULL,NULL,NULL,NULL,NULL,0,1))
+                    OR EXISTS (SELECT FROM {schema}.daily_at(%s) LIMIT 1) AS present"""
             ),
             (cutoff, cutoff),
         )[0]["present"]
