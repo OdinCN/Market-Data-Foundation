@@ -670,7 +670,7 @@
               "$ref": "#/components/schemas/DirectoryEntryDTO-Output"
             },
             "type": "array",
-            "maxItems": 34,
+            "maxItems": 35,
             "title": "Entries"
           },
           "families": {

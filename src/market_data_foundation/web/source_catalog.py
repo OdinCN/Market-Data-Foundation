@@ -28,6 +28,7 @@ from market_data_foundation.historical import (
     fund_roster_contract,
     index_kline_contract,
     index_roster_contract,
+    tdx_board_kline_contract,
     tdx_board_roster_contract,
     tdx_roster,
 )
@@ -116,7 +117,7 @@ from market_data_foundation.historical.tdx_recent_daily import (
 )
 from market_data_foundation.web.dto import DTO
 
-MAX_ENTRIES = 34
+MAX_ENTRIES = 35
 Domain = Literal["Macro", "TDX", "KD"]
 
 
@@ -495,6 +496,17 @@ def directory(query: DirectoryQuery) -> DirectoryDTO:
             tdx_board_roster_contract.SOURCE,
             None,
             tdx_board_roster_contract.DEFINITION,
+        )
+    )
+    entries.append(
+        _entry(
+            "TDX",
+            "TDX",
+            "tdx_board_kline_contract",
+            "SOURCE",
+            tdx_board_kline_contract.SOURCE,
+            None,
+            tdx_board_kline_contract.DEFINITION,
         )
     )
     entries.extend(

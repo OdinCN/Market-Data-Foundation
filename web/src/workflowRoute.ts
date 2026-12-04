@@ -25,6 +25,8 @@ export function route(): Route {
     "as_of",
     "version",
     "index_snapshot_id",
+    "sector_id",
+    "board_version",
     "tab",
     "job",
     "diagnostic",
@@ -91,6 +93,14 @@ export function route(): Route {
       fields.get("asset_revision") !== "r1" ||
       !fields.get("version") ||
       !fields.get("as_of");
+  if (fields.has("sector_id") || fields.has("board_version"))
+    invalid ||=
+      view !== "assets" ||
+      fields.get("asset") !== "mdf.market.tdx.sector.daily.native" ||
+      fields.get("asset_revision") !== "r1" ||
+      (fields.has("sector_id") &&
+        !/^tdx:board:sh:[0-9]{6}$/.test(fields.get("sector_id")!)) ||
+      (fields.has("board_version") && !fields.has("as_of"));
   fields.set("view", view);
   fields.set("ui", "r5");
   fields.delete("page");
