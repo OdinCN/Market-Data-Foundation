@@ -67,7 +67,8 @@ function fixture(fail = false) {
         {
           market: 2,
           instrument: offset ? "920003" : "920002",
-          name: "fixture",
+          name: "N测试",
+          roster_name: "测试",
           membership_state: "ACTIVE",
           evidence: { listing_date: "2020-07-27", old_code: "430002" },
         },
@@ -105,12 +106,17 @@ it("uses explicit roster query, shared microsecond cutoff, live preview, one ser
   fireEvent.pointerDown(query);
   expect(query.closest("form")!.checkValidity()).toBe(true);
   fireEvent.click(query);
-  await screen.findByRole("region", { name: "名册结果" });
+  const result = await screen.findByRole("region", { name: "名册结果" });
+  expect(within(result).getByRole("cell", { name: "N测试" })).toBeTruthy();
+  expect(within(result).queryByRole("cell", { name: "测试" })).toBeNull();
   expect(f.calls.filter((c) => c.path.includes("/query"))).toHaveLength(1);
   fireEvent.click(screen.getByRole("tab", { name: "原始响应" }));
   expect(screen.getByLabelText("原始 HTTP 正文").textContent).toContain(
     '"old_code":"430002"',
   );
+  expect(
+    JSON.parse(screen.getByLabelText("原始 HTTP 正文").textContent!).rows[0],
+  ).toMatchObject({ name: "N测试", roster_name: "测试" });
   fireEvent.click(screen.getByRole("tab", { name: "表格" }));
   fireEvent.click(
     within(screen.getByLabelText("TDX 名册 结果分页")).getByRole("button", {

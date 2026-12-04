@@ -411,10 +411,15 @@ def build_roster(manifest, provider_snapshot):
         for row in rows:
             if row["STOCK_TYPE"] not in {"1", "8"}:
                 continue
+            # SEC_NAME_CN is the session's trading short name, including exchange
+            # designations. Older retained reports may only carry the company name.
+            trading_name = row.get("SEC_NAME_CN")
+            if not isinstance(trading_name, str) or trading_name.strip() in {"", "-"}:
+                trading_name = row["COMPANY_ABBR"]
             add(
                 1,
                 row["A_STOCK_CODE"],
-                row["COMPANY_ABBR"],
+                trading_name,
                 date.fromisoformat(row["LIST_DATE"]).isoformat(),
                 None if row["DELIST_DATE"] == "-" else row["DELIST_DATE"],
                 proof,
@@ -502,6 +507,11 @@ def build_roster(manifest, provider_snapshot):
                 and evidence.get("delist_date") is None,
                 "tdx_bj_listing_conflict",
             )
+            if bj_current is not None:
+                # The filing confirms the listing date. The dated census carries
+                # the exchange trading name, including its first-session N.
+                evidence["listing_evidence"] = proof
+                continue
             del members[2, code]
         add(
             2,

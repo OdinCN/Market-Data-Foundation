@@ -110,6 +110,88 @@ def sheet(rows):
     return raw.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("listed", "through", "names"),
+    [
+        # Main boards, STAR/ChiNext and BSE across the first six sessions.
+        ("2026-12-02", "2026-12-02", ("N沪股", "N科创样本", "N深股", "N创股", "N北股")),
+        ("2026-12-02", "2026-12-03", ("C沪股", "C科创样本", "C深股", "C创股", "北股")),
+        ("2026-12-02", "2026-12-08", ("C沪股", "C科创样本", "C深股", "C创股", "北股")),
+        ("2026-12-02", "2026-12-09", ("沪股", "科创样本", "深股", "创股", "北股")),
+        # Pre-reform main boards and an already registration-based STAR transfer.
+        ("2022-12-01", "2022-12-02", ("沪股", "C转板", "深股", "C创股", "北股")),
+    ],
+)
+def test_roster_replays_each_exchanges_trading_name(
+    tmp_path, monkeypatch, listed, through, names
+):
+    sh_main, sh_star, sz_main, sz_chinext, bj_name = names
+
+    def sse(code, trading_name):
+        row = dict(
+            STOCK_TYPE="1" if code.startswith("60") else "8",
+            A_STOCK_CODE=code,
+            COMPANY_ABBR="N公司旧称",
+            SEC_NAME_CN=trading_name,
+            LIST_DATE=listed,
+            DELIST_DATE="-",
+        )
+        return json.dumps(dict(result=[row], pageHelp=dict(total=1))).encode()
+
+    bj_row = dict(xxzqdm="920998", xxzqjc=bj_name, fxssrq=listed, xxjsrq=through)
+    bj_page = dict(
+        number=0, totalPages=1, totalElements=1, numberOfElements=1, content=[bj_row]
+    )
+    originals = {
+        "sh_main": sse("605998", sh_main),
+        "sh_star": sse("688998", sh_star),
+        "sz_current": sheet(
+            [
+                ["A股代码", "A股简称", "A股上市日期"],
+                ["001998", sz_main, listed],
+                ["301998", sz_chinext, listed],
+            ]
+        ),
+        "sz_terminated": sheet([["证券代码"], [""]]),
+        "bj_mapping": b"<table></table>",
+        "bj_current_page_0": ("null(" + json.dumps([bj_page]) + ")").encode(),
+        "bj_listed_920998": b"listing notice",
+    }
+    # A listing notice gives the ordinary name; the same session's BSE roster
+    # is the evidence for the trading name, including the IPO prefix.
+    monkeypatch.setattr(
+        "market_data_foundation.historical.tdx_p0_roster.bse_listing_notice",
+        lambda *args: (listed, "北股"),
+    )
+    sources = []
+    for kind, raw in originals.items():
+        path = tmp_path / kind
+        path.write_bytes(raw)
+        sources.append(
+            dict(
+                kind=kind,
+                path=str(path),
+                sha256=sha256(raw).hexdigest(),
+                received_at=through + "T08:00:00+00:00",
+            )
+        )
+    snapshot = build_roster(
+        dict(valid_through=through, sources=sources),
+        dict(snapshot_id="provider", members=[]),
+    )
+    members = {m["instrument"]: m for m in snapshot["members"]}
+    assert {k: v["name"] for k, v in members.items()} == {
+        "605998": sh_main,
+        "688998": sh_star,
+        "001998": sz_main,
+        "301998": sz_chinext,
+        "920998": bj_name,
+    }
+    evidence = members["920998"]["evidence"]
+    assert evidence["kind"] == "bj_current_page_0"
+    assert evidence["listing_evidence"]["kind"] == "bj_listed_920998"
+
+
 def test_originals_replay_cdr_retired_and_bj_selected_layer_boundary(tmp_path):
     sh = dict(
         result=[
@@ -168,6 +250,7 @@ def test_originals_replay_cdr_retired_and_bj_selected_layer_boundary(tmp_path):
     members = {(m["market"], m["instrument"]): m for m in snapshot["members"]}
     assert (1, "689009") not in members
     assert len(members) == 4
+    assert members[1, "600001"]["name"] == "retired"
     assert lifecycle(members[0, "000003"], date(2002, 6, 13)) == "ACTIVE"
     assert (
         lifecycle(members[0, "000003"], date(2002, 6, 14)) == "DELISTED_OR_TERMINATED"
