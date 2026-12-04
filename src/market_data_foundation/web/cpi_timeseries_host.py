@@ -11,6 +11,7 @@ from market_data_foundation.historical import (
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
+    tdx_board_kline_contract,
     tdx_board_roster_contract,
 )
 from market_data_foundation.historical.bls_timeseries_profile import (
@@ -1332,6 +1333,7 @@ class TimeSeriesRuntime(ReadonlyRuntime):
             fund_roster = getattr(self, "fund_roster_read_session", None)
             etf_kline = getattr(self, "etf_kline_read_session", None)
             board_roster = getattr(self, "board_roster_read_session", None)
+            board_kline = getattr(self, "board_kline_read_session", None)
             tdx_runtime = getattr(self, "tdx_runtime", None)
             for cap in self.packages.catalog.package("tdx").capabilities:
                 session = {
@@ -1340,6 +1342,7 @@ class TimeSeriesRuntime(ReadonlyRuntime):
                     fund_roster_contract.CAPABILITY_ID: fund_roster,
                     etf_kline_contract.CAPABILITY_ID: etf_kline,
                     tdx_board_roster_contract.CAPABILITY_ID: board_roster,
+                    tdx_board_kline_contract.CAPABILITY_ID: board_kline,
                 }.get(cap.capability_id)
                 if session:
                     holding = "unknown"
@@ -1450,6 +1453,7 @@ def create_timeseries_preview(
     fund_roster_read_session=None,
     etf_kline_read_session=None,
     board_roster_read_session=None,
+    board_kline_read_session=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
@@ -1475,6 +1479,7 @@ def create_timeseries_preview(
     runtime.fund_roster_read_session = fund_roster_read_session
     runtime.etf_kline_read_session = etf_kline_read_session
     runtime.board_roster_read_session = board_roster_read_session
+    runtime.board_kline_read_session = board_kline_read_session
     runtime.packages.tdx_runtime = tdx_runtime
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
@@ -1575,6 +1580,9 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_board_roster_api import board_roster_router
 
     app.include_router(board_roster_router(read_session=board_roster_read_session))
+    from market_data_foundation.web.tdx_board_kline_api import board_kline_router
+
+    app.include_router(board_kline_router(read_session=board_kline_read_session))
     app.state.tdx_runtime = tdx_runtime
     app.state.timeseries_runtime = runtime
 

@@ -1,0 +1,275 @@
+"""Local read policy for retained ordinary TDX board quotes."""
+
+import re
+from datetime import date
+from decimal import Decimal
+
+from market_data_foundation.canonical.model import instant, require
+
+PERIODS = {"1d": "1d", "day": "1d", "1w": "1w", "week": "1w"}
+CATEGORIES = ("industry", "concept", "style", "region")
+PRICE_FIELDS = ("open", "high", "low", "close")
+NATIVE_UNITS = ("0.001 index point", "lot", "0.001 CNY")
+
+
+def board_identity(value):
+    if value is None:
+        return None
+    require(
+        re.fullmatch(r"(?:(?:tdx:board:)?sh:?)?[0-9]{6}", value)
+        or re.fullmatch(
+            r"tdx:(?:industry|concept|style|region):[a-z0-9_.-]{1,80}:[0-9]{6}", value
+        ),
+        "tdx_board_kline_identity",
+    )
+    return "tdx:board:sh:" + value[-6:]
+
+
+def public_bar(item, period, category):
+    row = {
+        key: item.get(key)
+        for key in (
+            "sector_id",
+            "quote_code",
+            "name",
+            "trading_day",
+            "native_price_unit",
+            "native_volume_unit",
+            "native_amount_unit",
+        )
+    }
+    row.update(
+        market=1,
+        exchange="SH",
+        period=period,
+        storage="persisted",
+        price_basis="native",
+    )
+    for field in (*PRICE_FIELDS, "volume", "amount"):
+        row[field] = item.get(field + "_native")
+    row["identity_evidence"] = item.get("identity_evidence", "retained_identity")
+    price_verified, volume_verified, amount_verified = (
+        item.get("native_" + kind + "_unit") == unit
+        for kind, unit in zip(("price", "volume", "amount"), NATIVE_UNITS, strict=True)
+    )
+    if price_verified:
+        row.update(
+            price_unit="点",
+            prices={field: _scaled(row[field]) for field in PRICE_FIELDS},
+        )
+    if volume_verified:
+        row["volume_lots"] = row["volume"]
+    if amount_verified:
+        row["amount_yuan"] = _scaled(row["amount"])
+    if price_verified and volume_verified and amount_verified:
+        row["economic_units"] = "go-v1.0.0-native-board-r1"
+    elif price_verified or volume_verified or amount_verified:
+        row["economic_units"] = "PARTIAL"
+    else:
+        row["economic_units"] = "UNVERIFIED"
+    if period == "1d":
+        row.update(
+            {
+                key: item.get(key)
+                for key in (
+                    "legacy_id",
+                    "category",
+                    "snapshot_id",
+                    "available_at",
+                    "source",
+                    "bar_received_at",
+                    "evidence_snapshot_id",
+                    "evidence_available_at",
+                    "batch_observed_at",
+                    "evidence_sha256",
+                )
+            },
+            version=item["snapshot_id"],
+        )
+    else:
+        row.update(
+            {
+                key: item.get(key)
+                for key in (
+                    "categories",
+                    "snapshot_available_at",
+                    "first_available_at",
+                    "week_start",
+                    "week_end",
+                    "source_native_day",
+                    "received_at",
+                    "received_at_raw",
+                    "is_final",
+                    "raw_sha256",
+                    "content_digest",
+                )
+            },
+            category=category or next(iter(item["categories"]), None),
+            snapshot_id=item["version_identity"],
+            version=item["version_identity"],
+            available_at=item["first_available_at"],
+            source_trading_day=item["source_native_day"],
+            is_complete=item["is_final"],
+            bar_state="closed" if item["is_final"] else "partial",
+        )
+    return row
+
+
+def _scaled(value):
+    return str(Decimal(str(value)) / 1000) if value is not None else None
+
+
+class BoardKline:
+    def __init__(self, store, clock):
+        self.store, self.clock = store, clock
+
+    def has_data(self):
+        return self.store.has_data(self.clock())
+
+    def context(
+        self,
+        period,
+        category,
+        as_of,
+        day,
+        board_version,
+        snapshot_id,
+        version,
+        sector_id,
+    ):
+        require(period in PERIODS, "tdx_board_kline_period")
+        require(category in ("all", *CATEGORIES), "tdx_board_kline_category")
+        require(
+            snapshot_id is None or version is None or snapshot_id == version,
+            "tdx_board_kline_version_unavailable",
+        )
+        cutoff = as_of or self.clock()
+        instant(cutoff)
+        sector_id = board_identity(sector_id)
+        params = dict(
+            period=PERIODS[period],
+            category=None if category == "all" else category,
+            cutoff=cutoff,
+            day=day,
+            sector_id=sector_id,
+        )
+        catalog = self.store.catalog(cutoff, day, board_version)
+        params["catalog"] = catalog
+        if sector_id:
+            require(not self.store.is_statistics(params), "tdx_board_kline_identity")
+        params["version"] = self.store.selected_version(params, snapshot_id or version)
+        return params
+
+    def page(self, params, response, offset, limit):
+        return dict(
+            response,
+            offset=offset,
+            limit=limit,
+            next_offset=offset + limit if offset + limit < response["total"] else None,
+            as_of=params["cutoff"],
+            search_as_of=params["cutoff"],
+            board_version=params["catalog"],
+            snapshot_id=params["version"],
+            version=params["version"],
+            period=params["period"],
+            category=params["category"] or "all",
+            provider_requests=0,
+            local_only=True,
+        )
+
+    def query(
+        self,
+        *,
+        period="1d",
+        category="all",
+        sector_id=None,
+        start=None,
+        end=None,
+        day=None,
+        as_of=None,
+        board_version=None,
+        snapshot_id=None,
+        version=None,
+        offset=0,
+        limit=100,
+        order="desc",
+        local_only="true",
+    ):
+        require(local_only in ("true", "false", "0", "1"), "tdx_board_kline_local_only")
+        require(
+            (start is None) == (end is None) and (start is None or start <= end),
+            "tdx_board_kline_range",
+        )
+        require(
+            all(
+                value is None
+                or type(value) is date
+                and date(1990, 1, 1) <= value <= date(2100, 12, 31)
+                for value in (day, start, end)
+            ),
+            "tdx_board_kline_range",
+        )
+        require(
+            0 <= offset <= 2147483647
+            and 1 <= limit <= 1000
+            and order in ("asc", "desc"),
+            "tdx_board_kline_page",
+        )
+        params = self.context(
+            period, category, as_of, day, board_version, snapshot_id, version, sector_id
+        )
+        response = self.store.bars(
+            params, start=start, end=end, offset=offset, limit=limit, order=order
+        )
+        response["rows"] = [
+            public_bar(row, params["period"], params["category"])
+            for row in response["rows"]
+        ]
+        return self.page(params, response, offset, limit)
+
+    def instruments(
+        self,
+        *,
+        period="1d",
+        category="all",
+        selection=None,
+        sector_id=None,
+        day=None,
+        as_of=None,
+        board_version=None,
+        snapshot_id=None,
+        version=None,
+        search="",
+        offset=0,
+        limit=100,
+        local_only="true",
+    ):
+        require(local_only in ("true", "false", "0", "1"), "tdx_board_kline_local_only")
+        require(
+            day is None
+            or type(day) is date
+            and date(1990, 1, 1) <= day <= date(2100, 12, 31),
+            "tdx_board_kline_range",
+        )
+        require(
+            selection is None
+            or sector_id is None
+            or board_identity(selection) == board_identity(sector_id),
+            "tdx_board_kline_identity",
+        )
+        require(len(search) <= 100 and "\x00" not in search, "tdx_board_kline_search")
+        require(0 <= offset <= 2147483647 and 1 <= limit <= 100, "tdx_board_kline_page")
+        params = self.context(
+            period,
+            category,
+            as_of,
+            day,
+            board_version,
+            snapshot_id,
+            version,
+            selection or sector_id,
+        )
+        response = self.store.instruments(
+            params, search=search, offset=offset, limit=limit
+        )
+        return self.page(params, response, offset, limit)

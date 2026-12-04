@@ -1,0 +1,152 @@
+"""Native TDX board quotes from retained local publications."""
+
+import re
+from datetime import date, datetime
+
+from fastapi import APIRouter, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
+
+from market_data_foundation.canonical.model import ContractError, require
+from market_data_foundation.historical.tdx_board_kline import CATEGORIES, PERIODS
+from market_data_foundation.historical.tdx_board_kline_contract import PREFIX, TITLE
+
+COMMON = {
+    "period",
+    "category",
+    "sector_id",
+    "day",
+    "as_of",
+    "board_version",
+    "snapshot_id",
+    "version",
+    "offset",
+    "limit",
+    "local_only",
+}
+QUERY = COMMON | {"start", "end", "order"}
+INSTRUMENTS = COMMON | {"search", "selection"}
+HELP = dict(
+    title=TITLE,
+    dataset_id="mdf.market.tdx.sector.daily.native",
+    revision="r1",
+    endpoints={
+        method: PREFIX + "/" + method for method in ("query", "instruments", "help")
+    },
+    parameters=dict(
+        period="1d/day（默认）或 1w/week。",
+        category="all（默认）、industry、concept、style 或 region。",
+        sector_id="沪市板块身份，如 tdx:board:sh:880302；省略查询横截面。",
+        start_end="起止日期同时提供；单日用于横截面。均省略时取最新留存日或所属周。",
+        day="名录及日线发布的分类观测截止日。",
+        as_of="带时区的发布可见截止时间；下一页沿用回执。",
+        board_version="截止可见的板块名录版本；下一页沿用回执。",
+        version="snapshot_id 与 version 兼容。周线选择发布，日线跨类别默认逐行带版本。",
+        offset_limit="offset ≥ 0；行情页限 1000、选择器页限 100。",
+        search="选择器支持板块代码或名称；selection 固定一个板块。",
+        order="asc 或 desc；同行情日按板块身份排序。",
+        local_only="仅对本地留存读取，兼容 false/0 输入。",
+    ),
+    notes=[
+        "行业、概念、风格和地区的原生行情独立于统计指数。",
+        "关系支持的原生量纲为千分之一点、手和千分之一元；无证据的数值保持原生。",
+        "周线直接读取原生发布，同周任意日期查询同一周，保留未收周和接收时间。",
+        "名录、行情版本和行数来自本地留存；不推断全市场覆盖。",
+        "无同版名录归属的普通行保留行情身份；名称留空，身份标记为 retained_identity。",
+    ],
+    provider_requests=0,
+)
+
+
+def response(document, status=200):
+    return JSONResponse(
+        jsonable_encoder(document), status, headers={"Cache-Control": "no-store"}
+    )
+
+
+def parameters(request, method):
+    q = request.query_params
+    fields = QUERY if method == "query" else INSTRUMENTS
+    require(
+        all(
+            key in fields and len(q.getlist(key)) == 1 and (q[key] or key == "search")
+            for key in q
+        ),
+        "tdx_board_kline_parameters",
+    )
+    values = dict(q)
+    require(values.get("period", "1d") in PERIODS, "tdx_board_kline_period")
+    require(
+        values.get("category", "all") in ("all", *CATEGORIES),
+        "tdx_board_kline_category",
+    )
+    for key in ("offset", "limit"):
+        if key in values:
+            require(re.fullmatch(r"[0-9]{1,10}", values[key]), "tdx_board_kline_page")
+            values[key] = int(values[key])
+    require(
+        0 <= values.get("offset", 0) <= 2147483647
+        and 1 <= values.get("limit", 100) <= (1000 if method == "query" else 100),
+        "tdx_board_kline_page",
+    )
+    for key in ("day", "start", "end"):
+        if key in values:
+            require(
+                re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", values[key]),
+                "tdx_board_kline_range",
+            )
+            values[key] = date.fromisoformat(values[key])
+    for key in ("board_version", "snapshot_id", "version"):
+        if key in values:
+            require(
+                re.fullmatch(r"[A-Za-z0-9:_.@-]{1,180}", values[key]),
+                "tdx_board_kline_parameters",
+            )
+    if "as_of" in values:
+        require(len(values["as_of"]) <= 40, "tdx_board_kline_cutoff")
+        cutoff = datetime.fromisoformat(values["as_of"])
+        require(cutoff.utcoffset() is not None, "tdx_board_kline_cutoff")
+        values["as_of"] = cutoff
+    return values
+
+
+def board_kline_router(*, read_session=None):
+    router = APIRouter(prefix=PREFIX, tags=["tdx-board-native-kline-local"])
+
+    def read(request, method):
+        try:
+            values = parameters(request, method)
+            if read_session is None:
+                return response(
+                    dict(
+                        classification="tdx_board_kline_reader_not_assembled",
+                        provider_requests=0,
+                    ),
+                    503,
+                )
+            with read_session() as reader:
+                document = getattr(reader, method)(**values)
+            return response(document)
+        except ContractError as error:
+            classification, status = error.args[0], 400
+        except ValueError:
+            classification, status = "tdx_board_kline_parameters", 400
+        except Exception:
+            classification, status = "tdx_board_kline_read_unavailable", 503
+        return response(
+            dict(classification=classification, provider_requests=0), status
+        )
+
+    @router.get("/query")
+    def query(request: Request):
+        return read(request, "query")
+
+    @router.get("/instruments")
+    def instruments(request: Request):
+        return read(request, "instruments")
+
+    @router.get("/help")
+    def help():
+        return response(HELP)
+
+    return router

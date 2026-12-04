@@ -27,7 +27,7 @@ const row = {
   taxonomy: "ordinary",
   level: 2,
   quote_code: "880901",
-  quote_state: "VERIFIED",
+  quote_state: "NATIVE_CODE",
 };
 const statistics = {
   ...row,
@@ -44,15 +44,17 @@ afterEach(() => cleanup());
 
 function viewer(transport: Transport, fields = new URLSearchParams()) {
   const reader = TDX_BOARD_ROSTER_READER;
+  const navigate = vi.fn();
   render(
     <FamilyAssetReader
       family={reader}
       transport={transport}
-      navigate={vi.fn()}
+      navigate={navigate}
       generation={0}
       route={{ view: "assets", fields, invalid: false }}
     />,
   );
+  return navigate;
 }
 
 function fixture(
@@ -254,4 +256,19 @@ it("rejects a changed snapshot when reading a later page", async () => {
     "目录读取失败",
   );
   expect(screen.queryByText("错误版本板块")).toBeNull();
+});
+
+it("opens mapped ordinary bars at the list publication and historical cutoff", async () => {
+  const seen: URL[] = [];
+  const navigate = viewer(fixture(seen));
+  await screen.findByText("样本板块");
+  fireEvent.click(screen.getByRole("button", { name: "查询 K 线" }));
+  expect(navigate).toHaveBeenCalledWith("assets", {
+    asset: "mdf.market.tdx.sector.daily.native",
+    asset_revision: "r1",
+    tab: "local",
+    sector_id: row.sector_id,
+    board_version: snapshot,
+    as_of: asOf,
+  });
 });

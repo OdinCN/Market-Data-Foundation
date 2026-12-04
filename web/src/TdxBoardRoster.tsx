@@ -18,6 +18,7 @@ import {
 import { requestCpiJson, type CpiHttpExchange } from "./cpiTimeSeriesApi";
 import type { FamilyProps, RuntimeAssetReader } from "./RuntimeFamily";
 import { useVisiblePolling } from "./useVisiblePolling";
+import { TDX_BOARD_KLINE_ASSET } from "./TdxLocalBoardKline";
 import { Technical } from "./WorkflowTable";
 
 const asset = { identity: "mdf.market.tdx.sector.roster", revision: "r1" };
@@ -294,7 +295,7 @@ function Evidence({
   );
 }
 
-function Query({ transport, generation, route }: FamilyProps) {
+function Query({ transport, generation, route, navigate }: FamilyProps) {
   const [category, setCategory] = useState(() =>
     queryCategory(route.fields.get("category")),
   );
@@ -310,7 +311,11 @@ function Query({ transport, generation, route }: FamilyProps) {
   const [cutoff, setCutoff] = useState(() =>
     toBeijingIso(route.fields.get("as_of") ?? "").replace(/\+08:00$/, ""),
   );
-  const [fixed, setFixed] = useState<Publication | null>(null);
+  const [fixed, setFixed] = useState<Publication | null>(() => {
+    const snapshot = route.fields.get("version");
+    const cutoff = route.fields.get("as_of");
+    return snapshot && cutoff ? { snapshot, cutoff } : null;
+  });
   const [offset, setOffset] = useState(0);
   const [reload, setReload] = useState(0);
   const [page, setPage] = useState<Page | null>(null);
@@ -541,14 +546,35 @@ function Query({ transport, generation, route }: FamilyProps) {
                       row.quote_code ?? "未核实",
                     ]),
                 publication && row.sector_id.startsWith("tdx:board:") ? (
-                  <button
-                    type="button"
-                    className="text-link"
-                    aria-label={"板块详情 " + row.native_code}
-                    onClick={() => setSelected(row)}
-                  >
-                    详情
-                  </button>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="text-link"
+                      aria-label={"板块详情 " + row.native_code}
+                      onClick={() => setSelected(row)}
+                    >
+                      详情
+                    </button>
+                    {row.category !== "statistics" &&
+                      row.quote_code &&
+                      row.quote_state === "NATIVE_CODE" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            navigate("assets", {
+                              asset: TDX_BOARD_KLINE_ASSET.identity,
+                              asset_revision: TDX_BOARD_KLINE_ASSET.revision,
+                              tab: "local",
+                              sector_id: row.sector_id,
+                              board_version: publication.snapshot,
+                              as_of: publication.cutoff,
+                            })
+                          }
+                        >
+                          查询 K 线
+                        </button>
+                      )}
+                  </div>
                 ) : null,
               ])}
             />

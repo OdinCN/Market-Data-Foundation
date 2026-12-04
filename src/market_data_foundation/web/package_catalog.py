@@ -19,6 +19,7 @@ from market_data_foundation.historical import (
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
+    tdx_board_kline_contract,
     tdx_board_roster_contract,
 )
 from market_data_foundation.historical.bea_pce import PCE_DEFINITION
@@ -238,6 +239,12 @@ PACKAGES = (
                 required_sources=["TDX"],
             ),
             CapabilityView(
+                capability_id=tdx_board_kline_contract.CAPABILITY_ID,
+                title=tdx_board_kline_contract.TITLE,
+                definition_ref=ref(tdx_board_kline_contract.DEFINITION),
+                required_sources=["TDX"],
+            ),
+            CapabilityView(
                 capability_id=etf_kline_contract.CAPABILITY_ID,
                 title=etf_kline_contract.TITLE,
                 definition_ref=ref(etf_kline_contract.DEFINITION),
@@ -417,6 +424,7 @@ class PackageCatalog:
                 fund_roster_contract.CAPABILITY_ID,
                 etf_kline_contract.CAPABILITY_ID,
                 tdx_board_roster_contract.CAPABILITY_ID,
+                tdx_board_kline_contract.CAPABILITY_ID,
             }
         ]
 
