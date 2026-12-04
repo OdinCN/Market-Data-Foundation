@@ -368,17 +368,20 @@ def main():
                 allow_source_query=args.allow_tdx_source_query,
             )
         )
-    index_roster_read_session = None
+    index_roster_read_session = index_kline_read_session = None
     if args.tdx_index_roster_schema:
+        from market_data_foundation.historical.index_kline import index_kline_session
         from market_data_foundation.historical.index_relational_reader import (
             index_catalog_session,
         )
 
         index_roster_read_session = index_catalog_session(args.tdx_index_roster_schema)
+        index_kline_read_session = index_kline_session(args.tdx_index_roster_schema)
     app = create_timeseries_preview(
         settings,
         tdx_runtime=tdx_runtime,
         index_roster_read_session=index_roster_read_session,
+        index_kline_read_session=index_kline_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
         dev_origin=tdx_runtime.options.origin
         if tdx_runtime

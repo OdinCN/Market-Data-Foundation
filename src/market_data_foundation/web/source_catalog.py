@@ -23,7 +23,11 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_CPI_SOURCE_CANDIDATE,
     BLS_PPI_FINAL_DEMAND,
 )
-from market_data_foundation.historical import index_roster_contract, tdx_roster
+from market_data_foundation.historical import (
+    index_kline_contract,
+    index_roster_contract,
+    tdx_roster,
+)
 from market_data_foundation.historical.bea_pce import (
     PCE_BINDING_CANDIDATE,
     PCE_DEFINITION,
@@ -444,6 +448,17 @@ def directory(query: DirectoryQuery) -> DirectoryDTO:
             index_roster_contract.SOURCE,
             None,
             index_roster_contract.DEFINITION,
+        )
+    )
+    entries.append(
+        _entry(
+            "TDX",
+            "TDX",
+            "index_kline_contract",
+            "SOURCE",
+            index_kline_contract.SOURCE,
+            None,
+            index_kline_contract.DEFINITION,
         )
     )
     entries.extend(

@@ -93,6 +93,7 @@ it("queries the official series at the Beijing cutoff and locks filters and vers
               official_id: "series:csi:932000",
               official_code: "932000",
               official_name: "中证2000",
+              daily_available: true,
             }
           : first,
       ],
@@ -121,6 +122,7 @@ it("queries the official series at the Beijing cutoff and locks filters and vers
   fireEvent.click(button());
   const table = await screen.findByRole("region", { name: "指数列表结果" });
   expect(within(table).getByText("沪深300")).toBeTruthy();
+  expect(within(table).getByRole("cell", { name: "未核验" })).toBeTruthy();
   expect(within(table).getByText("上证、中证")).toBeTruthy();
   expect(
     within(table).getByText("中证指数有限公司、上海证券交易所"),
@@ -153,7 +155,8 @@ it("queries the official series at the Beijing cutoff and locks filters and vers
   });
 
   fireEvent.click(screen.getByRole("button", { name: "下一页" }));
-  await screen.findByText("中证2000");
+  const exRow = await screen.findByRole("row", { name: /中证2000/ });
+  expect(within(exRow).getByRole("cell", { name: "可用" })).toBeTruthy();
   expect(Object.fromEntries(queryUrls()[1].searchParams)).toEqual({
     ...firstParams,
     offset: "50",

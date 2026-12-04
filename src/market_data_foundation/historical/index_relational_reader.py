@@ -28,8 +28,11 @@ class IndexRelationalUnavailable(RuntimeError):
 
 
 class RelationalIndexCatalogReader:
-    def __init__(self, ledger, *, clock=lambda: datetime.now(UTC)):
+    def __init__(
+        self, ledger, *, clock=lambda: datetime.now(UTC), daily_inventory=None
+    ):
         self.ledger, self.clock = ledger, clock
+        self.daily_inventory = daily_inventory
         self._official_cache = OrderedDict()
         self._official_lock = RLock()
         self._picker = IndexPicker(self)
@@ -233,6 +236,7 @@ class RelationalIndexCatalogReader:
         # Bind pagination and stats to the same evidence head, even if a new
         # publication arrives between individual SQL reads.
         q["upper"] = context["coverage_snapshot_id"]
+        q["upper_at"] = context["coverage_available_at"]
         q["search_route"] = search_route(search)
         q["search_ids"] = (
             None if q["search_route"] else self._picker.roster_ids(snapshot, search)
@@ -253,7 +257,7 @@ class RelationalIndexCatalogReader:
             ),
             provider_requests=0,
             local_only=True,
-            daily_inventory_status="NOT_QUERIED",
+            daily_inventory_status=data["daily_inventory_status"],
             definition_revision=snapshot["definition_revision"] if snapshot else None,
             **context,
         )
@@ -434,17 +438,43 @@ class RelationalIndexCatalogReader:
             dict(q, coverage_ids=coverage_ids, search_ids=search_ids)
         )
         filtered = facts["filtered_ids"] or []
-        visible = [routes[oid] for oid in filtered if oid in routes]
+        visible = {oid: routes[oid] for oid in filtered if oid in routes}
+        inventory_recorded = False
+        if self.daily_inventory is not None and visible and not q["metadata_only"]:
+            blocked = self.revoked_periods(q)
+            holdings = self.daily_inventory(
+                [
+                    route
+                    for group in visible.values()
+                    for route in group
+                    if (route["security_id"], "1d") not in blocked
+                ],
+                cutoff=q["cutoff"],
+                upper=q["upper"],
+                upper_at=q["upper_at"],
+            )
+            if holdings is not None:
+                inventory_recorded = True
+                visible = {
+                    oid: [
+                        dict(
+                            route,
+                            daily_available=(oid, route["security_id"]) in holdings,
+                        )
+                        for route in group
+                    ]
+                    for oid, group in visible.items()
+                }
         counts = facts["counts"]
         counts.update(
             quote_bound_count=len(visible),
-            quote_route_count=sum(map(len, visible)),
+            quote_route_count=sum(map(len, visible.values())),
             quote_tested_count=sum(
-                any(r["tested_periods"] for r in group) for group in visible
+                any(r["tested_periods"] for r in group) for group in visible.values()
             ),
             quote_eligible_count=sum(
                 any(r["tested_periods"] or r["daily_available"] for r in group)
-                for group in visible
+                for group in visible.values()
             ),
             official_only_count=len(filtered) - len(visible),
         )
@@ -456,7 +486,8 @@ class RelationalIndexCatalogReader:
                 r for oid in filtered for r in native.get(oid, ())
             ),
             page_ids=page,
-            page_routes=[r for oid in page for r in routes.get(oid, ())],
+            page_routes=[r for oid in page for r in visible.get(oid, ())],
+            daily_inventory_status="RECORDED" if inventory_recorded else "NOT_QUERIED",
             page_native_states=[r for oid in page for r in native.get(oid, ())],
         )
 
@@ -801,7 +832,6 @@ class RelationalIndexCatalogReader:
             routes.sort(
                 key=lambda r: (
                     -len(r["tested_periods"]),
-                    not r["daily_available"],
                     r["quote_channel"] != "standard",
                     r["security_id"],
                 )
@@ -832,7 +862,11 @@ class RelationalIndexCatalogReader:
             row = dict(base, **member)
             row.update(
                 name=member["official_name"],
-                daily_available=None,
+                daily_available=(
+                    any(route["daily_available"] for route in routes)
+                    if routes and routes[0]["daily_available"] is not None
+                    else None
+                ),
                 tested_periods=routes[0]["tested_periods"] if routes else [],
                 route_ids=member_route_ids,
                 quote_routes=[
@@ -1130,6 +1164,12 @@ def index_catalog_session(schema, *, connector=None):
 
         connector = connect
 
+    from psycopg.errors import InsufficientPrivilege, UndefinedTable
+
+    from market_data_foundation.historical.index_kline_store import Store
+
+    store = Store(schema)
+
     @contextmanager
     def read():
         with connector() as connection, connection.transaction():
@@ -1137,6 +1177,20 @@ def index_catalog_session(schema, *, connector=None):
                 "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
             )
             ledger = PostgresLedger(connection, schema)
-            yield RelationalIndexCatalogReader(ledger, clock=ledger.server_now)
+
+            def daily_inventory(routes, **scope):
+                try:
+                    with connection.transaction():
+                        return store.daily_holdings(connection, routes, **scope)
+                except (
+                    IndexRelationalUnavailable,
+                    InsufficientPrivilege,
+                    UndefinedTable,
+                ):
+                    return None
+
+            yield RelationalIndexCatalogReader(
+                ledger, clock=ledger.server_now, daily_inventory=daily_inventory
+            )
 
     return read

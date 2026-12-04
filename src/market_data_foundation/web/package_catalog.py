@@ -15,6 +15,7 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_CPI_HEADLINES,
     BLS_PPI_FINAL_DEMAND,
 )
+from market_data_foundation.historical import index_kline_contract
 from market_data_foundation.historical.bea_pce import PCE_DEFINITION
 from market_data_foundation.historical.claims_contract import CLAIMS_DEFINITION
 from market_data_foundation.historical.consumption_contract import (
@@ -226,6 +227,12 @@ PACKAGES = (
         "沪深北 A 股基础名册与原生日线。",
         (
             CapabilityView(
+                capability_id=index_kline_contract.CAPABILITY_ID,
+                title=index_kline_contract.TITLE,
+                definition_ref=ref(index_kline_contract.DEFINITION),
+                required_sources=["TDX"],
+            ),
+            CapabilityView(
                 capability_id=INDEX_ROSTER_CAPABILITY,
                 title="指数列表",
                 definition_ref=ref(INDEX_ROSTER_DEFINITION),
@@ -380,7 +387,8 @@ class PackageCatalog:
         return [
             cap.capability_id
             for cap in self.package(package_id).capabilities
-            if cap.capability_id == INDEX_ROSTER_CAPABILITY
+            if cap.capability_id
+            in {INDEX_ROSTER_CAPABILITY, index_kline_contract.CAPABILITY_ID}
         ]
 
     def validate(self, package_id, enabled_ids):

@@ -325,3 +325,46 @@ def test_normal_host_exposes_index_directory_only_as_a_local_reader(
         assert denied.status_code == 403
     assert opened == ["reader", "reader"]
     reader.metadata.assert_called_once_with(view="official_series")
+
+
+def test_host_index_kline_queries_obey_the_read_boundary(tmp_path, monkeypatch):
+    reader = Mock()
+    reader.query.return_value = {"rows": [], "provider_requests": 0}
+    reader.instruments.return_value = {"rows": [], "provider_requests": 0}
+
+    @contextmanager
+    def read_session():
+        yield reader
+
+    app, *_ = setup(tmp_path, monkeypatch, index_kline_read_session=read_session)
+    query = "/api/r5/tdx/index/kline/query?period=1w&mode=latest&local_only=true"
+    inventory = "/api/r5/tdx/index/daily/instruments"
+    with client(app) as http:
+        assert http.post(inventory).status_code == 405
+        assert http.request("GET", query, content="{}").json() == {
+            "status": "NOT_AVAILABLE",
+            "classification": "get_body_not_supported",
+        }
+        assert (
+            http.get(query, headers={"Origin": "https://elsewhere.invalid"}).status_code
+            == 403
+        )
+        reader.query.assert_not_called()
+        reader.instruments.assert_not_called()
+        assert http.get(query).json()["provider_requests"] == 0
+        assert reader.query.call_args.kwargs["period"] == "1w"
+        assert reader.query.call_args.kwargs["mode"] == "latest"
+        assert http.get(inventory).json()["provider_requests"] == 0
+        assert reader.instruments.call_args.kwargs["period"] == "1d"
+
+
+def test_host_index_kline_reports_an_unconfigured_local_reader(tmp_path, monkeypatch):
+    app, *_ = setup(tmp_path, monkeypatch)
+    with client(app) as http:
+        response = http.get("/api/r5/tdx/index/kline/query?period=1d&mode=latest")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "classification": "tdx_index_runtime_not_assembled",
+        "provider_requests": 0,
+    }

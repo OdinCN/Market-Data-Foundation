@@ -43,9 +43,8 @@ def client(app, origin=CANDIDATE_ORIGIN):
 
 
 def assert_financial_inventory(entries):
-    # Six financial paths and the TDX daily, stock roster, and index roster
-    # capabilities extend the inventory.
-    assert len(entries) == 30
+    # Six financial paths and the TDX stock and index readers extend the inventory.
+    assert len(entries) == 31
     assert [
         e["identity"]
         for e in entries

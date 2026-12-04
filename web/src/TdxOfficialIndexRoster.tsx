@@ -55,6 +55,7 @@ type Member = {
   index_category?: string | null;
   operator?: string | null;
   joint_developers?: string[];
+  daily_available?: boolean | null;
 };
 type Result = Metadata & {
   rows: Member[];
@@ -338,7 +339,14 @@ function Query({ transport, generation }: FamilyProps) {
           <WorkflowTable
             singlePane
             label="指数列表结果"
-            columns={["代码", "指数名称", "官方系列", "类别", "编制机构"]}
+            columns={[
+              "代码",
+              "指数名称",
+              "官方系列",
+              "类别",
+              "编制机构",
+              "本地日线",
+            ]}
             rows={result.rows.map((row) => ({
               id: row.official_id,
               search: row.official_code + " " + row.official_name,
@@ -363,6 +371,11 @@ function Query({ transport, generation }: FamilyProps) {
                     ),
                   ),
                 ].join("、") || "—",
+                row.daily_available == null
+                  ? "未核验"
+                  : row.daily_available
+                    ? "可用"
+                    : "未持有",
               ],
             }))}
           />
