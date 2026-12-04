@@ -169,6 +169,10 @@ def main():
         "--tdx-board-kline-public-schema",
         help="Existing SQL reader for retained native ordinary board bars",
     )
+    parser.add_argument(
+        "--tdx-board-statistics-public-schema",
+        help="Existing SQL reader for retained native TDX statistics",
+    )
     parser.add_argument("--tdx-driver", type=Path)
     parser.add_argument("--tdx-endpoint")
     parser.add_argument("--allow-tdx-collect", action="store_true")
@@ -416,6 +420,15 @@ def main():
         board_kline_read_session = board_kline_session(
             args.tdx_board_kline_public_schema
         )
+    board_statistics_read_session = None
+    if args.tdx_board_statistics_public_schema:
+        from market_data_foundation.historical.tdx_board_statistics_postgres import (
+            board_statistics_session,
+        )
+
+        board_statistics_read_session = board_statistics_session(
+            args.tdx_board_statistics_public_schema
+        )
     fund_roster_read_session = None
     if args.tdx_fund_public_schema:
         from market_data_foundation.historical.fund_roster_postgres import (
@@ -434,6 +447,7 @@ def main():
         etf_kline_read_session=etf_kline_read_session,
         board_roster_read_session=board_roster_read_session,
         board_kline_read_session=board_kline_read_session,
+        board_statistics_read_session=board_statistics_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
         dev_origin=tdx_runtime.options.origin
         if tdx_runtime

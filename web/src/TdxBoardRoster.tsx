@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CompactTable,
   HttpExchangePanel,
@@ -19,6 +19,10 @@ import { requestCpiJson, type CpiHttpExchange } from "./cpiTimeSeriesApi";
 import type { FamilyProps, RuntimeAssetReader } from "./RuntimeFamily";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { TDX_BOARD_KLINE_ASSET } from "./TdxLocalBoardKline";
+import {
+  BoardStatisticsHelp,
+  BoardStatisticsQuery,
+} from "./TdxBoardStatistics";
 import { Technical } from "./WorkflowTable";
 
 const asset = { identity: "mdf.market.tdx.sector.roster", revision: "r1" };
@@ -321,6 +325,8 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   const [page, setPage] = useState<Page | null>(null);
   const [exchange, setExchange] = useState<CpiHttpExchange | null>(null);
   const [selected, setSelected] = useState<Board | null>(null);
+  const [statisticsBoard, setStatisticsBoard] = useState<Board | null>(null);
+  const statisticsTrigger = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState("table");
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(true);
@@ -381,6 +387,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   function reset() {
     setOffset(0);
     setSelected(null);
+    setStatisticsBoard(null);
     setFixed(null);
   }
 
@@ -415,6 +422,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
           event.preventDefault();
           if (!pending && path) {
             setSelected(null);
+            setStatisticsBoard(null);
             setReload((value) => value + 1);
           }
         }}
@@ -551,10 +559,26 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
                       type="button"
                       className="text-link"
                       aria-label={"板块详情 " + row.native_code}
-                      onClick={() => setSelected(row)}
+                      onClick={() => {
+                        setStatisticsBoard(null);
+                        setSelected(row);
+                      }}
                     >
                       详情
                     </button>
+                    {row.category === "statistics" && (
+                      <button
+                        type="button"
+                        aria-label={"查询统计值 " + row.native_code}
+                        onClick={(event) => {
+                          statisticsTrigger.current = event.currentTarget;
+                          setSelected(null);
+                          setStatisticsBoard(row);
+                        }}
+                      >
+                        查询统计值
+                      </button>
+                    )}
                     {row.category !== "statistics" &&
                       row.quote_code &&
                       row.quote_state === "NATIVE_CODE" && (
@@ -610,11 +634,25 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
               onPage={(value) => {
                 if (!publication) return;
                 setSelected(null);
+                setStatisticsBoard(null);
                 setFixed(publication);
                 setOffset(value);
               }}
             />
           </div>
+          {publication && statisticsBoard && (
+            <BoardStatisticsQuery
+              key={statisticsBoard.sector_id + "@" + publication.cutoff}
+              initialCode={statisticsBoard.native_code}
+              initialCutoff={publication.cutoff}
+              transport={transport}
+              generation={generation}
+              onClose={() => {
+                setStatisticsBoard(null);
+                statisticsTrigger.current?.focus();
+              }}
+            />
+          )}
           {publication && selected && (
             <Evidence
               key={selected.sector_id}
@@ -648,6 +686,7 @@ function Help({ transport, generation }: FamilyProps) {
   return (
     <>
       <RequestPreview request={{ method: "GET", path }} />
+      <BoardStatisticsHelp transport={transport} generation={generation} />
       {resource.busy && <p role="status">正在读取接口说明…</p>}
       {resource.failure && (
         <p role="alert">
