@@ -314,6 +314,10 @@ class LocalPackageStore:
             )
             if command.expected_revision != (current.revision if current else None):
                 raise PackageError("config_revision_conflict", 409, "CONFLICT")
+            readonly = set(self.catalog.read_only_capability_ids(package_id))
+            previous = set(current.enabled_capability_ids) if current else set()
+            if readonly & (previous ^ set(command.enabled_capability_ids)):
+                raise PackageError("read_only_capability", 422, "REJECTED")
             if current is None and not command.enabled_capability_ids:
                 raise PackageError("first_enable_required", 422, "REJECTED")
             references = dict(current.credential_refs) if current else {}

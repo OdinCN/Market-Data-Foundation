@@ -1,5 +1,8 @@
 import { FamilyAssetReader, type RuntimeFamily } from "./RuntimeFamily";
-import { RUNTIME_FAMILIES } from "./runtimeFamilies";
+import {
+  READ_ONLY_RUNTIME_ASSET_READERS,
+  RUNTIME_FAMILIES,
+} from "./runtimeFamilies";
 import { FINANCIAL, FinancialDailyWorkbench } from "./FinancialDailyWorkbench";
 import {
   M3_PROFILE,
@@ -91,6 +94,7 @@ export default function App({
   initialQuery?: Query;
   runtimeFamilies?: readonly RuntimeFamily[];
 }) {
+  const assetReaders = [...runtimeFamilies, ...READ_ONLY_RUNTIME_ASSET_READERS];
   const [page, setPage] = useState(appRoute);
   const [collapsed, setCollapsed] = useState(false);
   const [dark, setDark] = useState(false);
@@ -171,9 +175,7 @@ export default function App({
     if (
       hash.get("view") === "assets" &&
       fields.asset &&
-      runtimeFamilies.some(
-        (family) => family.asset.identity === fields.asset,
-      ) &&
+      assetReaders.some((family) => family.asset.identity === fields.asset) &&
       !("as_of" in fields) &&
       !("reference" in fields)
     ) {
@@ -590,12 +592,14 @@ export default function App({
   );
   const source = model.interfaces.find((i) => i.id === operation);
   const asset = model.assets.find((a) => sameKey(a.key, key));
-  const family = runtimeFamilies.find(
+  const family = assetReaders.find(
     (f) =>
       identity === f.asset.identity &&
       (!revision || revision === f.asset.revision) &&
       (!operation || sameKey(source?.asset, f.asset)),
   );
+  const readerOnly =
+    !!family && !runtimeFamilies.some((f) => sameKey(f.asset, family.asset));
   const registeredFamilies = runtimeFamilies.filter((f) =>
     packages.data?.packages.some((p) =>
       p.assets.some((a) =>
@@ -623,7 +627,9 @@ export default function App({
           !sameKey(key, JOLTS) &&
           !sameKey(key, CLAIMS) &&
           !sameKey(key, FINANCIAL) &&
-          !runtimeFamilies.some((f) => sameKey(key, f.asset))) ||
+          !(page.view === "assets" ? assetReaders : runtimeFamilies).some((f) =>
+            sameKey(key, f.asset),
+          )) ||
           (!revision &&
             (page.view !== "assets" ||
               !!operation ||
@@ -933,26 +939,28 @@ export default function App({
                         ) : undefined
                       }
                       cpiAction={
-                        <button
-                          onClick={() =>
-                            navigate("collection", {
-                              asset: family
-                                ? family.asset.identity
-                                : financialExact
-                                  ? FINANCIAL.identity
-                                  : macroProfile.asset.identity,
-                              asset_revision: family
-                                ? family.asset.revision
-                                : financialExact
-                                  ? FINANCIAL.revision
-                                  : macroProfile.asset.revision,
-                              operation: null,
-                              tab: "new",
-                            })
-                          }
-                        >
-                          采集数据
-                        </button>
+                        !readerOnly && (
+                          <button
+                            onClick={() =>
+                              navigate("collection", {
+                                asset: family
+                                  ? family.asset.identity
+                                  : financialExact
+                                    ? FINANCIAL.identity
+                                    : macroProfile.asset.identity,
+                                asset_revision: family
+                                  ? family.asset.revision
+                                  : financialExact
+                                    ? FINANCIAL.revision
+                                    : macroProfile.asset.revision,
+                                operation: null,
+                                tab: "new",
+                              })
+                            }
+                          >
+                            采集数据
+                          </button>
+                        )
                       }
                       reference={
                         selectedAsset ? (

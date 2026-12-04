@@ -50,7 +50,17 @@ def test_code_inventory_is_stable_bounded_and_never_opens_host_scope(monkeypatch
         assert body["evidence_mode"] == "CODE_CONTRACTS_ONLY"
         assert body["scope"] == "NAMED_R5_I2_ALLOWLIST"
         entries = body["entries"]
-        assert len(entries) == 29 <= source_catalog.MAX_ENTRIES
+        assert len(entries) == 30 <= source_catalog.MAX_ENTRIES
+        index = next(
+            row
+            for row in entries
+            if row["capability_identity"] == "mdf.market.tdx.index.roster"
+        )
+        assert index["binding_contract"] is None
+        assert index["asset"] == {
+            "identity": "mdf.market.tdx.index.roster",
+            "revision": "r1",
+        }
         m3 = next(
             e
             for e in entries

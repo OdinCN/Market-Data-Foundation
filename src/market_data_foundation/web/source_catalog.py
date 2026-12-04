@@ -23,7 +23,7 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_CPI_SOURCE_CANDIDATE,
     BLS_PPI_FINAL_DEMAND,
 )
-from market_data_foundation.historical import tdx_roster
+from market_data_foundation.historical import index_roster_contract, tdx_roster
 from market_data_foundation.historical.bea_pce import (
     PCE_BINDING_CANDIDATE,
     PCE_DEFINITION,
@@ -196,11 +196,11 @@ def _entry(
     module: str,
     symbol: str,
     source: SourceOperationRef,
-    binding: SourceBindingRevision,
+    binding: SourceBindingRevision | None,
     definition: DatasetDefinition,
 ) -> DirectoryEntryDTO:
     # Pin each row to the real source/revision and exact Definition mapping.
-    if (
+    if binding is not None and (
         binding.source != source.key
         or binding.silent_fallback
         or not binding.mappings
@@ -248,7 +248,9 @@ def _entry(
             ],
             compatibility_policy=binding.compatibility_policy,
             limitations=list(binding.limitations),
-        ),
+        )
+        if binding is not None
+        else None,
         asset=_key(definition),
         source_qualified_contract=definition.source_qualified,
         web_read=(
@@ -431,6 +433,17 @@ def directory(query: DirectoryQuery) -> DirectoryDTO:
             TDX_P0_SOURCE,
             TDX_P0_BINDING,
             TDX_P0_DEFINITION,
+        )
+    )
+    entries.append(
+        _entry(
+            "TDX",
+            "TDX",
+            "index_roster_contract",
+            "SOURCE",
+            index_roster_contract.SOURCE,
+            None,
+            index_roster_contract.DEFINITION,
         )
     )
     entries.extend(

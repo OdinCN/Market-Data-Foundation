@@ -265,3 +265,63 @@ def test_enabled_host_passes_package_loader_to_same_core_factory(tmp_path, monke
         jobs = http.get(PREFIX + "/jobs").json()["jobs"]
         assert len(jobs) == 1 and jobs[0]["state"] == "complete"
     assert calls == ["build"] and source.calls == 1
+
+
+def test_normal_host_exposes_index_directory_only_as_a_local_reader(
+    tmp_path, monkeypatch
+):
+    prefix = "/api/r5/tdx/index/roster"
+    identity = "mdf.market.tdx.index.roster"
+    reader = Mock()
+    reader.select.return_value = {"version_identity": "synthetic-index-snapshot"}
+    reader.metadata.return_value = {"total": 1, "provider_requests": 0}
+    opened = []
+
+    @contextmanager
+    def read_session():
+        opened.append("reader")
+        yield reader
+
+    from market_data_foundation.web.package_catalog import PackageError, SaveCommand
+
+    app, runtime, *_ = setup(
+        tmp_path, monkeypatch, index_roster_read_session=read_session
+    )
+    with pytest.raises(PackageError, match="read_only_capability"):
+        runtime.packages.store.save(
+            runtime.settings.environment_id,
+            "tdx",
+            SaveCommand(
+                expected_revision=None,
+                enabled_capability_ids=["index_roster_candidate"],
+            ),
+        )
+    with client(app) as http:
+        package = http.get("/api/r5/packages/tdx").json()
+        assert package["configuration_state"] == "ABSENT"
+        assert package["configuration_readonly_capability_ids"] == [
+            "index_roster_candidate"
+        ]
+        asset = next(row for row in package["assets"] if row["identity"] == identity)[
+            "revisions"
+        ][0]
+        assert asset["local_read"]["allowed"] is True
+        assert asset["upstream_read"]["allowed"] is False
+        assert asset["collect"]["allowed"] is asset["plan"]["allowed"] is False
+        assert asset["source_entries"][0]["binding_contract"] is None
+        assert http.get(prefix + "/help").status_code == 200
+        assert http.get(
+            prefix + "/metadata", params={"view": "official_series"}
+        ).json() == {
+            "total": 1,
+            "provider_requests": 0,
+        }
+        assert http.get(prefix + "/quote").status_code == 404
+        assert http.post(prefix + "/query", json={}).status_code == 405
+        assert http.request("GET", prefix + "/query", content="x").status_code == 400
+        denied = http.get(
+            prefix + "/metadata", headers={"Origin": "https://fixture.invalid"}
+        )
+        assert denied.status_code == 403
+    assert opened == ["reader", "reader"]
+    reader.metadata.assert_called_once_with(view="official_series")

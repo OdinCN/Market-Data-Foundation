@@ -317,6 +317,7 @@ class PackageHost:
             for s in sorted(sources)
         ]
         grouped = {}
+        catalog_readonly = self.catalog.read_only_capability_ids(package_id)
         for cap in package.capabilities:
             definition = cap.definition_ref
             rows = self.catalog.entries[package_id, cap.capability_id]
@@ -355,11 +356,14 @@ class PackageHost:
                     local = Eligibility(
                         allowed=False, reasons=["publication_not_readable"]
                     )
+            read_only = cap.capability_id in catalog_readonly
             upstream = Eligibility(
                 allowed=None,
                 reasons=["source_qualification_and_current_binding_unknown"],
             )
-            if not on:
+            if read_only:
+                upstream = Eligibility(allowed=False, reasons=["read_only_capability"])
+            elif not on:
                 upstream = Eligibility(allowed=False, reasons=["capability_disabled"])
             elif any(
                 state_map.get(
@@ -386,17 +390,23 @@ class PackageHost:
                     local_read=local,
                     upstream_read=upstream,
                     collect=Eligibility(
-                        allowed=False if not on else None,
+                        allowed=False if read_only or not on else None,
                         reasons=[
-                            "capability_disabled"
+                            "read_only_capability"
+                            if read_only
+                            else "capability_disabled"
                             if not on
                             else "collection_eligibility_not_assessed"
                         ],
                     ),
                     plan=Eligibility(
-                        allowed=False if not on else None,
+                        allowed=False if read_only or not on else None,
                         reasons=[
-                            "capability_disabled" if not on else "plan_not_assessed"
+                            "read_only_capability"
+                            if read_only
+                            else "capability_disabled"
+                            if not on
+                            else "plan_not_assessed"
                         ],
                     ),
                 )
@@ -415,7 +425,11 @@ class PackageHost:
         visible_caps = [
             c
             for c in self.catalog.capabilities(package_id)
-            if c.capability_id not in readonly or c.capability_id in enabled
+            if (c.capability_id not in readonly or c.capability_id in enabled)
+            and (
+                c.capability_id not in catalog_readonly
+                or c.definition_ref.identity in grouped
+            )
         ]
         return PackageView(
             environment_id=self.environment_id,
@@ -427,7 +441,11 @@ class PackageHost:
             configuration_state="PRESENT" if record else "ABSENT",
             config_revision=record.revision if record else None,
             enabled_capability_ids=list(enabled),
-            configuration_readonly_capability_ids=[c for c in readonly if c in enabled],
+            configuration_readonly_capability_ids=[
+                c.capability_id
+                for c in visible_caps
+                if c.capability_id in readonly or c.capability_id in catalog_readonly
+            ],
             required_sources=required,
             source_access=self.catalog.source_access(package_id),
             credential_states=credentials,
