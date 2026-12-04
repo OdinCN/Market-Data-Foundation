@@ -277,7 +277,7 @@ export function TdxRosterQuery({ transport, generation }: FamilyProps) {
               columns={[
                 "交易所",
                 "代码",
-                "名册名称",
+                "证券简称",
                 "匹配的名称记录",
                 "名册成员状态",
                 "核验时间（北京时间）",
@@ -290,7 +290,7 @@ export function TdxRosterQuery({ transport, generation }: FamilyProps) {
                 cells: [
                   exchanges[m.market],
                   m.instrument,
-                  m.roster_name ?? m.name,
+                  m.name,
                   [
                     ...(m.matched_changes ?? []).map(
                       (c) =>
