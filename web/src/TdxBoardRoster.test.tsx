@@ -272,3 +272,37 @@ it("opens mapped ordinary bars at the list publication and historical cutoff", a
     as_of: asOf,
   });
 });
+
+it("opens statistics values at the board cutoff without a price K-line link", async () => {
+  const requests: URL[] = [];
+  viewer(
+    fixture(requests, (url) =>
+      url.pathname.endsWith("/statistics/query")
+        ? Response.json({
+            rows: [],
+            total: 0,
+            period: "1d",
+            as_of: asOf,
+            offset: 0,
+            limit: 20,
+            next_offset: null,
+            local_only: true,
+            provider_requests: 0,
+          })
+        : undefined,
+    ),
+  );
+  await screen.findByText("样本板块");
+  fireEvent.click(screen.getByRole("button", { name: "统计指数 48" }));
+  await screen.findByText("停板家数");
+  expect(screen.queryByRole("button", { name: "查询 K 线" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "查询统计值 880006" }));
+  const panel = await screen.findByRole("region", { name: "TDX 统计指数值" });
+  expect(document.activeElement).toBe(panel);
+  expect(await within(panel).findByText("此范围暂无已发布统计值")).toBeTruthy();
+  const query = requests.find((url) =>
+    url.pathname.endsWith("/statistics/query"),
+  );
+  expect(query?.searchParams.get("code")).toBe("880006");
+  expect(query?.searchParams.get("as_of")).toBe(asOf);
+});

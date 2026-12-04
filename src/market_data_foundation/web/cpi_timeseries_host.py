@@ -1454,6 +1454,7 @@ def create_timeseries_preview(
     etf_kline_read_session=None,
     board_roster_read_session=None,
     board_kline_read_session=None,
+    board_statistics_read_session=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
@@ -1583,6 +1584,13 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_board_kline_api import board_kline_router
 
     app.include_router(board_kline_router(read_session=board_kline_read_session))
+    from market_data_foundation.web.tdx_board_statistics_api import (
+        board_statistics_router,
+    )
+
+    app.include_router(
+        board_statistics_router(read_session=board_statistics_read_session)
+    )
     app.state.tdx_runtime = tdx_runtime
     app.state.timeseries_runtime = runtime
 
