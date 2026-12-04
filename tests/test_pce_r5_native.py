@@ -43,8 +43,7 @@ def client(app, origin=CANDIDATE_ORIGIN):
 
 
 def assert_financial_inventory(entries):
-    # Six financial paths and the TDX stock, index and fund readers extend it.
-    assert len(entries) == 32
+    assert len(entries) == 33
     assert [
         e["identity"]
         for e in entries

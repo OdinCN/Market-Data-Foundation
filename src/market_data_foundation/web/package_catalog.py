@@ -15,7 +15,11 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_CPI_HEADLINES,
     BLS_PPI_FINAL_DEMAND,
 )
-from market_data_foundation.historical import fund_roster_contract, index_kline_contract
+from market_data_foundation.historical import (
+    etf_kline_contract,
+    fund_roster_contract,
+    index_kline_contract,
+)
 from market_data_foundation.historical.bea_pce import PCE_DEFINITION
 from market_data_foundation.historical.claims_contract import CLAIMS_DEFINITION
 from market_data_foundation.historical.consumption_contract import (
@@ -227,6 +231,12 @@ PACKAGES = (
         "沪深北 A 股基础名册与原生日线。",
         (
             CapabilityView(
+                capability_id=etf_kline_contract.CAPABILITY_ID,
+                title=etf_kline_contract.TITLE,
+                definition_ref=ref(etf_kline_contract.DEFINITION),
+                required_sources=["TDX"],
+            ),
+            CapabilityView(
                 capability_id=fund_roster_contract.CAPABILITY_ID,
                 title=fund_roster_contract.TITLE,
                 definition_ref=ref(fund_roster_contract.DEFINITION),
@@ -398,6 +408,7 @@ class PackageCatalog:
                 INDEX_ROSTER_CAPABILITY,
                 index_kline_contract.CAPABILITY_ID,
                 fund_roster_contract.CAPABILITY_ID,
+                etf_kline_contract.CAPABILITY_ID,
             }
         ]
 

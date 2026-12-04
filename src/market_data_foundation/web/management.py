@@ -18,6 +18,7 @@ from market_data_foundation.domain_contracts.macro import BLS_CPI_HEADLINES
 from market_data_foundation.web.dto import DTO
 from market_data_foundation.web.observability import parse_time
 from market_data_foundation.web.source_catalog import (
+    MAX_ENTRIES,
     DirectoryEntryDTO,
     DirectoryQuery,
     directory,
@@ -86,7 +87,7 @@ class ManagementDTO(DTO):
     ]
     instance_scope: Literal["UNCONFIGURED", "TRUSTED_READ"]
     persistence: Literal["DEV_PG_GATE_PENDING"] = "DEV_PG_GATE_PENDING"
-    entries: list[DirectoryEntryDTO] = Field(max_length=32)
+    entries: list[DirectoryEntryDTO] = Field(max_length=MAX_ENTRIES)
     families: list[FamilyDTO] = Field(
         min_length=len(FAMILIES), max_length=len(FAMILIES)
     )
