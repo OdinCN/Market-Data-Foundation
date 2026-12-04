@@ -43,9 +43,9 @@ def client(app, origin=CANDIDATE_ORIGIN):
 
 
 def assert_financial_inventory(entries):
-    # Six financial paths, TDX daily and its independent roster extend the inventory;
-    # registration does not qualify a source or activate a runtime binding.
-    assert len(entries) == 29
+    # Six financial paths and the TDX daily, stock roster, and index roster
+    # capabilities extend the inventory.
+    assert len(entries) == 30
     assert [
         e["identity"]
         for e in entries
