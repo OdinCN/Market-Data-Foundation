@@ -1,8 +1,12 @@
 """Opt-in disposable SQL compatibility; never use a LAN database for this test."""
 
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from psycopg.errors import InsufficientPrivilege
 from test_index_official_directory_postgres import (
     READ_ROLE,
@@ -13,7 +17,9 @@ from test_index_official_directory_postgres import (
 )
 
 from market_data_foundation.historical.fund_roster import FundRosterReader
+from market_data_foundation.historical.fund_roster_contract import PREFIX
 from market_data_foundation.historical.fund_roster_postgres import PostgresFundStore
+from market_data_foundation.web.fund_roster_api import fund_roster_router
 from tests.fund_roster_fixture import ID, REVISED, TICK
 
 pytestmark = pytest.mark.postgres_integration
@@ -66,3 +72,34 @@ def test_missing_subtype_function_uses_same_provider_legacy_projection(fund_conn
     assert row["tracking_target"] is None
     assert row["limit_20pct_status"] == "unknown"
     assert result["provider_requests"] == 0
+
+
+def test_http_full_detail_and_actual_server_future_exception(fund_conn):
+    service = FundRosterReader(PostgresFundStore(fund_conn, "mdf_fund_fixture", SCHEMA))
+    app = FastAPI()
+    app.include_router(fund_roster_router(read_session=partial(nullcontext, service)))
+    with TestClient(app) as http:
+        pins = dict(
+            version="fund-a", as_of=REVISED.isoformat(), index_snapshot_id="directory-a"
+        )
+        full = http.get(PREFIX + "/query", params=pins).json()
+        assert full["projection"] == "full"
+        response = http.get(
+            PREFIX + "/query",
+            params=pins
+            | dict(projection="detail", market=1, instrument="519990", limit=1),
+        )
+        assert response.status_code == 200
+        (row,) = response.json()["rows"]
+        assert row["classification_groups"] and row["tdx_reference_evidence"]
+        assert row["turnaround_evidence"]["status"] == "yes"
+        # Keep the rejected function call inside a disposable savepoint.
+        with fund_conn.transaction(force_rollback=True):
+            bad = http.get(
+                PREFIX + "/query",
+                params=dict(version="not-yet-published", as_of=REVISED.isoformat()),
+            )
+            assert bad.status_code == 400
+            assert bad.json() == dict(
+                classification="tdx_etf_version_unavailable", provider_requests=0
+            )

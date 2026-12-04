@@ -16,6 +16,8 @@ from market_data_foundation.canonical.postgres import PostgresLedger, validate_s
 from market_data_foundation.historical.fund_roster import (
     FundReadUnavailable,
     FundRosterReader,
+    evidence,
+    public_url,
 )
 from market_data_foundation.historical.index_picker import MEMBERS
 from market_data_foundation.historical.index_relational_reader import (
@@ -97,6 +99,45 @@ class PostgresFundStore:
             return None, []
         version = selected["version_identity"]
         return version, catalog.fetch(MEMBERS, (version,))
+
+    def detail(self, cutoff, fixed, row):
+        references = self.fetch(
+            """SELECT provider,kind,label,ordinal,capture_sha256,archive_sha256,
+                file_sha256,section,header_line,source_url,raw_sha256,source_observed_at
+                FROM {s}.source_materials
+                WHERE provider='tdx' AND version_identity=%s
+                  AND ((kind='groups' AND label=ANY(%s::text[]))
+                    OR (kind='labels' AND label=ANY(%s::text[])))
+                ORDER BY kind,label COLLATE "C",ordinal""",
+            (fixed, row.get("tdx_groups") or [], row.get("tdx_labels") or []),
+        )
+        for reference in references:
+            if reference.get("source_url"):
+                safe = next(iter(evidence([reference])), {})
+                reference["source_url"] = safe.get("source_url")
+        available = self.connection.execute(
+            "SELECT to_regprocedure(%s)",
+            (self.schema + ".turnaround_evidence_at(timestamp with time zone,text)",),
+        ).fetchone()[0]
+        rules = (
+            self.fetch(
+                """SELECT status,source_kind,source_url,rule_url,evidence_text,
+                observed_at,available_at,effective_from
+                FROM {s}.turnaround_evidence_at(%s,%s)
+                WHERE market=%s AND instrument=%s""",
+                (cutoff, fixed, row["market"], row["instrument"]),
+            )
+            if available
+            else []
+        )
+        for rule in rules:
+            for field in ("source_url", "rule_url"):
+                if rule.get(field):
+                    rule[field] = public_url(rule[field])
+        return dict(
+            tdx_reference_evidence=references,
+            turnaround_evidence=rules[0] if rules else None,
+        )
 
 
 def fund_roster_session(public_schema, *, index_schema=None, connector=None):

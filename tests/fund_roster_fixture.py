@@ -39,6 +39,7 @@ class Store:
             member(
                 "519990",
                 management_style=["被动"],
+                limit_20pct=True,
                 tracking_method="direct",
                 tracking_target=target(),
                 subtype_available_at=REVISED,
@@ -47,7 +48,7 @@ class Store:
             member(
                 "519991",
                 management_style=["主动"],
-                tracking_target=target(),
+                tracking_target=None,
                 performance_benchmark="样本指数收益率 × 80%",
                 classification_available_at=REVISED,
                 strategy_disclosures=[SOURCE],
@@ -112,6 +113,17 @@ class Store:
         if fixed == "none" or cutoff < REVISED:
             return None, []
         return fixed or "index-b", deepcopy(self.members)
+
+    def detail(self, cutoff, fixed, row):
+        self.calls.append(("detail", cutoff, fixed, row["fund_id"]))
+        return dict(
+            tdx_reference_evidence=[
+                dict(provider="tdx", source_url=SOURCE["source_url"])
+            ],
+            turnaround_evidence=dict(status="yes", available_at=REVISED.isoformat())
+            if cutoff >= REVISED
+            else None,
+        )
 
 
 def reader(store=None):

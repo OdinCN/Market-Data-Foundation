@@ -1,5 +1,6 @@
 import "./offlineTestSetup";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -16,6 +17,7 @@ import {
   RUNTIME_FAMILIES,
 } from "./runtimeFamilies";
 import { TDX_FUND_ROSTER_READER } from "./TdxFundRoster";
+import { route as readRoute } from "./workflowRoute";
 
 afterEach(() => {
   cleanup();
@@ -317,3 +319,133 @@ it("restores a dated version deep link and releases its pins when switching to l
   for (const key of ["version", "index_snapshot_id", "as_of"])
     expect(queries[1].searchParams.has(key)).toBe(false);
 });
+
+it("opens an actual App historical link, pins pagination and updates the same asset on history navigation", async () => {
+  const queries: URL[] = [];
+  const filters: URL[] = [];
+  const asset = TDX_FUND_ROSTER_READER.asset;
+  const transport: Transport = async (input, init) => {
+    expect(init?.method ?? "GET").toBe("GET");
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (url.pathname === "/api/r5/packages")
+      return Response.json({
+        status: "OK",
+        packages: [
+          {
+            package_id: "tdx",
+            name: "TDX",
+            history_completeness: "COMPLETE",
+            capabilities: [
+              {
+                capability_id: "etf_list",
+                definition_ref: asset,
+                title: TDX_FUND_ROSTER_READER.title,
+              },
+            ],
+            assets: [
+              {
+                identity: asset.identity,
+                revisions: [
+                  {
+                    definition_ref: asset,
+                    capability_enabled: true,
+                    source_entries: [],
+                    collect: { eligible: false },
+                    plan: { eligible: false },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    if (url.pathname === prefix + "/help")
+      return Response.json({
+        endpoints: { query: prefix + "/query" },
+        parameters: {},
+        identity: "样本帮助",
+      });
+    const pins = {
+      version: url.searchParams.get("version") ?? publication.version,
+      index_snapshot_id:
+        url.searchParams.get("index_snapshot_id") ??
+        publication.index_snapshot_id,
+      as_of: url.searchParams.get("as_of") ?? publication.as_of,
+    };
+    if (url.pathname === prefix + "/filters") {
+      filters.push(url);
+      expect(url.searchParams.has("security_type")).toBe(false);
+      return Response.json({ ...metadata, ...pins });
+    }
+    expect(url.pathname).toBe(prefix + "/query");
+    queries.push(url);
+    return Response.json({
+      ...result(Number(url.searchParams.get("offset"))),
+      ...pins,
+    });
+  };
+  const fields = new URLSearchParams({
+    ui: "r5",
+    view: "assets",
+    asset: asset.identity,
+    asset_revision: "r1",
+    version: publication.version,
+    as_of: publication.as_of,
+    index_snapshot_id: publication.index_snapshot_id,
+  });
+  location.hash = fields.toString();
+  expect(readRoute().invalid).toBe(false);
+  render(<App transport={transport} />);
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("样本增强LOF");
+  expect(queries).toHaveLength(2);
+  for (const key of ["version", "as_of", "index_snapshot_id"])
+    expect(queries[1].searchParams.get(key)).toBe(
+      queries[0].searchParams.get(key),
+    );
+  fields.set("version", "synthetic-funds-b");
+  fields.set("index_snapshot_id", "synthetic-index-b");
+  fields.set("as_of", "2026-05-11T10:00:00.123457Z");
+  await act(async () => {
+    location.hash = fields.toString();
+    window.dispatchEvent(new Event("hashchange"));
+  });
+  await waitFor(() =>
+    expect(
+      screen.getByLabelText<HTMLInputElement>("截止时间（北京时间）").value,
+    ).toBe("2026-05-11T18:00:00.123457"),
+  );
+  await waitFor(() => expect(button().disabled).toBe(false));
+  expect(screen.queryByText("样本增强LOF")).toBeNull();
+  expect(queries).toHaveLength(2);
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries).toHaveLength(3);
+  expect(queries[2].searchParams.get("version")).toBe("synthetic-funds-b");
+  expect(queries[2].searchParams.get("index_snapshot_id")).toBe(
+    "synthetic-index-b",
+  );
+  expect(queries[2].searchParams.get("as_of")).toBe(
+    "2026-05-11T18:00:00.123457+08:00",
+  );
+  expect(filters.length).toBeGreaterThanOrEqual(2);
+});
+
+it.each(["mdf.market.tdx.index.roster", "mdf.market.tdx.stock.roster"])(
+  "rejects a fund index snapshot parameter on the unrelated asset %s",
+  (identity) => {
+    location.hash = new URLSearchParams({
+      ui: "r5",
+      view: "assets",
+      asset: identity,
+      asset_revision: "r1",
+      version: publication.version,
+      as_of: publication.as_of,
+      index_snapshot_id: publication.index_snapshot_id,
+    }).toString();
+    expect(readRoute().invalid).toBe(true);
+  },
+);

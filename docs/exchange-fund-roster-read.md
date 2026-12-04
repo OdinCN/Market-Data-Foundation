@@ -14,10 +14,13 @@
 默认 connector 沿用现有 DEV 绑定，授权与连接配置仍由 Host 管理。
 
 基金和官方指数通过同一连接、同一 `REPEATABLE READ READ ONLY` 事务读取。
-仅执行已有 `release_at`、`classified_members_at`、`member_evidence` 和 #51 的
-目录读取。没有 `classified_members_at` 时明确报告 `compatibility=members_at`，
+复用已有 `release_at`、`classified_members_at`、`member_evidence` 和 #51 的
+目录读取；detail 另读公开 `source_materials` 和 `turnaround_evidence_at`。
+没有 `classified_members_at` 时明确报告 `compatibility=members_at`，
 只读同一基金库的旧投影，缺字段保留未核实。缺少所需函数、权限不足或读取失败为 503，
 不初始化 schema、不改权限、不从其他库或上游补齐。
+`release_at` 的白名单 `tdx_etf_version_unavailable` 保持同名 400；
+其他 PostgreSQL 失败保持 503，原响应不进入 API。
 
 此路由与现役整套基金运行时的同名路由不能同时装配。它是可独立审阅的读侧增量，
 主控在集成时选择装配点；本变更不替换现役服务。
@@ -25,20 +28,25 @@
 | 契约 | 本切片行为 |
 | --- | --- |
 | GET `query`、`filters`、`help` | 复用已有路径；无写操作 |
-| `security_type` | 默认 `etf` 保持严格 ETF；`fund` 为所有基金，`all` 为别名 |
+| `security_type` | 显式 fund 为所有基金；省略时有 product_group 默认 fund，否则 etf；all 为别名 |
 | `access_scope` | all / listed / subscription / unknown；页面默认 listed |
 | 产品分类 | etf / lof / closed / reits；交易型货币基金沿用 ETF 产品组 |
 | 投资、交易属性 | 使用已有管理方式、投资方向、投资范围、T+0、20%和申赎范围 |
 | 搜索、筛选 | 基金代码、名称、全拼、简拼、SH/SZ 限定代码；属性求交 |
 | 已有细分 | `fund_subtype`、逗号分隔的 `fund_classification_tags` 按发布值求交 |
-| 分页 | offset / limit / order，最多 100 行；无客户端二次分页 |
-| `projection=detail` | 准确 market / instrument、offset=0、limit=1；返回脱敏来源字段 |
-| `projection=full` | 明确 400；不公开旧运行时原件、路径和完整 provenance |
+| 分页 | 默认 limit=100、order=desc；最多 100 行，无客户端二次分页 |
+| `projection=detail` | 钉 version/as_of、准确 market / instrument、offset=0、limit=1 |
+| `projection=full` | 保持默认；full/detail 保留公开分类与来源字段，summary 省略细分证据和资产组 |
+| `limit_20pct` | true / false / unknown 按独立可空布尔列筛选，不由 status 推导 |
+| 选项与计数 | 布尔选项为 true / false / unknown；四态 status 和交易规则计数独立保留 |
 | `tag=20%涨跌幅限制` | 明确 400；不能用结构化状态伪造原始标签成员 |
 | K 线、扩展详情、采集与策略 | 此切片不装配；现役调用者的整套能力仍须在集成时保留 |
 
-`filters` 的 options / filters 和四组计数来自完整所选发布，搜索和翻页不缩小选项全集。
-未实现现役细分选项的上下文收窄、完整来源概况和 K 线路由提示，不应把该增量称为
+`filters` 保持独立参数合同，仅接受截止/版本、projection、范围、交易所、产品组、
+投资方向和管理方式，以及新增指数快照钉版参数；总数为完整目录总数。
+options / filters 和四组计数来自同一发布，细分选项按上述上下文收窄；
+交易规则计数只按范围和交易所统计，不受搜索或分页缩小。
+未移植完整来源概况和 K 线路由提示，不应把该增量称为
 整套现役基金页面的完全替代。读侧在本地对所选发布筛选、排序、计数并分页；
 未作实库性能资格声明。
 
@@ -47,22 +55,28 @@
 首次查询返回 `version`、`index_snapshot_id`、`as_of`，后续翻页固定三者；
 `none` 明确固定“未使用指数快照”。页面检查返回身份和截止，拒绝错页，保留最后一张
 有效结果供原页重试。修改条件取消旧请求并清除旧结果，显式新查询重新选择发布。
-旧版带 `version/as_of` 的目录深链保留截止精度；切换最新解除其固定身份。
+旧版带 `version/as_of` 的目录深链保留截止精度，可同时钉 `index_snapshot_id`；
+登记的 `historyCutoff` reader 可以只带截止，不被月度 reference 成对规则拒绝。
+同资产历史导航更新原控件和钉版，切换最新解除其固定身份。
+detail 可返回 `classification_groups`、`tdx_reference_evidence`、
+`turnaround_evidence` 与 `subtype_evidence`，沿用同一基金版本和截止。
 
 分类与指数只使用截止时已经本地发布的事实。基金分类的 `classification_available_at`、
 `subtype_available_at` 和来源的 `subtype_effective_from` 分别保留；
 来源早期生效日不会令后发布的分类提前可见。旧投影不使用当前分类补齐。
 
 基金身份为交易所与代码，行情 `security_id` 原样保留但不参与官方指数身份推断。
-`source_tracking_target` 保留允许公开的原始目标字段；`tracking_target.index_id`
-仅返回本次核验得到的 canonical official_id，未核实为空。
+旧 `tracking_target` 保留已发布原义，不回写本次验证结果；
+`source_tracking_target` 保留同样的源字段。新 `index_link` 独立返回在本次截止、
+官方快照中验证的 canonical official_id，未核实为空。
 
 | 情形 | 官方关联 |
 | --- | --- |
-| 主动 | 跟踪目标为空，业绩比较基准独立保留 |
-| 被动或指数增强 | 需要唯一管理方式、有可用时点的来源链接、直接指数目标 |
-| 准确代码或已核别名 | 只在所选官方快照内精确匹配；有原官方身份时还须一致 |
-| 裸码跨系列冲突 | ambiguous，不选择第一项 |
+| 主动 | 不产生官方关联，旧目标与独立业绩基准按发布字段保留 |
+| 被动或指数增强 | 需要唯一管理方式、有可用时点的来源链接及明确 direct 指数目标 |
+| 精确规范/官方源身份 | 在所选快照内解析；带代码时还须与官方代码/别名一致 |
+| 只有裸代码或未明确跟踪方式 | 保持未核实，即使代码只命中一项 |
+| 精确源身份仍指向多个规范成员 | ambiguous，不选择第一项 |
 | 同码别名、共同编制身份 | 按官方成员及其 source_official_ids 归一；不猜 ID 前缀 |
 | 多条行情路由或无行情 | 不影响已证实的官方身份，不声称行情可用 |
 | 通过目标 ETF 间接跟踪 | 保留 target_etf，不能冒充直接关联 |
@@ -74,7 +88,8 @@ HTTPS 地址中携带用户身份的来源不会成为关联依据。
 
 ## 验证
 
-确定性回归为 `tests/test_fund_roster.py` 和 `web/src/TdxFundRoster.test.tsx`，
+确定性回归为 `tests/test_fund_roster.py`、`tests/test_fund_roster_compatibility.py`
+和 `web/src/TdxFundRoster.test.tsx`，
 覆盖真实组件点击、请求次数、目录入口、历史截止、双快照分页、失败恢复和 API 帮助。
 测试中的封闭式基金明确为合成样本，不能证明现役存在真正封闭式成员。
 

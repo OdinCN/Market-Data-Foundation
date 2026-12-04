@@ -4,6 +4,7 @@ The store owns temporal selection. This module never imports source clients,
 collectors, publication writers, migrations or runtime job machinery.
 """
 
+import re
 from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -62,6 +63,8 @@ FIELDS = {
     "fund_subtypes",
     "fund_classification_tags",
     "target_etf",
+    "tdx_groups",
+    "tdx_labels",
     "available_at",
 }
 EVIDENCE_FIELDS = {
@@ -92,6 +95,21 @@ class FundReadUnavailable(RuntimeError):
         super().__init__(classification)
 
 
+def public_url(value):
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    return (
+        value
+        if url.scheme == "https"
+        and url.hostname
+        and not url.username
+        and not url.password
+        else None
+    )
+
+
 def evidence(items):
     result = []
     for item in items or []:
@@ -99,13 +117,7 @@ def evidence(items):
             continue
         record = {k: v for k, v in item.items() if k in EVIDENCE_FIELDS}
         if record.get("source_url"):
-            url = urlsplit(record["source_url"])
-            if (
-                url.scheme != "https"
-                or not url.hostname
-                or url.username
-                or url.password
-            ):
+            if not public_url(record["source_url"]):
                 record.pop("source_url")
         if record:
             result.append(record)
@@ -164,8 +176,18 @@ def project(original, cutoff):
         k: deepcopy(v) for k, v in target.items() if k in TARGET_FIELDS
     }
     row["tracking_target"] = dict(row["source_tracking_target"]) or None
-    if "主动" in row["management_style"]:
-        row["tracking_target"] = None
+    row["classification_groups"] = [
+        {
+            k: deepcopy(v)
+            for k, v in item.items()
+            if k
+            in {"phase", "value", "label", "project_name", "project_id", "source_url"}
+        }
+        for item in original.get("classification_groups") or []
+    ]
+    for group in row["classification_groups"]:
+        if group.get("source_url"):
+            group["source_url"] = public_url(group["source_url"])
     row["tracking_evidence_visible"] = timed and any(
         item.get("source_url")
         for item in (*row["strategy_disclosures"], *row["subtype_evidence"])
@@ -186,7 +208,7 @@ def resolve_index(row, members):
         or styles[0] not in ("被动", "指数增强")
     ):
         return result | dict(status="insufficient_evidence")
-    if row.get("tracking_method") not in (None, "direct"):
+    if row.get("tracking_method") != "direct":
         return result | dict(status="indirect_or_non_index")
     if target.get("resolution") in {
         "family_only",
@@ -194,7 +216,7 @@ def resolve_index(row, members):
         "publisher_or_official_source_code",
     }:
         return result | dict(status="external_index_namespace")
-    if target.get("target_type") != "指数" or not target.get("code"):
+    if target.get("target_type") != "指数":
         return result | dict(status="no_index_target")
     source_id = target.get("index_id")
     known_ids = {
@@ -202,9 +224,9 @@ def resolve_index(row, members):
         for m in members
         for identity in (m["official_id"], *m.get("source_official_ids", []))
     }
-    if source_id and source_id not in known_ids:
+    if not source_id or source_id not in known_ids:
         return result | dict(status="unverified_source_identity")
-    code = target["code"].casefold()
+    code = target.get("code")
     matches = []
     for member in members:
         codes = {
@@ -212,7 +234,7 @@ def resolve_index(row, members):
             for c in [member["official_code"], *member.get("codes", [])]
         }
         ids = [member["official_id"], *member.get("source_official_ids", [])]
-        if code in codes and (not source_id or source_id in ids):
+        if source_id in ids and (not code or code.casefold() in codes):
             matches.append(member)
     unique = {m["official_id"]: m for m in matches}
     if len(unique) != 1:
@@ -253,7 +275,7 @@ class FundRosterReader:
         as_of=None,
         version=None,
         index_snapshot_id=None,
-        security_type="etf",
+        security_type=None,
         access_scope="all",
         market=None,
         instrument=None,
@@ -271,12 +293,14 @@ class FundRosterReader:
         limit_20pct_status=None,
         limit_20pct=None,
         offset=0,
-        limit=50,
-        order="asc",
-        projection="summary",
+        limit=100,
+        order="desc",
+        projection="full",
     ):
         cutoff = as_of or self.clock()
         instant(cutoff)
+        if security_type is None:
+            security_type = "fund" if product_group is not None else "etf"
         require(
             security_type in ("etf", "fund", "all")
             and access_scope in ("all", "listed", "subscription", "unknown"),
@@ -292,13 +316,15 @@ class FundRosterReader:
             "fund_roster_page",
         )
         require(
-            order in ("asc", "desc") and projection in ("summary", "detail"),
+            order in ("asc", "desc") and projection in ("full", "summary", "detail"),
             "fund_roster_projection",
         )
         require(
             projection != "detail"
             or market is not None
             and instrument is not None
+            and version is not None
+            and as_of is not None
             and limit == 1
             and offset == 0,
             "fund_roster_detail_identity",
@@ -312,7 +338,12 @@ class FundRosterReader:
             in (None, "applies", "not_applies", "unknown", "not_applicable"),
             "fund_roster_limit",
         )
-        require(limit_20pct in (None, "true", "false", "unknown"), "fund_roster_limit")
+        require(
+            limit_20pct is None
+            or type(limit_20pct) is bool
+            or limit_20pct == "unknown",
+            "fund_roster_limit",
+        )
         require(
             instrument is None
             or len(instrument) == 6
@@ -329,16 +360,30 @@ class FundRosterReader:
             tag,
             trading_rule,
             fund_subtype,
-            fund_classification_tags,
         ):
             require(
                 value is None or isinstance(value, str) and len(value) <= 100,
                 "fund_roster_filter",
             )
-        required_tags = set((fund_classification_tags or "").split(",")) - {""}
         require(
             fund_classification_tags is None
-            or all(fund_classification_tags.split(",")),
+            or isinstance(fund_classification_tags, str),
+            "fund_roster_filter",
+        )
+        tags = (
+            fund_classification_tags.split(",")
+            if fund_classification_tags is not None
+            else []
+        )
+        required_tags = set(tags)
+        require(
+            len(tags) <= 16
+            and len(required_tags) == len(tags)
+            and all(re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", tag) for tag in tags)
+            and (
+                fund_subtype is None
+                or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", fund_subtype)
+            ),
             "fund_roster_filter",
         )
         require(tag != "20%涨跌幅限制", "fund_roster_raw_tag_not_supported")
@@ -362,11 +407,51 @@ class FundRosterReader:
         )
         options["tag"] = sorted({v for r in rows for v in r["tags"]})
         options["trading_rule"] = sorted({v for r in rows for v in r["trading_rules"]})
+        options.update(
+            product_group=list(PRODUCT_GROUPS),
+            turnaround_status=["yes", "no", "unknown", "not_applicable"],
+            limit_20pct=[True, False, "unknown"],
+            limit_20pct_status=["applies", "not_applies", "unknown", "not_applicable"],
+        )
+        trading_counts = {
+            key: dict.fromkeys(("yes", "no", "unknown", "not_applicable"), 0)
+            for key in ("turnaround", "limit_20pct")
+        }
+        facet_rows = [
+            r
+            for r in rows
+            if (access_scope == "all" or r["access_scope"] == access_scope)
+            and (market is None or r["market"] == market)
+        ]
+        for row in facet_rows:
+            for dimension, value in (
+                ("turnaround", row["turnaround_status"]),
+                ("limit_20pct", row["limit_20pct_status"]),
+            ):
+                status = {
+                    "eligible": "yes",
+                    "ineligible": "no",
+                    "applies": "yes",
+                    "not_applies": "no",
+                }.get(value, value)
+                trading_counts[dimension][status] += 1
+        facet_rows = [
+            r
+            for r in facet_rows
+            if (product_group is None or r["product_group"] == product_group)
+            and (
+                investment_direction is None
+                or investment_direction in r["investment_direction"]
+            )
+            and (management_style is None or management_style in r["management_style"])
+        ]
         for field, column in (
             ("fund_subtype", "fund_subtypes"),
             ("fund_classification_tags", "fund_classification_tags"),
         ):
-            labels = {item["value"]: item["label"] for r in rows for item in r[column]}
+            labels = {
+                item["value"]: item["label"] for r in facet_rows for item in r[column]
+            }
             options[field] = [
                 dict(value=value, label=labels[value]) for value in sorted(labels)
             ]
@@ -381,11 +466,7 @@ class FundRosterReader:
             _, raw_market, term = route.split(":")
             term_market = int(raw_market)
         selected = []
-        legacy_limit = {
-            "true": "applies",
-            "false": "not_applies",
-            "unknown": "unknown",
-        }.get(limit_20pct)
+        nullable_limit = None if limit_20pct == "unknown" else limit_20pct
         for row in rows:
             score = rank(row, term)
             t0 = {"eligible": "yes", "ineligible": "no"}.get(
@@ -412,8 +493,8 @@ class FundRosterReader:
                     turnaround_status is not None and turnaround_status != t0,
                     limit_20pct_status is not None
                     and row["limit_20pct_status"] != limit_20pct_status,
-                    legacy_limit is not None
-                    and row["limit_20pct_status"] != legacy_limit,
+                    limit_20pct is not None
+                    and row.get("limit_20pct") is not nullable_limit,
                     tag is not None
                     and tag not in row["tags"]
                     and tag not in row["trading_rules"],
@@ -440,9 +521,15 @@ class FundRosterReader:
         for row in page:
             row["index_link"] = resolve_index(row, members)
             row["index_link"]["snapshot_id"] = index_version
-            if row["tracking_target"]:
-                # Preserve the historical field with a verified canonical ID.
-                row["tracking_target"]["index_id"] = row["index_link"]["official_id"]
+            row.update(
+                version=publication["version"], available_at=publication["available_at"]
+            )
+            if projection == "detail":
+                details = self.store.detail(cutoff, publication["version"], row)
+                row.update(details)
+            elif projection == "summary":
+                row.pop("classification_groups", None)
+                row.pop("subtype_evidence", None)
             row.pop("tracking_evidence_visible")
         return dict(
             rows=page,
@@ -464,6 +551,7 @@ class FundRosterReader:
                 **{k: stats[k] for k in ("listed", "subscription", "unknown")},
             ),
             product_group_counts={k: counts[k] for k in PRODUCT_GROUPS},
+            trading_rule_counts=trading_counts,
             projection=projection,
             compatibility=compatibility,
             provider_requests=0,
@@ -471,6 +559,10 @@ class FundRosterReader:
         )
 
     def filters(self, **params):
+        require(
+            params.get("projection", "full") in ("full", "summary"),
+            "fund_roster_projection",
+        )
         result = self.query(**params)
         for field in ("rows", "offset", "limit", "next_offset"):
             result.pop(field)

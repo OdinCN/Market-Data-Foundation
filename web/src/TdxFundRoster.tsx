@@ -138,11 +138,19 @@ function Query({ transport, generation, route }: FamilyProps) {
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState("table");
   const active = useRef<AbortController | null>(null);
+  const routeVersion = route.fields.get("version") ?? "";
+  const routeIndex = route.fields.get("index_snapshot_id") ?? "";
+  const routeCutoff = route.fields.get("as_of") ?? "";
+  useEffect(() => {
+    setFixedVersion(routeVersion);
+    setFixedIndex(routeIndex);
+    setHistory(Boolean(routeCutoff));
+    setCutoff(toBeijingIso(routeCutoff).replace(/\+08:00$/, ""));
+  }, [routeVersion, routeIndex, routeCutoff]);
   const asOf = history ? beijingInputToIso(cutoff) : "";
   const valid = !history || Boolean(asOf);
   const metadataParams = new URLSearchParams({
     projection: "summary",
-    security_type: "fund",
   });
   if (asOf) metadataParams.set("as_of", asOf);
   if (fixedVersion) metadataParams.set("version", fixedVersion);
@@ -165,6 +173,7 @@ function Query({ transport, generation, route }: FamilyProps) {
     false,
   );
   const params = new URLSearchParams(metadataParams);
+  params.set("security_type", "fund");
   params.set("access_scope", scope);
   params.set("offset", "0");
   params.set("limit", "50");
@@ -540,6 +549,7 @@ function Help({ transport, generation }: FamilyProps) {
 export const TDX_FUND_ROSTER_READER: RuntimeAssetReader = {
   asset,
   title,
+  historyCutoff: true,
   Query,
   ApiHelp: Help,
 };

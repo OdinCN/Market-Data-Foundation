@@ -44,8 +44,8 @@ def no_io(monkeypatch):
 
 def test_history_boundary_and_missing_old_fields():
     service = reader()
-    before = service.query(as_of=REVISED - TICK, security_type="all")
-    at = service.query(as_of=REVISED, security_type="all")
+    before = service.query(as_of=REVISED - TICK, security_type="all", order="asc")
+    at = service.query(as_of=REVISED, security_type="all", order="asc")
     assert before["index_snapshot_id"] == "none"
     assert before["rows"][0]["management_style"] == []
     assert before["rows"][0]["tracking_target"] is None
@@ -60,10 +60,10 @@ def test_history_boundary_and_missing_old_fields():
 
 
 def test_active_enhanced_and_legacy_default():
-    result = reader().query(security_type="all")
+    result = reader().query(security_type="all", order="asc")
     active, enhanced = result["rows"][1:3]
     assert active["tracking_target"] is None
-    assert active["source_tracking_target"]["code"] == "009999"
+    assert active["source_tracking_target"] == {}
     assert active["performance_benchmark"] == "样本指数收益率 × 80%"
     assert active["index_link"]["status"] == "active_not_applicable"
     assert enhanced["product_group"] == "lof"
@@ -120,15 +120,15 @@ def test_page_pins_both_publications_and_full_options():
         ),
         (
             {"tracking_target": target(code="0099", identity=None)},
-            "not_in_official_snapshot",
+            "unverified_source_identity",
         ),
         (
-            {"tracking_target": dict(target_type="指数", name="样本官方指数")},
+            {"tracking_target": dict(target_type="非指数", name="样本非指数目标")},
             "no_index_target",
         ),
         (
             {"tracking_target": target(code="external-family", identity=None)},
-            "not_in_official_snapshot",
+            "unverified_source_identity",
         ),
     ],
 )
@@ -147,9 +147,11 @@ def test_exact_alias_collision_and_multiple_quote_routes():
     store.members[0]["quote_routes"] = ["route-a", "route-b"]
     assert resolve_index(project(row, REVISED), store.members)["official_id"] == ID
     other = dict(
-        store.members[0], official_id="series:cni:009999", source_official_ids=[]
+        store.members[0],
+        official_id="series:cni:009999",
+        source_official_ids=["series:sse:009999"],
     )
-    row["tracking_target"] = target(identity=None)
+    row["tracking_target"] = target(identity="series:sse:009999")
     assert (
         resolve_index(project(row, REVISED), [*store.members, other])["status"]
         == "ambiguous"
@@ -190,7 +192,7 @@ def test_search_and_attributes_keep_unknown_distinct():
         service.query(
             search="SH519990",
             turnaround_status="yes",
-            limit_20pct="true",
+            limit_20pct=True,
             investment_direction="股票型",
             investment_scope="跨市场",
             tag="样本标签",
@@ -213,7 +215,7 @@ def test_api_filters_errors_counts_and_no_writes():
     app.include_router(fund_roster_router(read_session=partial(nullcontext, reader())))
     with TestClient(app) as client:
         result = client.get(PREFIX + "/query?security_type=all").json()
-        filters = client.get(PREFIX + "/filters?security_type=all").json()
+        filters = client.get(PREFIX + "/filters").json()
         assert "rows" not in filters
         assert filters["options"] == result["options"]
         assert filters["product_group_counts"] == result["product_group_counts"]
@@ -223,7 +225,7 @@ def test_api_filters_errors_counts_and_no_writes():
             "as_of=2026-05-11T12:00:00",
             "limit=101",
             "market=2",
-            "projection=full",
+            "projection=madeup",
             "search=a&search=b",
             "x=1",
             "limit=-1",
@@ -268,7 +270,7 @@ def test_joint_official_id_is_catalog_defined_not_inferred_from_a_prefix():
     store = Store()
     store.members[0]["official_id"] = "index:joint:009999"
     store.rows[0]["tracking_target"]["index_id"] = "index:joint:009999"
-    result = reader(store).query()
+    result = reader(store).query(order="asc")
     assert result["rows"][0]["index_link"]["official_id"] == "index:joint:009999"
 
 
@@ -290,7 +292,12 @@ def test_existing_subtype_filters_and_bounded_detail():
     assert result["filters"] == result["options"]
     assert result["options"]["fund_subtype"] == [dict(value="broad", label="宽基")]
     detail = reader(store).query(
-        projection="detail", market=1, instrument="519990", limit=1
+        projection="detail",
+        market=1,
+        instrument="519990",
+        limit=1,
+        version="fund-b",
+        as_of=REVISED,
     )
     assert (
         detail["rows"][0]["subtype_evidence"][0]["source_url"] == SOURCE["source_url"]
@@ -310,7 +317,7 @@ def test_existing_subtype_filters_and_bounded_detail():
 def test_non_public_or_empty_source_does_not_qualify_a_link(source):
     store = Store()
     store.rows[0]["subtype_evidence"] = [source]
-    result = reader(store).query()
+    result = reader(store).query(order="asc")
     assert result["rows"][0]["index_link"]["status"] == "insufficient_evidence"
     assert "password" not in str(result)
 
