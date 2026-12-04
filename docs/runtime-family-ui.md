@@ -11,6 +11,11 @@ catalog remains responsible for runtime visibility and permissions. Source deep
 links must match the exact asset/revision; neither registration nor an empty
 local read authorizes a provider fallback.
 
+Read-only assets register in `READ_ONLY_RUNTIME_ASSET_READERS`. The exchange fund
+directory uses `mdf.market.tdx.etf.directory@r1` and the existing ETF list read
+paths, with no collection registration. Its bounded compatibility and temporal
+identity rules are documented in [exchange-fund-roster-read.md](exchange-fund-roster-read.md).
+
 `RuntimeAssets` owns catalog search, package filtering, selection and expansion.
 `FamilyAssetReader` owns the normal query/API tabs. `CollectionWorkbench` owns
 creation target selection, task tabs, independent asset filters, execution

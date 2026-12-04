@@ -76,6 +76,7 @@ export type PeriodicEntry = {
 export type RuntimeFamily = {
   asset: { identity: string; revision: string };
   title: string;
+  historyCutoff?: boolean;
   collection: CollectionContract | null;
   Query: ComponentType<FamilyProps>;
   ApiHelp: ComponentType<FamilyProps>;
@@ -94,7 +95,7 @@ export type RuntimeFamily = {
 };
 export type RuntimeAssetReader = Pick<
   RuntimeFamily,
-  "asset" | "title" | "Query" | "ApiHelp"
+  "asset" | "title" | "Query" | "ApiHelp" | "historyCutoff"
 >;
 export const familyRowId = (family: RuntimeFamily, id: string) =>
   `${keyOf(family.asset)}:${id}`;

@@ -1,0 +1,451 @@
+import "./offlineTestSetup";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type { Transport } from "./api";
+import App from "./App";
+import { FamilyAssetReader } from "./RuntimeFamily";
+import {
+  READ_ONLY_RUNTIME_ASSET_READERS,
+  RUNTIME_FAMILIES,
+} from "./runtimeFamilies";
+import { TDX_FUND_ROSTER_READER } from "./TdxFundRoster";
+import { route as readRoute } from "./workflowRoute";
+
+afterEach(() => {
+  cleanup();
+  location.hash = "";
+  sessionStorage.clear();
+});
+const prefix = "/api/r5/tdx/etf/list";
+const publication = {
+  version: "synthetic-funds-a",
+  index_snapshot_id: "synthetic-index-a",
+  as_of: "2026-05-11T10:00:00.123456Z",
+  available_at: "2026-05-11T09:00:00Z",
+};
+const metadata = {
+  ...publication,
+  options: {
+    management_style: ["主动", "被动", "指数增强"],
+    investment_direction: ["股票型"],
+    investment_scope: ["跨市场"],
+  },
+  product_group_counts: { etf: 51, lof: 1, closed: 0, reits: 1 },
+  compatibility: "classified_members_at",
+};
+const first = {
+  fund_id: "fund:SH:519990",
+  instrument: "519990",
+  name: "样本主动基金",
+  product_group: "etf",
+  fund_type_raw: "ETF",
+  management_style: ["主动"],
+  investment_direction: ["股票型"],
+  investment_scope: [],
+  turnaround_status: "unknown",
+  limit_20pct_status: "unknown",
+  tracking_target: null,
+  performance_benchmark: "样本比较基准收益率",
+  index_link: { official_id: null, status: "active_not_applicable" },
+};
+const result = (offset = 0) => ({
+  ...metadata,
+  offset,
+  total: 53,
+  limit: 50,
+  next_offset: offset ? null : 50,
+  provider_requests: 0,
+  rows: [
+    offset
+      ? {
+          ...first,
+          fund_id: "fund:SH:519991",
+          instrument: "519991",
+          name: "样本增强LOF",
+          product_group: "lof",
+          management_style: ["指数增强"],
+          tracking_target: { code: "009999", name: "样本官方指数" },
+          index_link: {
+            official_id: "series:csi:009999",
+            status: "verified_exact",
+          },
+        }
+      : first,
+  ],
+});
+const button = () =>
+  screen.getByRole<HTMLButtonElement>("button", { name: "查询数据" });
+function setup(transport: Transport, fields = new URLSearchParams()) {
+  render(
+    <FamilyAssetReader
+      family={TDX_FUND_ROSTER_READER}
+      transport={transport}
+      navigate={vi.fn()}
+      generation={0}
+      route={{ view: "assets", fields, invalid: false }}
+    />,
+  );
+}
+function transportFixture(
+  queries: URL[],
+  change?: (url: URL) => Response,
+): Transport {
+  return async (input, init) => {
+    expect(init?.method ?? "GET").toBe("GET");
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (url.pathname === prefix + "/filters")
+      return Response.json({
+        ...metadata,
+        as_of: url.searchParams.get("as_of") ?? metadata.as_of,
+      });
+    if (url.pathname === prefix + "/help")
+      return Response.json({
+        endpoints: { query: prefix + "/query", filters: prefix + "/filters" },
+        parameters: { as_of: "本地发布截止" },
+        identity: "精确核验官方身份",
+      });
+    expect(url.pathname).toBe(prefix + "/query");
+    queries.push(url);
+    return (
+      change?.(url) ??
+      Response.json(result(Number(url.searchParams.get("offset"))))
+    );
+  };
+}
+
+it("uses the normal query form, preserves unknowns and benchmark, and pins both snapshots for paging", async () => {
+  const queries: URL[] = [];
+  setup(transportFixture(queries));
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.change(screen.getByRole("combobox", { name: "产品分类" }), {
+    target: { value: "etf" },
+  });
+  fireEvent.click(button());
+  const table = await screen.findByRole("region", { name: "基金名录结果" });
+  expect(within(table).getByText("样本主动基金")).toBeTruthy();
+  expect(within(table).getByText("未核实 · 未核实")).toBeTruthy();
+  fireEvent.click(within(table).getByText("主动管理"));
+  expect(screen.getByText("样本比较基准收益率")).toBeTruthy();
+  expect(screen.getByText("跟踪指数代码").nextElementSibling?.textContent).toBe(
+    "—",
+  );
+  expect(queries).toHaveLength(1);
+  expect(queries[0].searchParams.get("security_type")).toBe("fund");
+  expect(queries[0].searchParams.get("access_scope")).toBe("listed");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  expect(await screen.findByText("样本增强LOF")).toBeTruthy();
+  expect(queries).toHaveLength(2);
+  for (const key of ["version", "index_snapshot_id", "as_of"] as const)
+    expect(queries[1].searchParams.get(key)).toBe(publication[key]);
+  expect(
+    screen
+      .getAllByText(/curl/)
+      .some((node) =>
+        node.textContent?.includes("index_snapshot_id=synthetic-index-a"),
+      ),
+  ).toBe(true);
+  fireEvent.click(screen.getByRole("tab", { name: "原始响应" }));
+  expect(screen.getByLabelText("原始 HTTP 正文").textContent).toContain(
+    "series:csi:009999",
+  );
+  expect(screen.getByText("HTTP 状态").nextElementSibling?.textContent).toBe(
+    "200",
+  );
+});
+
+it("keeps fractional Beijing cutoffs, cancels old results on edits, and starts an unpinned new query", async () => {
+  const queries: URL[] = [];
+  setup(
+    transportFixture(queries, (url) =>
+      Response.json({
+        ...result(),
+        as_of: url.searchParams.get("as_of") ?? publication.as_of,
+      }),
+    ),
+  );
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(screen.getByRole("checkbox", { name: "历史截止查询" }));
+  expect(button().disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("截止时间（北京时间）"), {
+    target: { value: "2026-05-11T18:00:00.123456" },
+  });
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries[0].searchParams.get("as_of")).toBe(
+    "2026-05-11T18:00:00.123456+08:00",
+  );
+  fireEvent.change(screen.getByRole("textbox", { name: "代码或名称" }), {
+    target: { value: "519990" },
+  });
+  expect(screen.queryByText("样本主动基金")).toBeNull();
+  expect(queries).toHaveLength(1);
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries).toHaveLength(2);
+  expect(queries[1].searchParams.has("version")).toBe(false);
+  expect(queries[1].searchParams.has("index_snapshot_id")).toBe(false);
+});
+
+it("rejects a mismatched index snapshot and preserves the selected page for retry", async () => {
+  const queries: URL[] = [];
+  let mismatch = true;
+  setup(
+    transportFixture(queries, (url) => {
+      const offset = Number(url.searchParams.get("offset"));
+      return Response.json({
+        ...result(offset),
+        index_snapshot_id:
+          offset && mismatch ? "wrong-index" : publication.index_snapshot_id,
+      });
+    }),
+  );
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "fund_roster_index_snapshot_mismatch",
+  );
+  expect(screen.queryByText("样本增强LOF")).toBeNull();
+  expect(screen.getByText("样本主动基金")).toBeTruthy();
+  mismatch = false;
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("样本增强LOF");
+  expect(queries).toHaveLength(3);
+  expect(queries[2].searchParams.get("index_snapshot_id")).toBe(
+    publication.index_snapshot_id,
+  );
+});
+
+it("registers in the catalog and opens query and API help without collection or strategy calls", async () => {
+  const asset = TDX_FUND_ROSTER_READER.asset;
+  const queries: URL[] = [];
+  const paths: string[] = [];
+  const reads = transportFixture(queries);
+  const transport: Transport = async (input, init) => {
+    const url = new URL(String(input), "https://fixture.invalid");
+    paths.push(url.pathname);
+    if (url.pathname === "/api/r5/packages")
+      return Response.json({
+        status: "OK",
+        packages: [
+          {
+            package_id: "tdx",
+            name: "TDX",
+            history_completeness: "COMPLETE",
+            capabilities: [
+              {
+                capability_id: "etf_list",
+                definition_ref: asset,
+                title: TDX_FUND_ROSTER_READER.title,
+              },
+            ],
+            assets: [
+              {
+                identity: asset.identity,
+                revisions: [
+                  {
+                    definition_ref: asset,
+                    capability_enabled: true,
+                    source_entries: [],
+                    collect: { eligible: false },
+                    plan: { eligible: false },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    return reads(input, init);
+  };
+  location.hash = "ui=r5&view=assets";
+  render(<App transport={transport} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^选择 沪深场内基金名录/ }),
+  );
+  await waitFor(() => expect(button().disabled).toBe(false));
+  expect(new URLSearchParams(location.hash.slice(1)).get("asset")).toBe(
+    asset.identity,
+  );
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  fireEvent.click(screen.getByRole("tab", { name: "API说明" }));
+  expect(await screen.findByText("精确核验官方身份")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "采集数据" })).toBeNull();
+  expect(paths.some((path) => /jobs|strategy|source-query/.test(path))).toBe(
+    false,
+  );
+  expect(queries).toHaveLength(1);
+  expect(READ_ONLY_RUNTIME_ASSET_READERS).toContain(TDX_FUND_ROSTER_READER);
+  expect(
+    RUNTIME_FAMILIES.some((family) => family.asset.identity === asset.identity),
+  ).toBe(false);
+});
+
+it("restores a dated version deep link and releases its pins when switching to latest", async () => {
+  const queries: URL[] = [];
+  setup(
+    transportFixture(queries),
+    new URLSearchParams({
+      version: publication.version,
+      index_snapshot_id: publication.index_snapshot_id,
+      as_of: publication.as_of,
+    }),
+  );
+  expect(
+    screen.getByLabelText<HTMLInputElement>("截止时间（北京时间）").value,
+  ).toBe("2026-05-11T18:00:00.123456");
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries[0].searchParams.get("version")).toBe(publication.version);
+  expect(queries[0].searchParams.get("index_snapshot_id")).toBe(
+    publication.index_snapshot_id,
+  );
+  fireEvent.click(screen.getByRole("checkbox", { name: "历史截止查询" }));
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  for (const key of ["version", "index_snapshot_id", "as_of"])
+    expect(queries[1].searchParams.has(key)).toBe(false);
+});
+
+it("opens an actual App historical link, pins pagination and updates the same asset on history navigation", async () => {
+  const queries: URL[] = [];
+  const filters: URL[] = [];
+  const asset = TDX_FUND_ROSTER_READER.asset;
+  const transport: Transport = async (input, init) => {
+    expect(init?.method ?? "GET").toBe("GET");
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (url.pathname === "/api/r5/packages")
+      return Response.json({
+        status: "OK",
+        packages: [
+          {
+            package_id: "tdx",
+            name: "TDX",
+            history_completeness: "COMPLETE",
+            capabilities: [
+              {
+                capability_id: "etf_list",
+                definition_ref: asset,
+                title: TDX_FUND_ROSTER_READER.title,
+              },
+            ],
+            assets: [
+              {
+                identity: asset.identity,
+                revisions: [
+                  {
+                    definition_ref: asset,
+                    capability_enabled: true,
+                    source_entries: [],
+                    collect: { eligible: false },
+                    plan: { eligible: false },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    if (url.pathname === prefix + "/help")
+      return Response.json({
+        endpoints: { query: prefix + "/query" },
+        parameters: {},
+        identity: "样本帮助",
+      });
+    const pins = {
+      version: url.searchParams.get("version") ?? publication.version,
+      index_snapshot_id:
+        url.searchParams.get("index_snapshot_id") ??
+        publication.index_snapshot_id,
+      as_of: url.searchParams.get("as_of") ?? publication.as_of,
+    };
+    if (url.pathname === prefix + "/filters") {
+      filters.push(url);
+      expect(url.searchParams.has("security_type")).toBe(false);
+      return Response.json({ ...metadata, ...pins });
+    }
+    expect(url.pathname).toBe(prefix + "/query");
+    queries.push(url);
+    return Response.json({
+      ...result(Number(url.searchParams.get("offset"))),
+      ...pins,
+    });
+  };
+  const fields = new URLSearchParams({
+    ui: "r5",
+    view: "assets",
+    asset: asset.identity,
+    asset_revision: "r1",
+    version: publication.version,
+    as_of: publication.as_of,
+    index_snapshot_id: publication.index_snapshot_id,
+  });
+  location.hash = fields.toString();
+  expect(readRoute().invalid).toBe(false);
+  render(<App transport={transport} />);
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("样本增强LOF");
+  expect(queries).toHaveLength(2);
+  for (const key of ["version", "as_of", "index_snapshot_id"])
+    expect(queries[1].searchParams.get(key)).toBe(
+      queries[0].searchParams.get(key),
+    );
+  fields.set("version", "synthetic-funds-b");
+  fields.set("index_snapshot_id", "synthetic-index-b");
+  fields.set("as_of", "2026-05-11T10:00:00.123457Z");
+  await act(async () => {
+    location.hash = fields.toString();
+    window.dispatchEvent(new Event("hashchange"));
+  });
+  await waitFor(() =>
+    expect(
+      screen.getByLabelText<HTMLInputElement>("截止时间（北京时间）").value,
+    ).toBe("2026-05-11T18:00:00.123457"),
+  );
+  await waitFor(() => expect(button().disabled).toBe(false));
+  expect(screen.queryByText("样本增强LOF")).toBeNull();
+  expect(queries).toHaveLength(2);
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries).toHaveLength(3);
+  expect(queries[2].searchParams.get("version")).toBe("synthetic-funds-b");
+  expect(queries[2].searchParams.get("index_snapshot_id")).toBe(
+    "synthetic-index-b",
+  );
+  expect(queries[2].searchParams.get("as_of")).toBe(
+    "2026-05-11T18:00:00.123457+08:00",
+  );
+  expect(filters.length).toBeGreaterThanOrEqual(2);
+});
+
+it.each(["mdf.market.tdx.index.roster", "mdf.market.tdx.stock.roster"])(
+  "rejects a fund index snapshot parameter on the unrelated asset %s",
+  (identity) => {
+    location.hash = new URLSearchParams({
+      ui: "r5",
+      view: "assets",
+      asset: identity,
+      asset_revision: "r1",
+      version: publication.version,
+      as_of: publication.as_of,
+      index_snapshot_id: publication.index_snapshot_id,
+    }).toString();
+    expect(readRoute().invalid).toBe(true);
+  },
+);

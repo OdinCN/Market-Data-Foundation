@@ -24,6 +24,7 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_PPI_FINAL_DEMAND,
 )
 from market_data_foundation.historical import (
+    fund_roster_contract,
     index_kline_contract,
     index_roster_contract,
     tdx_roster,
@@ -448,6 +449,17 @@ def directory(query: DirectoryQuery) -> DirectoryDTO:
             index_roster_contract.SOURCE,
             None,
             index_roster_contract.DEFINITION,
+        )
+    )
+    entries.append(
+        _entry(
+            "TDX",
+            "TDX",
+            "fund_roster_contract",
+            "SOURCE",
+            fund_roster_contract.SOURCE,
+            None,
+            fund_roster_contract.DEFINITION,
         )
     )
     entries.append(

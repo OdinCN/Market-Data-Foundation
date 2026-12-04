@@ -1,4 +1,5 @@
 import type { RuntimeAssetReader, RuntimeFamily } from "./RuntimeFamily";
+import { TDX_FUND_ROSTER_READER } from "./TdxFundRoster";
 import { TDX_LOCAL_INDEX_KLINE_READER } from "./TdxLocalIndexKline";
 import { TDX_OFFICIAL_INDEX_READER } from "./TdxOfficialIndexRoster";
 import { TDX_FAMILY } from "./TdxDailyFamily";
@@ -12,6 +13,7 @@ export const RUNTIME_FAMILIES: readonly RuntimeFamily[] = [
 ];
 
 export const READ_ONLY_RUNTIME_ASSET_READERS: readonly RuntimeAssetReader[] = [
+  TDX_FUND_ROSTER_READER,
   TDX_OFFICIAL_INDEX_READER,
   TDX_LOCAL_INDEX_KLINE_READER,
 ];

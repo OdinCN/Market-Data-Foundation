@@ -150,6 +150,10 @@ def main():
     parser.add_argument("--opt-in-timeseries-web", action="store_true", required=True)
     parser.add_argument("--tdx-state-directory", type=Path)
     parser.add_argument(
+        "--tdx-fund-public-schema",
+        help="Existing fund public read schema; installs nothing and starts no worker",
+    )
+    parser.add_argument(
         "--tdx-index-roster-schema",
         help="Existing canonical PostgreSQL schema with retained official index data",
     )
@@ -377,11 +381,21 @@ def main():
 
         index_roster_read_session = index_catalog_session(args.tdx_index_roster_schema)
         index_kline_read_session = index_kline_session(args.tdx_index_roster_schema)
+    fund_roster_read_session = None
+    if args.tdx_fund_public_schema:
+        from market_data_foundation.historical.fund_roster_postgres import (
+            fund_roster_session,
+        )
+
+        fund_roster_read_session = fund_roster_session(
+            args.tdx_fund_public_schema, index_schema=args.tdx_index_roster_schema
+        )
     app = create_timeseries_preview(
         settings,
         tdx_runtime=tdx_runtime,
         index_roster_read_session=index_roster_read_session,
         index_kline_read_session=index_kline_read_session,
+        fund_roster_read_session=fund_roster_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
         dev_origin=tdx_runtime.options.origin
         if tdx_runtime

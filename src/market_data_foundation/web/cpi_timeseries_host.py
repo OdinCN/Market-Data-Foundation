@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 
-from market_data_foundation.historical import index_kline_contract
+from market_data_foundation.historical import fund_roster_contract, index_kline_contract
 from market_data_foundation.historical.bls_timeseries_profile import (
     CONSUMPTION_PROFILE,
     CPI_PROFILE,
@@ -1324,22 +1324,29 @@ class TimeSeriesRuntime(ReadonlyRuntime):
             evidence = {}
             index_roster = getattr(self, "index_roster_read_session", None)
             index_kline = getattr(self, "index_kline_read_session", None)
+            fund_roster = getattr(self, "fund_roster_read_session", None)
             tdx_runtime = getattr(self, "tdx_runtime", None)
             for cap in self.packages.catalog.package("tdx").capabilities:
                 session = {
                     INDEX_ROSTER_CAPABILITY: index_roster,
                     index_kline_contract.CAPABILITY_ID: index_kline,
+                    fund_roster_contract.CAPABILITY_ID: fund_roster,
                 }.get(cap.capability_id)
                 if session:
                     holding = "unknown"
                     try:
                         with session() as reader:
-                            present = (
-                                reader.select(self.clock(), None, projection="summary")
-                                is not None
-                                if cap.capability_id == INDEX_ROSTER_CAPABILITY
-                                else reader.has_data()
-                            )
+                            if cap.capability_id == fund_roster_contract.CAPABILITY_ID:
+                                present = reader.filters()["version"] is not None
+                            elif cap.capability_id == INDEX_ROSTER_CAPABILITY:
+                                present = (
+                                    reader.select(
+                                        self.clock(), None, projection="summary"
+                                    )
+                                    is not None
+                                )
+                            else:
+                                present = reader.has_data()
                         holding = "present" if present else "absent"
                     except Exception:
                         pass
@@ -1431,6 +1438,7 @@ def create_timeseries_preview(
     tdx_runtime=None,
     index_roster_read_session=None,
     index_kline_read_session=None,
+    fund_roster_read_session=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
@@ -1453,6 +1461,7 @@ def create_timeseries_preview(
     runtime.tdx_runtime = tdx_runtime
     runtime.index_roster_read_session = index_roster_read_session
     runtime.index_kline_read_session = index_kline_read_session
+    runtime.fund_roster_read_session = fund_roster_read_session
     runtime.packages.tdx_runtime = tdx_runtime
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
@@ -1540,6 +1549,10 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_index_catalog_api import catalog_router
 
     app.include_router(catalog_router(read_session=index_roster_read_session))
+
+    from market_data_foundation.web.fund_roster_api import fund_roster_router
+
+    app.include_router(fund_roster_router(read_session=fund_roster_read_session))
     from market_data_foundation.web.tdx_index_kline_api import kline_router
 
     app.include_router(kline_router(read_session=index_kline_read_session))
@@ -1638,6 +1651,7 @@ def create_timeseries_preview(
                 (
                     *prefixes,
                     INDEX_ROSTER_PREFIX,
+                    fund_roster_contract.PREFIX,
                     index_kline_contract.PREFIX,
                     index_kline_contract.INSTRUMENTS,
                 )

@@ -1,4 +1,8 @@
-import { FamilyAssetReader, type RuntimeFamily } from "./RuntimeFamily";
+import {
+  FamilyAssetReader,
+  type RuntimeFamily,
+  type RuntimeAssetReader,
+} from "./RuntimeFamily";
 import {
   READ_ONLY_RUNTIME_ASSET_READERS,
   RUNTIME_FAMILIES,
@@ -80,9 +84,20 @@ const icons = [
   "M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z M12 2v3m0 14v3M22 12h-3M5 12H2",
 ];
 // Query fields form one scope: partial links must never inherit a prior period.
-function appRoute() {
+function appRoute(readers: readonly RuntimeAssetReader[]) {
   const page = route();
-  page.invalid ||= page.fields.has("reference") !== page.fields.has("as_of");
+  const cutoffReader =
+    page.view === "assets" &&
+    !page.fields.has("operation") &&
+    readers.some(
+      (reader) =>
+        reader.historyCutoff &&
+        reader.asset.identity === page.fields.get("asset") &&
+        reader.asset.revision === page.fields.get("asset_revision"),
+    );
+  page.invalid ||= page.fields.has("reference")
+    ? !page.fields.has("as_of")
+    : page.fields.has("as_of") && !cutoffReader;
   return page;
 }
 export default function App({
@@ -95,7 +110,7 @@ export default function App({
   runtimeFamilies?: readonly RuntimeFamily[];
 }) {
   const assetReaders = [...runtimeFamilies, ...READ_ONLY_RUNTIME_ASSET_READERS];
-  const [page, setPage] = useState(appRoute);
+  const [page, setPage] = useState(() => appRoute(assetReaders));
   const [collapsed, setCollapsed] = useState(false);
   const [dark, setDark] = useState(false);
   const [generation, setGeneration] = useState(0);
@@ -118,14 +133,14 @@ export default function App({
     [activeReference, activeAsOf],
   );
   useEffect(() => {
-    const update = () => setPage(appRoute());
+    const update = () => setPage(appRoute(assetReaders));
     window.addEventListener("hashchange", update);
     window.addEventListener("popstate", update);
     return () => {
       window.removeEventListener("hashchange", update);
       window.removeEventListener("popstate", update);
     };
-  }, []);
+  }, [runtimeFamilies]);
   const navigate: Navigate = (view, fields = {}, preserve = false) => {
     const hash =
       preserve && !page.invalid
@@ -183,7 +198,7 @@ export default function App({
       hash.delete("reference");
     }
     location.hash = hash.toString();
-    setPage(appRoute());
+    setPage(appRoute(assetReaders));
     const selectingStrategy =
       view === "collection" &&
       page.view === "collection" &&
@@ -698,7 +713,7 @@ export default function App({
           hash.set("reference", q.reference!);
           hash.set("as_of", q.as_of!);
           history.replaceState(null, "", `#${hash}`);
-          setPage(appRoute());
+          setPage(appRoute(assetReaders));
         }}
       />
     ) : null;

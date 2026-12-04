@@ -24,6 +24,7 @@ export function route(): Route {
     "reference",
     "as_of",
     "version",
+    "index_snapshot_id",
     "tab",
     "job",
     "diagnostic",
@@ -83,6 +84,13 @@ export function route(): Route {
     view = "platform";
     fields.set("tab", "diagnostics");
   }
+  if (fields.has("index_snapshot_id"))
+    invalid ||=
+      view !== "assets" ||
+      fields.get("asset") !== "mdf.market.tdx.etf.directory" ||
+      fields.get("asset_revision") !== "r1" ||
+      !fields.get("version") ||
+      !fields.get("as_of");
   fields.set("view", view);
   fields.set("ui", "r5");
   fields.delete("page");
