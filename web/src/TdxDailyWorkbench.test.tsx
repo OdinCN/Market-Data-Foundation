@@ -235,8 +235,13 @@ it("resumes the existing interrupted identity from execution detail", async () =
   );
   const resume = await screen.findByRole("button", { name: "续跑未完成分片" });
   expect((resume as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(
-    screen.getByRole("checkbox", { name: "我确认按原请求恢复采集" }),
+  const confirm = screen.getByRole<HTMLInputElement>("checkbox", {
+    name: "我确认按原请求恢复采集",
+  });
+  await waitFor(() => expect(confirm.disabled).toBe(false));
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect((resume as HTMLButtonElement).disabled).toBe(false),
   );
   fireEvent.click(resume);
   await waitFor(() =>
