@@ -42,6 +42,7 @@ import { keyOf } from "./workflowModel";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { Fact, Technical, WorkflowTable } from "./WorkflowTable";
 import { StrategySwitch } from "./StrategySwitch";
+import { TdxStockWeeklyHelp, TdxStockWeeklyQuery } from "./TdxStockWeekly";
 const title = "沪深北 A 股原生日线";
 const exchanges = ["深市", "沪市", "北交所"];
 function actionTitle(job: TdxJob) {
@@ -819,6 +820,37 @@ function TdxStrategySwitch({
     </span>
   );
 }
+function TdxStockPriceQuery(props: FamilyProps) {
+  const [period, setPeriod] = useState("1d");
+  return (
+    <>
+      <label>
+        周期
+        <select
+          value={period}
+          onChange={(event) => setPeriod(event.target.value)}
+        >
+          <option value="1d">日K</option>
+          <option value="1w">周K</option>
+        </select>
+      </label>
+      <div hidden={period !== "1d"}>
+        <TdxDailyQuery {...props} />
+      </div>
+      {period === "1w" && <TdxStockWeeklyQuery {...props} />}
+    </>
+  );
+}
+
+function TdxStockPriceHelp(props: FamilyProps) {
+  return (
+    <>
+      <TdxStockWeeklyHelp {...props} />
+      <TdxApiHelp {...props} />
+    </>
+  );
+}
+
 export const TDX_FAMILY: RuntimeFamily = {
   collection: {
     protocol: "tdx",
@@ -827,9 +859,9 @@ export const TDX_FAMILY: RuntimeFamily = {
     resumePath: "/api/r5/tdx/daily/jobs/resume",
   },
   asset: TDX_DAILY,
-  title,
-  Query: TdxDailyQuery,
-  ApiHelp: TdxApiHelp,
+  title: "沪深北 A 股原生 K 线",
+  Query: TdxStockPriceQuery,
+  ApiHelp: TdxStockPriceHelp,
   Collection: TdxDailyCollection,
   ExecutionDetail: TdxExecutionDetail,
   async readExecutions(transport, signal) {

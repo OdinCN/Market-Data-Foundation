@@ -111,7 +111,9 @@ async function open(name, scenario) {
         .digest("hex");
   });
   await page.goto(origin + "/pce#ui=r5&view=assets&package=tdx");
-  await page.getByRole("button", { name: /选择 沪深北 A 股原生日线/ }).click();
+  await page
+    .getByRole("button", { name: /选择 沪深北 A 股原生(?: K 线|日线)/ })
+    .click();
   await page.getByRole("button", { name: "查询数据", exact: true }).waitFor();
   return { page, backend, calls, name, scenario };
 }

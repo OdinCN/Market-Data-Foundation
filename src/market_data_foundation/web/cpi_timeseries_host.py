@@ -1455,6 +1455,7 @@ def create_timeseries_preview(
     board_roster_read_session=None,
     board_kline_read_session=None,
     board_statistics_read_session=None,
+    stock_weekly_read_session=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
@@ -1561,7 +1562,15 @@ def create_timeseries_preview(
     app.include_router(financial_router(financial_options))
     from market_data_foundation.web.tdx_daily_api import admitted_tdx_write, tdx_router
 
-    app.include_router(tdx_router(tdx_runtime))
+    app.include_router(
+        tdx_router(tdx_runtime, stock_weekly_read_session=stock_weekly_read_session)
+    )
+    from market_data_foundation.web.tdx_stock_weekly_api import (
+        PREFIX as STOCK_WEEKLY_PREFIX,
+    )
+    from market_data_foundation.web.tdx_stock_weekly_api import stock_weekly_router
+
+    app.include_router(stock_weekly_router(read_session=stock_weekly_read_session))
     from market_data_foundation.web.tdx_roster_api import roster_router
 
     app.include_router(roster_router(tdx_runtime))
@@ -1691,6 +1700,7 @@ def create_timeseries_preview(
                     index_kline_contract.INSTRUMENTS,
                     etf_kline_contract.PREFIX,
                     etf_kline_contract.WEEKLY,
+                    STOCK_WEEKLY_PREFIX,
                     tdx_board_roster_contract.PREFIX,
                 )
             ):

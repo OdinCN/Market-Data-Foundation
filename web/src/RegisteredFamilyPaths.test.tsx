@@ -217,7 +217,7 @@ it.each([TDX_FAMILY, future, TDX_ROSTER_FAMILY])(
     const catalogTitle =
       family === TDX_ROSTER_FAMILY
         ? "沪深北 A 股基础名册"
-        : "沪深北 A 股原生日线";
+        : "沪深北 A 股原生 K 线";
     nav("数据资产");
     await screen.findByRole("button", {
       name: new RegExp(`选择 ${catalogTitle}`),
@@ -348,7 +348,9 @@ it.each([TDX_FAMILY, future, TDX_ROSTER_FAMILY])(
     });
     fireEvent.click(
       await within(periodic).findByRole("button", {
-        name: new RegExp(`选择 ${family.title}`),
+        name: new RegExp(
+          `选择 ${family === TDX_FAMILY ? "沪深北 A 股原生日线" : family.title}`,
+        ),
       }),
     );
     await within(

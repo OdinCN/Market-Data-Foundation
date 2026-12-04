@@ -55,7 +55,7 @@ const cases = process.env.MDF_WORKBENCH_CASES
         ? [
             {
               name: "TDX",
-              row: "沪深北 A 股原生日线",
+              row: "沪深北 A 股原生(?: K 线|日线)",
               asset: "mdf.market.tdx.stock.daily.native@r1",
               prefix: "/api/r5/tdx/daily",
               summary: true,
