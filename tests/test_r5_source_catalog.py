@@ -50,10 +50,11 @@ def test_code_inventory_is_stable_bounded_and_never_opens_host_scope(monkeypatch
         assert body["evidence_mode"] == "CODE_CONTRACTS_ONLY"
         assert body["scope"] == "NAMED_R5_I2_ALLOWLIST"
         entries = body["entries"]
-        assert len(entries) == 31 <= source_catalog.MAX_ENTRIES
+        assert len(entries) == 32 <= source_catalog.MAX_ENTRIES
         for identity in (
             "mdf.market.tdx.index.roster",
             "mdf.market.tdx.index.daily.native",
+            "mdf.market.tdx.etf.directory",
         ):
             index = next(
                 row for row in entries if row["capability_identity"] == identity
