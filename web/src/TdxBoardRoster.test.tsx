@@ -222,7 +222,11 @@ it("uses the published statistics identity and pinned detail evidence, with API 
   const endpoints = await screen.findByRole("table", {
     name: "板块名录只读接口",
   });
-  expect(within(endpoints).getByText(prefix + "/detail")).toBeTruthy();
+  expect(
+    within(endpoints)
+      .getByText(prefix + "/detail")
+      .closest("details"),
+  ).toBeNull();
   expect(
     within(screen.getByRole("table", { name: "板块名录查询参数" })).getByText(
       "ordinary_detail / research_l2",

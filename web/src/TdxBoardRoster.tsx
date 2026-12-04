@@ -635,7 +635,7 @@ function Help({ transport, generation }: FamilyProps) {
             label="板块名录只读接口"
             headers={["接口", "路径"]}
             rows={Object.entries(resource.data.endpoints).map(
-              ([name, endpoint]) => [name, <Technical>{endpoint}</Technical>],
+              ([name, endpoint]) => [name, <code>{endpoint}</code>],
             )}
           />
           <CompactTable
