@@ -277,6 +277,31 @@ def name_keys(name):
     return literal, "".join(syllables), "".join(s[0] for s in syllables)
 
 
+def directory_trading_name(member, proof, day):
+    """Use a dated TDX receipt while the day's exchange name is unavailable."""
+    evidence = member.get("evidence", {})
+    exchange_name = evidence.get("exchange_name", member["name"])
+    through = evidence.get("valid_through")
+    if (
+        not proof
+        or proof["state"] != "PRESENT"
+        or receipt_time(proof["observed_at"])
+        .astimezone(ZoneInfo("Asia/Shanghai"))
+        .date()
+        != day
+        or not isinstance(proof["name"], str)
+        or proof["name"].strip() in {"", "-", "--"}
+        or lifecycle(member, day) in {"NOT_YET_LISTED", "DELISTED_OR_TERMINATED"}
+        or (
+            through == day.isoformat()
+            and isinstance(exchange_name, str)
+            and exchange_name.strip() not in {"", "-", "--"}
+        )
+    ):
+        return exchange_name
+    return proof["name"]
+
+
 def matching_changes(member, changes, term):
     listed = member.get("evidence", {}).get("listing_date")
     result = []
@@ -342,6 +367,13 @@ def query(
     for key, m in candidates.items():
         if market is not None and m["market"] != market:
             continue
+        proof = verified.get(key)
+        if (snapshot or {}).get("details", {}).get("directory_trading_names"):
+            # The lifecycle snapshot can be newer than the queried directory.
+            # Only the receipt for the requested day may supply its trading name.
+            m = dict(
+                m, name=directory_trading_name(m, proof if same_day else None, day)
+            )
         # An exact code opens all retained names for this instrument.
         name_term = "" if term == m["instrument"] else term
         history = matching_changes(
@@ -360,7 +392,6 @@ def query(
             )
             and any(name_term in key for key in name_keys(name))
         ]
-        proof = verified.get(key)
         if proof is None and m["market"] in scopes:
             proof = absence(scopes[m["market"]], m["instrument"])
         directory_state = proof["state"] if same_day and proof else "UNVERIFIED"

@@ -460,3 +460,76 @@ def test_directory_return_does_not_erase_a_known_delisting(tmp_path, monkeypatch
         == "DELISTED_OR_TERMINATED"
     )
     assert row["roster_verified_at"] == "2026-11-18T09:00:50+08:00"
+
+
+def test_daily_trading_names_follow_dated_receipts_without_advancing_lifecycle(
+    tmp_path, monkeypatch
+):
+    rig = Rig(tmp_path, monkeypatch)
+    prior = rig.store.snapshots[0]
+    prior["members"] = [
+        dict(
+            market=market,
+            instrument=code,
+            name=name,
+            evidence=dict(listing_date="2026-11-12", valid_through="2026-11-13"),
+        )
+        for market, code, name in [
+            (1, "688998", "N科创样本"),
+            (0, "001998", "C深市样本"),
+            (2, "920998", "N北交所样本"),
+            (0, "001997", "当日正式简称"),
+        ]
+    ]
+    prior["members"][-1]["evidence"]["valid_through"] = "2026-11-18"
+    prior_copy = deepcopy(prior)
+    rig.codes = {
+        1: {"688998": "C科创样本"},
+        0: {"001998": "深市样本", "001997": "其他目录名"},
+        2: {"920998": "北交所样本"},
+    }
+    first = rig.manual()
+    assert first["state"] == "COMPLETE"
+    published = rig.store.snapshots[-1]
+    expected = {
+        "688998": "C科创样本",
+        "001998": "深市样本",
+        "920998": "北交所样本",
+        "001997": "当日正式简称",
+    }
+    assert {m["instrument"]: m["name"] for m in published["members"]} == expected
+    today = keyed(rig.query(day="2026-11-18"))
+    assert {k: m["name"] for k, m in today.items()} == expected
+    assert today["688998"]["evidence"]["exchange_name"] == "N科创样本"
+    assert today["688998"]["lifecycle_valid_through"] == "2026-11-13"
+    assert (
+        today["688998"]["roster_verification"]["observed_at"]
+        == "2026-11-18T09:00:51+08:00"
+    )
+    assert today["001997"]["roster_name"] == "其他目录名"
+    old = keyed(rig.query(day="2026-11-13"))
+    assert old["688998"]["name"] == "N科创样本"
+    assert rig.store.snapshots[0] == prior_copy
+
+    # A second session with no intervening exchange release has a different
+    # directory. A placeholder cannot advance or rename the issued security.
+    rig.current = at("2026-11-19T09:01:00")
+    rig.codes[1]["688998"] = "-"
+    rig.codes[2]["920998"] = "当日目录名"
+    second = rig.manual()
+    assert second["state"] == "COMPLETE"
+    assert keyed(rig.query(day="2026-11-19"))["688998"]["name"] == "N科创样本"
+    assert keyed(rig.query(day="2026-11-18"))["920998"]["name"] == "北交所样本"
+    assert (
+        keyed(rig.query(day="2026-11-18", snapshot_id=first["snapshot_id"]))["688998"][
+            "name"
+        ]
+        == "C科创样本"
+    )
+    assert (
+        keyed(rig.query(day="2026-11-18", as_of="2026-11-18T09:01:00+08:00"))["688998"][
+            "name"
+        ]
+        == "C科创样本"
+    )
+    assert rig.store.snapshots[0] == prior_copy

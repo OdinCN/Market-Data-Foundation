@@ -24,7 +24,11 @@ from market_data_foundation.historical.tdx_p0_source import (
     verify_wire,
 )
 from market_data_foundation.historical.tdx_roster import BINDING as ROSTER_BINDING
-from market_data_foundation.historical.tdx_roster import published, require_usable
+from market_data_foundation.historical.tdx_roster import (
+    directory_trading_name,
+    published,
+    require_usable,
+)
 from market_data_foundation.historical.tdx_roster_verification import (
     REVISION,
     absence,
@@ -785,14 +789,17 @@ class DailyJobs:
         complete = all(s["state"] == "COMPLETE" for s in record["steps"]) and set(
             command["markets"]
         ) == {0, 1, 2}
-        receipts, scopes = verify_steps(record) if complete else ({}, {})
+        observed = now()
+        received_through = datetime.fromisoformat(observed)
+        receipts, scopes = (
+            verify_steps(record, cutoff=received_through) if complete else ({}, {})
+        )
         for member in members:
             proof = receipts.get((member["market"], member["instrument"]))
             if proof:
                 member["evidence"] = dict(
                     member["evidence"], directory_verification=proof
                 )
-        observed = now()
         snapshot = dict(
             snapshot_id=uuid4().hex,
             observed_at=observed,
@@ -825,40 +832,33 @@ class DailyJobs:
             candidates = [
                 m for m in members if (m["market"], m["instrument"]) not in merged
             ]
-            for item in members:
-                known = merged.get((item["market"], item["instrument"]))
-                if known:
-                    known["evidence"] = dict(
-                        known.get("evidence", {}),
-                        directory_verification=item["evidence"][
-                            "directory_verification"
-                        ],
-                    )
-                if known and known["name"] != item["name"]:
-                    known["evidence"] = dict(
-                        known["evidence"],
-                        directory_name=item["name"],
-                        directory_name_observed_at=observed,
-                    )
-                elif known and "directory_name" in known["evidence"]:
-                    known["evidence"] = {
-                        key: value
-                        for key, value in known["evidence"].items()
-                        if key not in {"directory_name", "directory_name_observed_at"}
-                    }
+            directory_day = received_through.astimezone(
+                ZoneInfo("Asia/Shanghai")
+            ).date()
             for key, known in merged.items():
-                if key not in receipts:
-                    known["evidence"] = dict(
-                        known.get("evidence", {}),
-                        directory_verification=absence(
-                            scopes[known["market"]], known["instrument"]
-                        ),
-                    )
+                evidence = known["evidence"]
+                exchange_name = evidence.pop("exchange_name", known["name"])
+                known["name"] = exchange_name
+                proof = receipts.get(key)
+                evidence["directory_verification"] = proof or absence(
+                    scopes[known["market"]], known["instrument"]
+                )
+                if proof and proof["name"] != exchange_name:
+                    evidence["directory_name"] = proof["name"]
+                    evidence["directory_name_observed_at"] = proof["observed_at"]
+                else:
+                    evidence.pop("directory_name", None)
+                    evidence.pop("directory_name_observed_at", None)
+                trading_name = directory_trading_name(known, proof, directory_day)
+                if trading_name != exchange_name:
+                    evidence["exchange_name"] = exchange_name
+                    known["name"] = trading_name
             snapshot["members"] = list(merged.values())
             snapshot["details"] = dict(
                 previous["details"],
                 directory_snapshot=snapshot["details"],
                 directory_refreshed_at=observed,
+                directory_trading_names=True,
                 directory_only_candidates=candidates,
             )
         if complete:
