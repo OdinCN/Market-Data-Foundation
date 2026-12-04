@@ -29,6 +29,12 @@ from market_data_foundation.historical.cpi_timeseries_cli import (
 from market_data_foundation.historical.cpi_timeseries_store import (
     PostgresTimeSeriesStore,
 )
+from market_data_foundation.historical.index_roster_contract import (
+    CAPABILITY_ID as INDEX_ROSTER_CAPABILITY,
+)
+from market_data_foundation.historical.index_roster_contract import (
+    PREFIX as INDEX_ROSTER_PREFIX,
+)
 from market_data_foundation.historical.pce_release_schedule import PceReleaseScheduler
 from market_data_foundation.storage.postgres_runtime_config import load_pg_config
 from market_data_foundation.web.cpi_api import create_app
@@ -1313,10 +1319,36 @@ class TimeSeriesRuntime(ReadonlyRuntime):
 
     def history(self, environment_id, package_id, record):
         result = super().history(environment_id, package_id, record)
-        if package_id == "tdx" and getattr(self, "tdx_runtime", None):
+        if package_id == "tdx":
             evidence = {}
+            index_roster = getattr(self, "index_roster_read_session", None)
+            tdx_runtime = getattr(self, "tdx_runtime", None)
             for cap in self.packages.catalog.package("tdx").capabilities:
-                if cap.capability_id not in {"daily_native", "stock_roster"}:
+                if cap.capability_id == INDEX_ROSTER_CAPABILITY and index_roster:
+                    holding = "unknown"
+                    try:
+                        with index_roster() as reader:
+                            snapshot = reader.select(
+                                self.clock(), None, projection="summary"
+                            )
+                        holding = "present" if snapshot is not None else "absent"
+                    except Exception:
+                        pass
+                    evidence[cap.definition_ref.identity] = HistoryEvidence(
+                        manual_registered=True,
+                        definition_ref=cap.definition_ref,
+                        holding=holding,
+                        metadata_view_permission="allowed",
+                        read_permission="allowed",
+                        publication_readable=None
+                        if holding == "unknown"
+                        else holding == "present",
+                    )
+                    continue
+                if not tdx_runtime or cap.capability_id not in {
+                    "daily_native",
+                    "stock_roster",
+                }:
                     continue
                 holding = "unknown"
                 try:
@@ -1388,6 +1420,7 @@ def create_timeseries_preview(
     worker_control=None,
     financial_options=None,
     tdx_runtime=None,
+    index_roster_read_session=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
@@ -1408,6 +1441,7 @@ def create_timeseries_preview(
             settings.package_store_directory, runtime.packages.catalog
         )
     runtime.tdx_runtime = tdx_runtime
+    runtime.index_roster_read_session = index_roster_read_session
     runtime.packages.tdx_runtime = tdx_runtime
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
@@ -1492,6 +1526,9 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_roster_api import roster_router
 
     app.include_router(roster_router(tdx_runtime))
+    from market_data_foundation.web.tdx_index_catalog_api import catalog_router
+
+    app.include_router(catalog_router(read_session=index_roster_read_session))
     app.state.tdx_runtime = tdx_runtime
     app.state.timeseries_runtime = runtime
 
@@ -1584,7 +1621,7 @@ def create_timeseries_preview(
                 ):
                     error = (403, "read_permission_" + access.read_permission)
             if request.method in {"GET", "HEAD"} and request.url.path.startswith(
-                prefixes
+                (*prefixes, INDEX_ROSTER_PREFIX)
             ):
                 if (
                     request.headers.get("content-length", "0") != "0"

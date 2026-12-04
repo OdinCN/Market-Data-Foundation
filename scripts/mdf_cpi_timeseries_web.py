@@ -149,6 +149,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opt-in-timeseries-web", action="store_true", required=True)
     parser.add_argument("--tdx-state-directory", type=Path)
+    parser.add_argument(
+        "--tdx-index-roster-schema",
+        help="Existing canonical PostgreSQL schema with retained official index data",
+    )
     parser.add_argument("--tdx-driver", type=Path)
     parser.add_argument("--tdx-endpoint")
     parser.add_argument("--allow-tdx-collect", action="store_true")
@@ -364,9 +368,17 @@ def main():
                 allow_source_query=args.allow_tdx_source_query,
             )
         )
+    index_roster_read_session = None
+    if args.tdx_index_roster_schema:
+        from market_data_foundation.historical.index_relational_reader import (
+            index_catalog_session,
+        )
+
+        index_roster_read_session = index_catalog_session(args.tdx_index_roster_schema)
     app = create_timeseries_preview(
         settings,
         tdx_runtime=tdx_runtime,
+        index_roster_read_session=index_roster_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
         dev_origin=tdx_runtime.options.origin
         if tdx_runtime

@@ -20,7 +20,10 @@ import {
   readonlyCollections,
   type CollectionRegistration,
 } from "./collectionRegistry";
-import { RUNTIME_FAMILIES } from "./runtimeFamilies";
+import {
+  READ_ONLY_RUNTIME_ASSET_READERS,
+  RUNTIME_FAMILIES,
+} from "./runtimeFamilies";
 import {
   HISTORY_OPERATION,
   MANUAL_OPERATION,
@@ -101,6 +104,7 @@ let capabilities: {
   asset: { identity: string; revision: string };
   capability: string;
   package: string;
+  read_only: boolean;
 }[];
 beforeAll(async () => {
   const inventory = asgi("cpi", "collection_submit_fixture.py");
@@ -391,18 +395,32 @@ function fillForm(reference: string, alternate = false) {
 }
 
 it("covers the actual capability catalog and requires a scenario for every production registration", () => {
-  for (const cap of [
+  const catalog = [
     ...capabilities,
     ...directoryEntries
       .filter((e) => e.asset)
       .map((e) => ({ asset: e.asset!, capability: keyOf(e.asset!) })),
-  ])
-    expect(
-      [...registrations, ...readonlyCollections].some(
-        (r) => keyOf(r.asset) === keyOf(cap.asset),
-      ),
-      cap.capability,
-    ).toBe(true);
+  ];
+  const registered = new Set(registrations.map((r) => keyOf(r.asset)));
+  const readOnly = new Set(
+    [
+      ...readonlyCollections,
+      ...capabilities.filter((cap) => cap.read_only),
+    ].map((r) => keyOf(r.asset)),
+  );
+  for (const cap of catalog) {
+    const asset = keyOf(cap.asset);
+    expect(registered.has(asset), cap.capability).toBe(!readOnly.has(asset));
+  }
+  const catalogAssets = new Set(catalog.map((cap) => keyOf(cap.asset)));
+  for (const row of registrations)
+    expect(catalogAssets.has(keyOf(row.asset)), row.variant).toBe(true);
+  for (const reader of READ_ONLY_RUNTIME_ASSET_READERS) {
+    const asset = keyOf(reader.asset);
+    expect(catalogAssets.has(asset) && readOnly.has(asset), reader.title).toBe(
+      true,
+    );
+  }
   const omitted = { ...drivers };
   delete (omitted as Partial<typeof drivers>).roster;
   expect(() => requireScenarios(registrations, omitted)).toThrow(

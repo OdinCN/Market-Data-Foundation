@@ -1,4 +1,5 @@
-import type { RuntimeFamily } from "./RuntimeFamily";
+import type { RuntimeAssetReader, RuntimeFamily } from "./RuntimeFamily";
+import { TDX_OFFICIAL_INDEX_READER } from "./TdxOfficialIndexRoster";
 import { TDX_FAMILY } from "./TdxDailyFamily";
 import { TDX_ROSTER_FAMILY } from "./TdxRosterFamily";
 
@@ -7,4 +8,8 @@ import { TDX_ROSTER_FAMILY } from "./TdxRosterFamily";
 export const RUNTIME_FAMILIES: readonly RuntimeFamily[] = [
   TDX_FAMILY,
   TDX_ROSTER_FAMILY,
+];
+
+export const READ_ONLY_RUNTIME_ASSET_READERS: readonly RuntimeAssetReader[] = [
+  TDX_OFFICIAL_INDEX_READER,
 ];

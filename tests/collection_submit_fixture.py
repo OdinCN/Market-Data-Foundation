@@ -35,7 +35,7 @@ from market_data_foundation.web.financial_daily_api import (
 )
 from market_data_foundation.web.gdp_api import timeseries_router as period_router
 from market_data_foundation.web.m3_query_api import timeseries_router as m3_router
-from market_data_foundation.web.package_catalog import PACKAGES
+from market_data_foundation.web.package_catalog import PACKAGES, PackageCatalog
 from market_data_foundation.web.pce_dev_host import CANDIDATE_ORIGIN
 from market_data_foundation.web.retail_timeseries import (
     timeseries_router as retail_router,
@@ -263,6 +263,13 @@ with TestClient(
     for line in sys.stdin:
         req = json.loads(line)
         if req.get("control") == "inventory":
+            catalog = PackageCatalog()
+            read_only_ids = {
+                package.package_id: set(
+                    catalog.read_only_capability_ids(package.package_id)
+                )
+                for package in PACKAGES
+            }
             out = dict(
                 status=200,
                 body=[
@@ -271,6 +278,7 @@ with TestClient(
                         capability=c.capability_id,
                         asset=c.definition_ref.model_dump(),
                         title=c.title,
+                        read_only=c.capability_id in read_only_ids[p.package_id],
                     )
                     for p in PACKAGES
                     for c in p.capabilities

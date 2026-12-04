@@ -92,6 +92,10 @@ export type RuntimeFamily = {
     refresh: () => void,
   ) => PeriodicEntry;
 };
+export type RuntimeAssetReader = Pick<
+  RuntimeFamily,
+  "asset" | "title" | "Query" | "ApiHelp"
+>;
 export const familyRowId = (family: RuntimeFamily, id: string) =>
   `${keyOf(family.asset)}:${id}`;
 
@@ -228,7 +232,7 @@ export function useFamilyRecords(
 export function FamilyAssetReader({
   family,
   ...props
-}: FamilyProps & { family: RuntimeFamily }) {
+}: FamilyProps & { family: RuntimeAssetReader }) {
   const [tab, setTab] = useState("query");
   return (
     <section

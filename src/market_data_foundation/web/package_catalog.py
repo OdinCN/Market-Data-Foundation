@@ -29,6 +29,12 @@ from market_data_foundation.historical.financial_daily_catalog import (
     PATHS as FINANCIAL_PATHS,
 )
 from market_data_foundation.historical.gdp_contract import GDP_DEFINITION
+from market_data_foundation.historical.index_roster_contract import (
+    CAPABILITY_ID as INDEX_ROSTER_CAPABILITY,
+)
+from market_data_foundation.historical.index_roster_contract import (
+    DEFINITION as INDEX_ROSTER_DEFINITION,
+)
 from market_data_foundation.historical.jolts_contract import JOLTS_DEFINITION
 from market_data_foundation.historical.m3_contract import M3_DEFINITION
 from market_data_foundation.historical.retail_contract import CENSUS_RETAIL
@@ -220,6 +226,12 @@ PACKAGES = (
         "沪深北 A 股基础名册与原生日线。",
         (
             CapabilityView(
+                capability_id=INDEX_ROSTER_CAPABILITY,
+                title="指数列表",
+                definition_ref=ref(INDEX_ROSTER_DEFINITION),
+                required_sources=["TDX"],
+            ),
+            CapabilityView(
                 capability_id="stock_roster",
                 title="沪深北 A 股基础名册",
                 definition_ref=ref(TDX_ROSTER_DEFINITION),
@@ -363,6 +375,13 @@ class PackageCatalog:
         if package_id not in self.packages:
             raise PackageError("unknown_package", 404, "REJECTED")
         return self.packages[package_id]
+
+    def read_only_capability_ids(self, package_id):
+        return [
+            cap.capability_id
+            for cap in self.package(package_id).capabilities
+            if cap.capability_id == INDEX_ROSTER_CAPABILITY
+        ]
 
     def validate(self, package_id, enabled_ids):
         package = self.package(package_id)
