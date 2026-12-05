@@ -164,9 +164,27 @@ it("resolves the automatic historical date at the microsecond cutoff while prese
 it("pins the automatic result day, snapshot and search cutoff through server paging after another publication", async () => {
   const backend = fixture();
   render(<TdxRosterQuery {...props} transport={backend.transport} />);
-  await ready("2026-11-17");
-  fireEvent.click(submit());
-  await screen.findByRole("region", { name: "名册结果" });
+  const button = submit() as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  let firstClick: { day: string; valid: boolean } | undefined;
+  const observer = new MutationObserver(() => {
+    if (button.disabled) return;
+    observer.disconnect();
+    firstClick = {
+      day: dateInput().value,
+      valid: dateInput().validity.valid,
+    };
+    // Exercise activation as soon as the published date enables the button.
+    button.click();
+  });
+  observer.observe(button, { attributes: true, attributeFilter: ["disabled"] });
+  try {
+    await screen.findByRole("region", { name: "名册结果" });
+  } finally {
+    observer.disconnect();
+  }
+  expect(firstClick).toEqual({ day: "2026-11-17", valid: true });
+  expect(queries(backend)).toHaveLength(1);
   await backend.exchange({ control: "publish" });
   fireEvent.click(
     within(screen.getByLabelText("TDX 名册 结果分页")).getByRole("button", {
