@@ -27,7 +27,7 @@ MAX_FRAME = 65536
 TIMEOUT = 8
 
 
-def _quote_wire(capture, market, instrument, count):
+def _quote_wire(capture, market, instrument, count, *, start=0):
     sent = frames(base64.b64decode(capture["request_wire"], validate=True))
     responses = frames(base64.b64decode(capture["response_wire"], validate=True), True)
     require(len(sent) == 1 and 1 <= len(responses) <= 2, "etf_weekly_frame_count")
@@ -37,7 +37,7 @@ def _quote_wire(capture, market, instrument, count):
             operation="GetKline",
             market=market,
             code=instrument,
-            start=0,
+            start=start,
             count=count,
         ),
         0,

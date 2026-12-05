@@ -34,6 +34,12 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 市场为 `SH`、`SZ` 或 `BJ`，日期为 `YYYY-MM-DD`。默认沿用日线 PIT 读侧选择截止点已发布的可见值；`--revision` 接受值批次号或 `来源/值批次号`，仍须通过截止点发布门。仅再次证明相同值的批次不能作为值版本。输出包含六项原生整数值、值摘要、批次摘要和请求证据；只有请求身份、Type9 原帧、唯一交易日原行、六项值及摘要逐项匹配后，原件才能为 `verified`。定位包含请求内容、JSON Pointer 和文件、帧及解压后原行的半开字节区间。原件缺失或绑定失败保留已发布值并列出 `evidence_gaps`，核验退出码为 `3`。命令只读取已有数据库与显式允许的本地归档，不获取上游。
 
+同一入口支持原生股票周 K：将 `--period` 改为 `1w`，可用 `--revision "$MDF_TDX_WEEKLY_VERSION"` 固定周线发布版本。发布选择和业务行读取复用公版 `PostgresStockWeekly` / `mdf_stock.weekly_at`，同一交易周内任意交易日定位同一周行；截止点不可见的版本不会提前返回。`revision`、`publication_id` 标识本次可见快照，`evidence_revision`、`evidence_publication_id` 和 `evidence_ordinal` 标识该行实际采集证据最早所在的发布。快照沿用旧采集时两者分别返回；`available_at` 是该行首次可用时间，`version_available_at` 是当前快照可用时间。
+
+周线采集元数据只在既有只读可重复读事务内，按公版选出的版本与行号补读。程序从已部署公版函数唯一的 `weekly_facts_at` 绑定解析补读 schema，不另建私有读侧或另选发布。绑定无法唯一解析、元数据缺失或权限不足时保留业务行并给出证据缺口。公版选择本身失败以 `stock_weekly_public_read_unavailable` 拒绝查询，业务行解析失败以 `stock_weekly_public_row_invalid` 拒绝，不冒充截止点无记录。
+
+周线本地根目录须覆盖采集记录 `external_receipt` 下的 `<市场前缀代码>-<offset>-main/complete.json` 和 `capture.jsonl`。只读取这两个确定位置，两者解析后的真实路径都须位于显式 `--archive-root` 内，拒绝越界软链接；不扫描主机或访问归档服务。核验连接 checkpoint 的模式、请求参数和归档文件摘要，按 `raw_sha256` 找到唯一采集回执，再验证 Type5 请求市场、代码、offset、数量、协议和响应身份，定位唯一交易周原行，核对原生日期及六项整数值。完整接收时间字符串须与公版行、采集元数据逐字一致，同时核对 PostgreSQL 微秒投影及全精度时序。仅 SHA-256 匹配不能成为 `verified`；错帧、错行、错值、时钟或 checkpoint 不符均保留事实并返回证据缺口，核验退出码为 `3`。
+
 ## A 股日 K 更正
 
 ```bash
