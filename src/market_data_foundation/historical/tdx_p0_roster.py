@@ -192,6 +192,19 @@ def exchange_suspensions(sources, through):
                 )
             )
 
+    def opening_day(value, *, exact=True):
+        if not isinstance(value, str):
+            return None
+        value = value.strip()
+        if not value.endswith("开市"):
+            return None
+        if exact and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\s*开市", value) is None:
+            return None
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+
     if "sh_suspension_current" in sources:
         raw, proof = sources["sh_suspension_current"]
         data = json.loads(raw)
@@ -269,26 +282,50 @@ def exchange_suspensions(sources, through):
             )
         parameters = proof["parameters"]
         require(all(r["zqdm"] == code for r in rows), "tdx_suspension_code")
-        resumptions = [
-            date.fromisoformat(r["fpkssj"][:10])
-            for r in rows
-            if r["tpsj"] == "取消停牌" and r["fpkssj"].endswith("开市")
+        dated_rows = [
+            (row, duration.strip())
+            for row in rows
+            if isinstance(duration := row.get("tpsj"), str)
         ]
-        for row in rows:
-            if not (
-                a_share(0, code)
-                and row["tpsj"] == "停牌"
-                and row["tpkssj"].endswith("开市")
-            ):
+        cancellations = [
+            row.get("fpkssj") for row, duration in dated_rows if duration == "取消停牌"
+        ]
+        resumptions = [
+            day
+            for value in cancellations
+            if (day := opening_day(value, exact=False)) is not None
+        ]
+        exact_resumptions = [
+            day for value in cancellations if (day := opening_day(value)) is not None
+        ]
+        for row, duration in dated_rows:
+            if not a_share(0, code):
                 continue
-            start = date.fromisoformat(row["tpkssj"][:10])
+            started, resumed = row.get("tpkssj"), row.get("fpkssj")
+            if re.fullmatch(r"[1-9][0-9]*天", duration):
+                start = opening_day(started)
+                resume = opening_day(resumed)
+                if start is None or resume is None or resume <= start:
+                    continue
+                resume_dates = [*exact_resumptions, resume]
+            elif (
+                duration == "停牌"
+                and isinstance(started, str)
+                and started.endswith("开市")
+            ):
+                start = date.fromisoformat(started[:10])
+                resume_dates = (
+                    [*resumptions, date.fromisoformat(resumed[:10])]
+                    if resumed
+                    else resumptions
+                )
+            else:
+                continue
             require(
                 start >= date.fromisoformat(parameters["txtKsrq"]),
                 "tdx_suspension_query_scope",
             )
-            resume_dates = resumptions
-            if row["fpkssj"]:
-                resume_dates = [*resumptions, date.fromisoformat(row["fpkssj"][:10])]
+            # Only explicit resumptions bound a dated record; N is not a clock.
             end = min(
                 (r - timedelta(days=1) for r in resume_dates if r >= start),
                 default=through,

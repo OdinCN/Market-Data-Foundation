@@ -56,6 +56,95 @@ def test_exchange_halts_apply_explicit_resumption_and_do_not_extend_past_receipt
         exchange_suspensions(sources, date(2026, 11, 12))
 
 
+def shenzhen_duration_events(through, *rows):
+    code = "002999"
+    proof = dict(
+        received_at=through.isoformat() + "T08:00:00+00:00",
+        parameters=dict(
+            CATALOGID="1798",
+            txtDmorjc=code,
+            txtKsrq="2026-09-01",
+            txtZzrq=through.isoformat(),
+        ),
+    )
+    body = json.dumps(
+        [
+            dict(
+                metadata=dict(recordcount=len(rows)),
+                data=[dict(row, zqdm=code) for row in rows],
+            )
+        ]
+    ).encode()
+    return exchange_suspensions({f"sz_suspension_{code}": (body, proof)}, through)
+
+
+@pytest.mark.parametrize(
+    ("label", "start", "through", "expected_end"),
+    [
+        ("1天", "2026-11-06", date(2026, 11, 12), "2026-11-08"),
+        ("2天", "2026-11-05", date(2026, 11, 12), "2026-11-08"),
+        ("2天", "2026-11-05", date(2026, 11, 6), "2026-11-06"),
+    ],
+)
+def test_shenzhen_numbered_suspension_uses_open_bounds_and_observation_cutoff(
+    label, start, through, expected_end
+):
+    # A Friday-to-Monday resumption spans one trading day, not one calendar day.
+    (event,) = shenzhen_duration_events(
+        through,
+        dict(tpsj=label, tpkssj=start + " 开市", fpkssj="2026-11-09 开市"),
+    )
+    assert (event["market"], event["instrument"]) == (0, "002999")
+    assert (event["start"], event["end"]) == (start, expected_end)
+    assert event["available_at"] == through.isoformat() + "T08:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("start", "resume"),
+    [
+        ("2026-11-05 开市", ""),
+        ("", "2026-11-09 开市"),
+        ("2026-11-09 开市", "2026-11-05 开市"),
+        ("2026-11-05 开市", "2026-11-05 开市"),
+        ("2026-11-05 13:00", "2026-11-09 开市"),
+        ("2026-11-05 开市", "2026-11-09 13:00"),
+        ("2026-11-31 开市", "2026-11-09 开市"),
+        ("2026-11-05 开市", "2026-11-31 开市"),
+    ],
+    ids=[
+        "missing-resumption",
+        "missing-start",
+        "reverse",
+        "same-day",
+        "intraday-start",
+        "intraday-resumption",
+        "invalid-start-date",
+        "invalid-resumption-date",
+    ],
+)
+def test_shenzhen_numbered_suspension_does_not_infer_missing_full_days(start, resume):
+    valid = dict(tpsj="2天", tpkssj="2026-11-10 开市", fpkssj="2026-11-12 开市")
+    invalid = dict(tpsj="1天", tpkssj=start, fpkssj=resume)
+    assert [
+        (event["start"], event["end"])
+        for event in shenzhen_duration_events(date(2026, 11, 12), invalid, valid)
+    ] == [("2026-11-10", "2026-11-11")]
+
+
+def test_shenzhen_cancel_before_first_open_day_does_not_create_suspension():
+    start = "2026-11-06 开市"
+    planned = dict(tpsj="1天", tpkssj=start, fpkssj="2026-11-09 开市")
+    cancellation = dict(tpsj="取消停牌", tpkssj="", fpkssj=start)
+    assert not shenzhen_duration_events(date(2026, 11, 12), planned, cancellation)
+
+
+def test_shenzhen_empty_padded_cancellation_preserves_dated_suspension():
+    planned = dict(tpsj="1天", tpkssj="2026-11-06 开市", fpkssj="2026-11-09 开市")
+    undated_cancel = dict(tpsj="取消停牌  ", tpkssj="", fpkssj="")
+    (event,) = shenzhen_duration_events(date(2026, 11, 12), undated_cancel, planned)
+    assert (event["start"], event["end"]) == ("2026-11-06", "2026-11-08")
+
+
 def test_bse_census_requires_all_dated_pages_before_using_official_denominator():
     def page(number, code):
         return (
@@ -524,7 +613,47 @@ def test_coverage_can_prove_complete_and_respects_evidence_time_and_job_scope():
     assert mixed["applicable"] and [m["market"] for m in mixed["missing"]] == [2]
 
 
-def test_shenzhen_suspension_requires_all_pages_and_resolves_dated_resumption():
+@pytest.mark.parametrize(
+    ("label", "start", "scheduled_resume", "cancel_label", "cancel_at", "end"),
+    [
+        ("停牌", "2026-11-03 开市", "", "取消停牌", "2026-11-10 开市", "2026-11-09"),
+        (
+            "停牌      ",
+            "2026-11-03 开市",
+            "",
+            "取消停牌  ",
+            "2026-11-10 开市",
+            "2026-11-09",
+        ),
+        (
+            "停牌",
+            "2026-11-03 开市",
+            "",
+            "取消停牌",
+            "2026-11-10 上午开市",
+            "2026-11-09",
+        ),
+        (
+            "3天",
+            "2026-11-06 开市",
+            "2026-11-11 开市",
+            "取消停牌",
+            "2026-11-10 开市",
+            "2026-11-09",
+        ),
+        (
+            "3天",
+            "2026-11-06 开市",
+            "2026-11-11 开市",
+            "取消停牌",
+            "2026-11-10 午后开市",
+            "2026-11-10",
+        ),
+    ],
+)
+def test_shenzhen_suspension_requires_all_pages_and_resolves_dated_resumption(
+    label, start, scheduled_resume, cancel_label, cancel_at, end
+):
     def page(number, row, received_at):
         return (
             json.dumps(
@@ -553,9 +682,9 @@ def test_shenzhen_suspension_requires_all_pages_and_resolves_dated_resumption():
             1,
             dict(
                 zqdm="002623",
-                tpkssj="2026-11-03 开市",
-                fpkssj="",
-                tpsj="停牌",
+                tpkssj=start,
+                fpkssj=scheduled_resume,
+                tpsj=label,
             ),
             "2026-11-12T08:00:00+00:00",
         ),
@@ -567,13 +696,14 @@ def test_shenzhen_suspension_requires_all_pages_and_resolves_dated_resumption():
         dict(
             zqdm="002623",
             tpkssj="",
-            fpkssj="2026-11-10 开市",
-            tpsj="取消停牌",
+            fpkssj=cancel_at,
+            tpsj=cancel_label,
         ),
         "2026-11-12T08:00:03+00:00",
     )
     (result,) = exchange_suspensions(sources, date_checked)
-    assert result["end"] == "2026-11-09"
+    assert result["start"] == start[:10]
+    assert result["end"] == end
     assert result["available_at"] == "2026-11-12T08:00:03+00:00"
     assert len(result["evidence"]["source_pages"]) == 2
 
