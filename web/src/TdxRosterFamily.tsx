@@ -12,7 +12,7 @@ import {
   TdxRosterFacts as RosterFacts,
   type RosterStatus,
 } from "./TdxRosterFacts";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FamilyProps, RuntimeFamily } from "./RuntimeFamily";
 import { recordsWithReadErrors, RecordReadErrors } from "./RuntimeFamily";
 import {
@@ -128,7 +128,8 @@ export function TdxRosterQuery({ transport, generation }: FamilyProps) {
   } catch {
     /* Invalid drafts have no executable preview. */
   }
-  useEffect(() => {
+  // Cancel the previous query before the updated controls accept a new submit.
+  useLayoutEffect(() => {
     active.current?.abort();
     setBusy(false);
     setResult(null);
