@@ -159,17 +159,48 @@ it("keeps the existing day query as the default and preserves its stock when swi
 
 it("picks a North Exchange identity and pins the weekly release and microsecond cutoff across pages", async () => {
   const seen: URL[] = [];
-  render(<TdxStockWeeklyQuery {...props(fixture(seen), asOf)} />);
+  let releasePicker!: () => void;
+  const pickerReady = new Promise<void>((resolve) => {
+    releasePicker = resolve;
+  });
+  const load = fixture(seen);
+  const transport: Transport = async (input, init) => {
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (
+      url.pathname === prefix + "/instruments" &&
+      url.searchParams.get("market") === "2"
+    ) {
+      await pickerReady;
+    }
+    return load(input, init);
+  };
+  render(<TdxStockWeeklyQuery {...props(transport, asOf)} />);
   fireEvent.change(visibleWeek().getByRole("combobox", { name: "市场" }), {
     target: { value: "2" },
   });
-  await waitFor(() => expect(queryButton().disabled).toBe(false));
+  const button = queryButton();
+  expect(button.disabled).toBe(true);
+  let firstClickValid: boolean | undefined;
+  const observer = new MutationObserver(() => {
+    if (button.disabled) return;
+    observer.disconnect();
+    firstClickValid = button.form?.checkValidity();
+    button.click();
+  });
+  observer.observe(button, { attributes: true, attributeFilter: ["disabled"] });
+  let table: HTMLElement;
+  try {
+    releasePicker();
+    table = await screen.findByRole("table", { name: "股票周K结果" });
+  } finally {
+    observer.disconnect();
+  }
+  expect(firstClickValid).toBe(true);
+  expect(queries(seen)).toHaveLength(1);
   expect(
     visibleWeek().getByRole<HTMLSelectElement>("combobox", { name: "股票身份" })
       .value,
   ).toBe("2:920002");
-  fireEvent.click(queryButton());
-  const table = await screen.findByRole("table", { name: "股票周K结果" });
   expect(within(table).getByText("未收周")).toBeTruthy();
   expect(within(table).getByText("1.100")).toBeTruthy();
   expect(within(table).getByText("123.400")).toBeTruthy();
