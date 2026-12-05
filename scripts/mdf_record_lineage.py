@@ -7,6 +7,7 @@ import tomllib
 from datetime import date, datetime
 from pathlib import Path
 
+from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import (
     lineage_macro_agencies,
     lineage_macro_releases,
@@ -244,8 +245,6 @@ def lookup(conn, args):
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
-    if args.asset == "index-bars" and not args.tdx_index_roster_schema:
-        cli.error("index-bars requires the public --tdx-index-roster-schema binding")
     if args.asset in ("stock-roster", "stock-bars"):
         from market_data_foundation.historical.tdx_p0_jobs import MARKETS
         from market_data_foundation.historical.tdx_p0_roster import a_share
@@ -259,7 +258,12 @@ def main(argv=None):
             cli.error("stock-bars day must be between 1990 and 2100")
     with connect() as conn, conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        fact = lookup(conn, args)
+        try:
+            fact = lookup(conn, args)
+        except ContractError as error:
+            if args.asset == "index-bars":
+                cli.error(str(error))
+            raise
     garage_get = None
     if (
         args.verify_originals

@@ -902,8 +902,12 @@ def test_cli_gap_and_not_available_exit_codes(tmp_path, monkeypatch, capsys):
     argv += ["--release-id", "0" * 64]
     assert cli.main(argv) == 1
     assert json.loads(capsys.readouterr().out) == {"state": "not_available"}
+    implicit = ["--as-of", PUBLISHED.isoformat(), "index-bars", ID, "1d", str(DAY)]
+    assert cli.main(implicit) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "found"
+    conn.view_schemas = []
     with pytest.raises(SystemExit) as error:
-        cli.main(["--as-of", PUBLISHED.isoformat(), "index-bars", ID, "1d", str(DAY)])
+        cli.main(implicit)
     assert error.value.code == 2
 
 
