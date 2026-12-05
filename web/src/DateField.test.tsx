@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
@@ -40,6 +40,36 @@ function openCalendar() {
 const confirm = () =>
   fireEvent.click(screen.getByRole("button", { name: "确定" }));
 const input = () => screen.getByLabelText("日期字段") as HTMLInputElement;
+
+it("updates native validity in the same commit as a prefilled query date", () => {
+  const committedValidity = vi.fn();
+
+  function QueryForm({ date }: { date: string }) {
+    const form = useRef<HTMLFormElement>(null);
+    useLayoutEffect(() => {
+      if (date) committedValidity(form.current?.checkValidity());
+    }, [date]);
+    return (
+      <form ref={form}>
+        <DateField
+          label="日期字段"
+          type="date"
+          value={date}
+          onChange={() => {}}
+          required
+        />
+        <button type="submit" disabled={!date}>
+          查询数据
+        </button>
+      </form>
+    );
+  }
+
+  const { rerender } = render(<QueryForm date="" />);
+  expect(input().validity.customError).toBe(true);
+  rerender(<QueryForm date="2026-11-18" />);
+  expect(committedValidity).toHaveBeenCalledExactlyOnceWith(true);
+});
 
 describe("precision and original statistical dates", () => {
   it("preserves microseconds in the clock controls and across calendar selection, including the last second of a day", () => {

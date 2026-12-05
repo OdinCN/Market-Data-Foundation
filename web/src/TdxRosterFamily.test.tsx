@@ -144,16 +144,26 @@ it("uses explicit roster query, shared microsecond cutoff, live preview, one ser
 it("does not present failed expected data as an empty roster", async () => {
   const f = fixture(true);
   render(<TdxRosterQuery {...props} transport={f.transport} />);
-  await waitFor(() =>
-    expect(
-      (screen.getByRole("button", { name: "查询数据" }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(false),
+  const query = screen.getByRole("button", {
+    name: "查询数据",
+  }) as HTMLButtonElement;
+  await waitFor(() => {
+    expect(query.disabled).toBe(false);
+    expect(query.form?.checkValidity()).toBe(true);
+  });
+  fireEvent.click(query);
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "tdx_storage_unavailable",
   );
-  fireEvent.click(screen.getByRole("button", { name: "查询数据" }));
-  await screen.findByRole("alert");
+  const exchange = screen.getByRole("region", { name: "本次原始响应" });
+  expect(within(exchange).getByText("503")).toBeTruthy();
   expect(screen.queryByRole("region", { name: "名册结果" })).toBeNull();
-  expect(f.calls.filter((c) => c.path.includes("/query"))).toHaveLength(1);
+  expect(f.calls.filter((c) => c.path.includes("/query"))).toEqual([
+    {
+      path: expect.stringMatching(/^\/api\/r5\/tdx\/roster\/query\?/),
+      method: "GET",
+    },
+  ]);
 });
 it("documents actual daily and base roster contracts with the Macro tables and copy controls", async () => {
   const f = fixture();

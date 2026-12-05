@@ -180,14 +180,35 @@ it("honors a full pinned board link, shows native weekly economics, and fixes it
   fireEvent.change(screen.getByRole("combobox", { name: "周期" }), {
     target: { value: "1w" },
   });
-  await waitFor(() => expect(queryButton().disabled).toBe(false));
+  await waitFor(() => {
+    expect(
+      requests.some(
+        (url) =>
+          url.pathname === prefix + "/instruments" &&
+          url.searchParams.get("period") === "1w" &&
+          url.searchParams.get("selection") === member.sector_id,
+      ),
+    ).toBe(true);
+    expect(
+      screen.getByRole<HTMLInputElement>("textbox", { name: "开始日期" }).value,
+    ).toBe(member.start);
+    expect(
+      screen.getByRole<HTMLInputElement>("textbox", { name: "结束日期" }).value,
+    ).toBe(member.end);
+    const button = queryButton();
+    expect(button.disabled).toBe(false);
+    expect(button.form?.checkValidity()).toBe(true);
+  });
+  const query = () => requests.filter((url) => url.pathname.endsWith("/query"));
+  expect(query()).toHaveLength(0);
   fireEvent.click(queryButton());
+  await waitFor(() => expect(query()).toHaveLength(1));
   const table = await screen.findByRole("table", { name: "板块K线结果" });
   expect(within(table).getByText("2223.130")).toBeTruthy();
   expect(within(table).getByText("未完成")).toBeTruthy();
   expect(within(table).getByText("成交量（手）")).toBeTruthy();
   expect(within(table).getByText("成交额（元）")).toBeTruthy();
-  const query = () => requests.filter((url) => url.pathname.endsWith("/query"));
+  expect(query()[0].searchParams.get("period")).toBe("1w");
   expect(query()[0].searchParams.get("sector_id")).toBe(member.sector_id);
   expect(query()[0].searchParams.get("board_version")).toBe(board);
   expect(query()[0].searchParams.get("as_of")).toBe(
