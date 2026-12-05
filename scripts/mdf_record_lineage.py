@@ -10,6 +10,7 @@ from pathlib import Path
 from market_data_foundation.historical import (
     lineage_macro_agencies,
     lineage_macro_releases,
+    lineage_market_index,
 )
 from market_data_foundation.historical.bls_cpi_material_store import (
     BUCKET,
@@ -126,6 +127,7 @@ def parser():
     )
     for adapter in (lineage_macro_agencies, lineage_macro_releases):
         adapter.register_routes(routes, revision_type=positive_revision)
+    lineage_market_index.register_routes(routes, day_type=calendar_query_day)
     return root
 
 
@@ -242,6 +244,8 @@ def lookup(conn, args):
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if args.asset == "index-bars" and not args.tdx_index_roster_schema:
+        cli.error("index-bars requires the public --tdx-index-roster-schema binding")
     if args.asset in ("stock-roster", "stock-bars"):
         from market_data_foundation.historical.tdx_p0_jobs import MARKETS
         from market_data_foundation.historical.tdx_p0_roster import a_share
