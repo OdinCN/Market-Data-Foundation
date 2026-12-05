@@ -51,6 +51,51 @@ uv run --frozen python -m scripts.mdf_record_lineage \
 
 合成回归不接实库或上游；真实发布与留存物料验收由 MDF-DEV 控制端另行执行。本改动不变更服务装配、schema 或授权。
 
+### 普通 TDX 板块原生周 K 单行
+
+```bash
+uv run --frozen python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_BOARD_CUTOFF" --verify-originals \
+  --archive-root "$MDF_BOARD_WEEKLY_ARCHIVE_ROOT" \
+  board-record weekly "$MDF_BOARD_CODE" "$MDF_BOARD_DATE" \
+  --sector-id "$MDF_BOARD_SECTOR_ID" --revision "$MDF_BOARD_WEEKLY_VERSION"
+```
+
+`--sector-id`、`--revision` 可省略。周线 `CODE` 接受六位 ASCII 原代码、`shCODE` 或准确的 `tdx:board:sh:CODE`；`--sector-id` 仅接受这个原生业务身份并须与代码一致，不把分类别名截尾冒充准确身份，不按简称选行。统计类身份不属于本入口。`DATE` 是 `1990` 至 `2100` 年的 `YYYY-MM-DD`，沿用公开周线的 ISO 周定位语义，同周任意日期选择同一原生周；不按客户端日期重写 `source_native_day`、`week_start/end` 或 `trading_day`。
+
+实现独立位于 `lineage_market_board_weekly.py`，直接调用公版 `PostgresBoardKlineStore.selected_version()` / `bars()`，业务行来自已安装的 `mdf_sector.weekly_at`。默认取截止点最新发布快照；指定版本仍须通过发布时间门，首次可用前一微秒无记录。有效的选中快照缺行则返回无记录。公版投影的 publish 历史另外以同一事务的 canonical 决定补充撤回、恢复门；默认选中撤回版时，即使该版缺少目标行，也将最新有效版本交还公版读端。固定版已撤回或缺行时返回无记录。选择或公开读取错误保留错误类别，不冒充历史无记录。
+
+先选事实，再在调用方的可重复读只读事务保存点中，从 `weekly_at` 的唯一 `weekly_facts_at` backing 解析补证 schema。补读必须匹配当版原行号、SH 市场、原生代码、普通身份、周范围、来源 DATE、接收串、六项整数值、分类和完成状态。累计快照按 `first_available_at` 精确查找同一持久回执行的唯一来源发布，不能仅以等价价格认领另一次采集。`revision/selected_publication/version_available_at` 对应查询选中的版本。`publication_state` 是该版本在截止点的有效决定。`publication_id/publication/available_at` 对应原始证据出版及其首次可用时刻。`source_revision/source_publication/source_ordinal/batch_id` 保留原始证据版本、发布和采集定位。
+
+`business_row` 保留公版 `is_final`（包括 `null`）和来源字段；`published_observation` 只带出已发布行元数据里的观察日、时钟、阶段和收盘状态等已有字段，不从归档早班/晚班名称或 SDK 固定的 `15:00` DATE 标签推断这些含义。`observed_at`、实际 `received_at/received_at_raw`、`source_event_time` 和客户端 `requested_date` 分别陈述，未持久声明的事件/观察时钟保持 `null`。
+
+省略 `--verify-originals` 时只查事实、持久请求和原件定位，不打开、探测或解析任何归档路径。定位只由来源发布自身的持久 `provenance.artifact`、准确原生代码和持久 offset 组成，限定其版本作业身份；不搜索较新版、不猜旧证据里的 file/zip/source 含义。若该版有 `originals` 映射，还须命中准确 locator 和 SHA；无映射时文件摘要须等待读取该位置的 checkpoint，不能拿 canonical 内容摘要或回执摘要代替。
+
+核验只读这个确定位置的 `complete.json`（上限 64 KiB）和单个 `capture.jsonl`（上限 32 MiB、512 行）；二者都须通过显式根准入和有界普通文件读取，拒绝越界软链接、目录、FIFO、设备及超预算文件，不扫描归档、不调用上游或归档服务。checkpoint 的 `board-week-scope` 模式、offset/count/原生路由、持久 driver（有声明时）及文件 SHA 必须一致。按持久 canonical capture SHA 唯一定位 JSONL 回执，再与持久 `provenance.requests` 的操作、市场、代码、周期、范围、成功状态、写次数和完整请求/接收时间串逐项绑定；有持久请求 SHA 时也须相同。全精度时钟保留至纳秒，同时核对 PostgreSQL 微秒舍入投影及请求 ≤ 接收 ≤ 首次发布，不以同一微秒投影替代原始时间身份。
+
+独立 weekly wire 适配复用现有原生指数 Type5 解码与行定位，逐项核对请求字节、响应身份、解压边界、原生 KLine 日期、六值、前收与涨跌家数，拒绝同周重复原行。量沿用板块原生 lot 整数口径，金额为 `0.001 CNY`，不改变发布单位。`originals[].role` 为 `tdx_board_weekly_response`，`sha256` 是原件文件摘要；selector 分别列出实际 JSON 行 SHA、持久 canonical 回执 SHA、checkpoint SHA、实际文件 SHA、从 1 开始的 JSONL 行号、从 0 开始的投影索引、JSON Pointer、包含换行的文件半开范围、JSON 范围、base64 字段范围、响应帧范围及解压后原行范围和摘要。只有多方绑定均通过才为 `matched`，随后公共摘要核验才可为 `verified`。
+
+输出形状（占位内容）为：
+
+```json
+{
+  "state": "found",
+  "asset": "mdf.market.tdx.sector.weekly.native",
+  "key": {"code": "<native ordinary board ID>", "week_start": "<DATE>"},
+  "requested_date": "<client DATE>",
+  "business_row": {"week_start": "<DATE>", "week_end": "<DATE>", "source_native_day": "<DATE>", "is_final": true},
+  "revision": "<selected version>", "selected_publication": {}, "publication_state": {},
+  "publication_id": "<first publication ID>", "publication": {},
+  "source_revision": "<source version>", "source_publication": {}, "source_ordinal": 0,
+  "batch_id": "<source job>", "available_at": "<first publication>",
+  "version_available_at": "<selected publication>", "published_observation": {},
+  "originals": [{"role": "tdx_board_weekly_response", "locator": "<retained locator>", "sha256": "<file SHA>", "record_binding": "matched", "verification": "verified", "selector": {}}],
+  "evidence_gaps": [], "evidence_diagnostics": [], "provider_requests": 0, "local_only": true
+}
+```
+
+证据权限、绑定或原件失败仍保留已选 `business_row` 并返回明确 `evidence_gaps`；SQL 补证诊断仅含异常类别和 SQLSTATE。元数据权限不足时不能独立确认 canonical 撤回门，须以该缺口解读保留的公版事实。启用核验而有缺口时退出 `3`；未查到为 `1`，通过请求的核验为 `0`，参数错误为 `2`。公共核验输出重读原件时仍应用同样的文件上限。合成回归覆盖发布微秒边界、第 2 条 capture 与投影 90、累计来源、撤回恢复、错码/身份/时钟/日期/摘要/归档及无归档读取的定位模式，不连接 PostgreSQL 或上游。实际部署、权限与正式实库原件验收由独立控制端执行；本入口不新增 API、schema 或运行系统装配。
+
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
 
 ### 普通 TDX 板块日 K 单行

@@ -95,6 +95,11 @@ def register_routes(subparsers, *, day_type):
     daily.add_argument("--sector-id", type=_identity, help="restrict an exact identity")
     daily.add_argument("--revision", help="pin an existing daily version")
     daily.set_defaults(lineage_lookup=lookup_daily)
+    from market_data_foundation.historical.lineage_market_board_weekly import (
+        register_route,
+    )
+
+    register_route(families)
 
 
 def _schema(conn):
