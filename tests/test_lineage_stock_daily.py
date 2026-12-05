@@ -603,7 +603,7 @@ def test_cli_refuses_ambiguous_publication_or_history(
         ["SH", "６05999", str(DAY)],
         ["SH", CODES[1], "20420609"],
         ["SH", CODES[1], "1989-12-31"],
-        ["SH", CODES[1], str(DAY), "--period", "1w"],
+        ["SH", CODES[1], str(DAY), "--period", "1m"],
     ],
 )
 def test_cli_bad_keys_or_period_fail_before_connect(args):

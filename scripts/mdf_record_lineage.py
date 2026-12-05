@@ -100,13 +100,13 @@ def parser():
     correction.add_argument(
         "--revision", help="pin a visible new batch by ID or source/ID"
     )
-    bars = routes.add_parser("stock-bars", help="A-share native daily bar")
+    bars = routes.add_parser("stock-bars", help="A-share native daily or weekly bar")
     bars.add_argument("exchange", type=str.upper, choices=("SH", "SZ", "BJ"))
     bars.add_argument("code", type=security_code)
     bars.add_argument("day", type=trading_day)
-    bars.add_argument("--period", choices=("1d",), default="1d")
+    bars.add_argument("--period", choices=("1d", "1w"), default="1d")
     bars.add_argument(
-        "--revision", help="pin a published value batch by ID or source/ID"
+        "--revision", help="pin a daily value batch (ID or source/ID) or weekly version"
     )
     roster = routes.add_parser("stock-roster", help="A-share roster and lifecycle")
     roster.add_argument("exchange", type=str.upper, choices=("SH", "SZ", "BJ"))
@@ -180,6 +180,20 @@ def lookup(conn, args):
         )
 
     if args.asset == "stock-bars":
+        if args.period == "1w":
+            from market_data_foundation.historical.lineage_stock_weekly import (
+                lookup_stock_weekly,
+            )
+
+            return lookup_stock_weekly(
+                conn,
+                exchange=args.exchange,
+                code=args.code,
+                day=args.day,
+                archive_roots=args.archive_root,
+                **context,
+            )
+
         from market_data_foundation.historical.lineage_stock_daily import (
             lookup_stock_daily,
         )
