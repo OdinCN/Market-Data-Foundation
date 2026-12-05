@@ -23,6 +23,26 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
 
+## 指数目录单行
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_INDEX_CUTOFF" --verify-originals \
+  --archive-root "$MDF_INDEX_ARCHIVE_ROOT" \
+  index-directory "$MDF_INDEX_CODE" \
+  --official-id "$MDF_INDEX_OFFICIAL_ID" --revision "$MDF_INDEX_DIRECTORY_VERSION"
+```
+
+`--official-id`、`--revision` 均可省略。版本选择复用公版 `RelationalIndexCatalogReader.select`，默认取截止点已发布的目录，固定历史版仍须通过发布、撤回及恢复的时间门。仅明确的 `tdx_index_directory_snapshot_unavailable` 映射为历史不可见；运行未就绪、权限或查询失败保留故障类别。按已选版本的 **主代码和准确官方身份** 查 `index_primary`；同码多主项须用 `--official-id` 消歧，别名、相关收益代码及行情路线不能代替主项或官方身份。选定目录缺行时不回退旧版。
+
+CLI 自动沿用 `mdf_index.versions` 的唯一 backing。兼容参数 `--schema` 仅断言与该绑定相同，不能切到另一目录。先选业务行，再在只读事务的保存点内按该版本和官方行补读发布、`index_source_record` 及 `index_acquisition_request`。`directory_row` 始终保留选中的发布事实；补读失败列入 `evidence_gaps`，SQL 诊断只含异常类别和 SQLSTATE。规范化目录的摘要仅放在 `snapshot_summary`，不充当原件摘要。
+
+省略 `--verify-originals` 时只返回留存定位和元数据，不打开归档。核验只读显式允许根内的有界普通文件，上限为 32 MiB，沿用公共路径准入及读取机制，拒绝越界软链接、目录、FIFO、设备和超预算文件；不扫描主机、不调用上游。路径和 SHA 取自当版官方行的原 provenance，回执补定位须同时匹配来源 URL、摘要和观测时刻，不能从较新证据猜路径。
+
+当前行级适配支持 CSI 官方目录 JSON 的 `data[N].indexCode` 和 SSE 官方目录 JSON 的 `result[N].indexCode/tIndexCode/nIndexCode`。严格核对来源端点、容器及字段类型、持久行号、代码、系列、名称和收益分支。SSE 优先价格主项，仅有一个收益槽时才接受该槽作为主项；不会把价格主项下的附属收益槽当成独立主项。CSI 未标收益的短名须由同一持久来源记录中已核验的明确收益分支补证，定位中列出该依据。未适配的来源或格式返回明确缺口。
+
+只有发布行、来源 provenance、原 JSON 行及文件 SHA 全部绑定，才标记 `record_binding=matched`，随后公共摘要核验才可为 `verified`。归档缺失、根未许可、元数据不完整、错行、不同身份或错误收益类别均保留业务事实；请求核验而证据存在缺口时退出码为 `3`。合成回归不连接真实库，真实发布与归档验收另行完成。
+
 ## 指数原生日 / 周 K 单行
 
 ```bash
