@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
@@ -22,7 +24,38 @@ def admitted_archive_path(locator, allowed_roots):
     return None
 
 
-def _local_bytes(locator, representation, allowed_roots):
+def bounded_archive_bytes(locator, allowed_roots, maximum):
+    """Read an admitted ordinary file without opening a blocking special file."""
+    path = admitted_archive_path(locator, allowed_roots)
+    if path is None:
+        return "locator_not_admitted", None
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return "original_regular_file_required", None
+        if info.st_size > maximum:
+            return "original_budget_exceeded", None
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                return "original_regular_file_required", None
+            if info.st_size > maximum:
+                return "original_budget_exceeded", None
+            with os.fdopen(descriptor, "rb", closefd=False) as source:
+                raw = source.read(maximum + 1)
+            if len(raw) > maximum:
+                return "original_budget_exceeded", None
+            return "available", raw
+        finally:
+            os.close(descriptor)
+    except OSError:
+        return "original_unavailable", None
+
+
+def _local_bytes(locator, representation, allowed_roots, maximum=None):
+    if maximum is not None and representation == "bytes":
+        return bounded_archive_bytes(locator, allowed_roots, maximum)
     path = admitted_archive_path(locator, allowed_roots)
     if path is None:
         return "locator_not_admitted", None
@@ -53,7 +86,9 @@ def verify_original(original, *, local_roots=(), garage_get: Callable | None = N
         status = "snapshot_only"
     elif isinstance(locator, str) and isinstance(sha, str) and _SHA.fullmatch(sha):
         if backend == "local":
-            status, raw = _local_bytes(locator, mode, local_roots)
+            status, raw = _local_bytes(
+                locator, mode, local_roots, original.get("max_bytes")
+            )
         elif backend == "garage" and mode == "bytes":
             if garage_get is None:
                 status = "verification_not_configured"

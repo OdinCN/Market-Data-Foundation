@@ -45,6 +45,35 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 原件定位返回 JSON Pointer、JSONL 行号及文件范围（适用时）、原始行序号、响应帧范围和解压后原行半开字节区间。只有协议、路线、日期、六值、时钟和发布摘要全部绑定，才允许 `record_binding=matched`，随后文件字节核验才可能为 `verified`。缺少原件、事件根、元数据权限或任何错配都保留已发布业务行并给出 `evidence_gaps`，核验退出码为 `3`。合成测试不连接 PostgreSQL；真实库、部署接线与实际归档验收须另行执行。
 
+## 沪深 ETF 原生日 / 周 K 单行
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_ETF_CUTOFF" --verify-originals \
+  --archive-root "$MDF_ETF_ARCHIVE_ROOT" \
+  fund-bars daily SH "$MDF_ETF_CODE" "$MDF_ETF_DAY"
+
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_ETF_CUTOFF" --verify-originals \
+  --archive-root "$MDF_ETF_ARCHIVE_ROOT" \
+  fund-bars weekly SZ "$MDF_ETF_CODE" "$MDF_ETF_DAY" \
+  --revision "$MDF_ETF_VERSION"
+```
+
+市场仅支持 `SH`、`SZ`，代码为六位 ASCII 数字。日线精确匹配交易日，周线同一 ISO 周内任意日期定位同一行。首先单独调用现役 `mdf_fund.etf_daily_at` / `etf_weekly_at`：日线默认逐行选择版本，周线默认先选择一个发布快照；不会因该快照缺少目标周而回退旧快照。`--revision` 固定发布版本，仍须满足 `--as-of` 门，发布前一微秒无记录。已知的 `tdx_etf_version_unavailable` 指定版本异常映射为无记录，其他 PostgreSQL 查询异常保留原错误类别、SQLSTATE 和诊断，不冒充无记录。不调用产品实时回源分支、SDK、采集器或归档服务。
+
+事实选中后，在同一只读快照的保存点内从 `mdf_fund.binding` 解析 canonical schema，按所选版本、市场、代码、日期及日线 security ID 补读证据，日线行号沿用公版排序。发布账本的决定时刻、可用时刻及有效时刻都必须通过截止点，撤回或取代时不可见，恢复后仍沿用原版本。补读权限不足、元数据缺失或归档不可读保留 `business_row`，输出 `evidence_gaps`；补读 SQL 错误只额外返回异常类别与 SQLSTATE，不包含原始异常消息。
+
+日线读取 provenance 中确定位置的 `raw-batch.json`，核对持久文件摘要、`provenance.requests` 中唯一的市场/标的/请求参数、完整请求与接收时钟及回执摘要，再独立解码 Type9。旧 JSON 排版或省略显式 period 的留存只在同一持久摘要、请求证据和实际 Type9 帧能够共同补证时接受；缺少请求证据或摘要不能仅凭相同价格通过。周线读取 `<市场前缀代码>-<offset>-main/complete.json` 和 `capture.jsonl`，连接 checkpoint 的 `etf-week-scope` 模式、offset/count/代码及文件摘要，再按行内持久回执 SHA、请求范围和完整接收时钟定位唯一 Type5 回执。两种周期都复用标准 TDX 解码及行定位机制，核对原生日期、六项整数值和单位；ETF 量保留原生 lot 整数，金额为 0.001 元整数，不改变股票或指数的缩放。
+
+周线保留真实 `source_native_day`、`week_end` 和三态 `is_final`；按实际来源日绑定，拒绝同周重复原行。已知完整状态须与来源日等于周末交易日且接收时刻不早于当日 15:05 一致，未知状态保持 `null`。接收原字符串保留至纳秒，既核对 PostgreSQL 的微秒舍入投影，也用全精度比较请求、接收与首次发布时点，不能利用截断隐藏晚到回执。
+
+`revision/publication_id/publication`、`version_available_at/version_batch_id` 表示公版选中的发布，`publication_state` 单独记录截止时点的最新撤回/恢复决定；`evidence_revision/evidence_publication/evidence_ordinal`、`evidence_available_at/batch_id` 表示核验绑定的采集证据发布及批次。周线的 `first_available_at` 保留该行首次可用时间。累计快照或恢复发布沿用旧行时，在该精确时刻检索与持久回执身份、实际来源日、周范围、六值及元数据一致的原发布，原发布可以与当前发布共用版本。只对唯一命中的归档进行核验。无法确定唯一路径时保留事实并报告证据缺口。canonical 内容摘要仅在 `snapshot_summary` 返回，不能作为原件摘要替代。
+
+省略 `--verify-originals` 时，根据发布元数据返回原件定位，文件保持未核验。启用核验后，只读取显式 `--archive-root` 内的普通文件，逐个检查真实路径；拒绝根越界、设备、FIFO、目录和超预算文件。原件上限为 32 MiB，周 checkpoint 为 64 KiB，公共输出核验重读时继续施加相同上限。定位包含归档路径、checkpoint 摘要、JSON Pointer、适用的 JSONL 行号（从 1 开始）、原行序号、回执文件范围、base64 帧字段范围、响应帧范围及解压后原行半开字节区间。摘要正确但身份、周期、日期、数值、时钟或唯一性不符仍不能为 `verified`；事实已找到而请求的核验存在缺口，退出码为 `3`。
+
+合成回归沿用既有 ETF SQL fixture 的公版列与选择合同，覆盖离线 CLI 和协议绑定；不声称执行过 PostgreSQL 或真实归档验收。部署函数、只读权限、实际累计发布与真实原件的端到端核对由控制端另行完成。
+
 ## A 股日 K 单行
 
 ```bash

@@ -11,6 +11,7 @@ from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import (
     lineage_macro_agencies,
     lineage_macro_releases,
+    lineage_market_fund,
     lineage_market_index,
 )
 from market_data_foundation.historical.bls_cpi_material_store import (
@@ -129,6 +130,7 @@ def parser():
     for adapter in (lineage_macro_agencies, lineage_macro_releases):
         adapter.register_routes(routes, revision_type=positive_revision)
     lineage_market_index.register_routes(routes, day_type=calendar_query_day)
+    lineage_market_fund.register_routes(routes, day_type=calendar_query_day)
     return root
 
 
@@ -261,7 +263,7 @@ def main(argv=None):
         try:
             fact = lookup(conn, args)
         except ContractError as error:
-            if args.asset == "index-bars":
+            if args.asset in ("index-bars", "fund-bars"):
                 cli.error(str(error))
             raise
     garage_get = None
