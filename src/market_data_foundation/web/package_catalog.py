@@ -276,7 +276,7 @@ PACKAGES = (
             ),
             CapabilityView(
                 capability_id="daily_native",
-                title="沪深北 A 股原生日线",
+                title="沪深北 A 股原生 K 线",
                 definition_ref=ref(TDX_P0_DEFINITION),
                 required_sources=["TDX"],
             ),

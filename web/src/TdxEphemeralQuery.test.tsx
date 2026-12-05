@@ -59,7 +59,7 @@ async function mount(scenario = "intraday") {
   }).toString();
   render(<App transport={transport} />);
   fireEvent.click(
-    await screen.findByRole("button", { name: /选择 沪深北 A 股原生日线/ }),
+    await screen.findByRole("button", { name: /选择 沪深北 A 股原生 K 线/ }),
   );
   await screen.findByRole("button", { name: "查询数据" });
   await waitFor(() =>

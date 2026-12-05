@@ -208,7 +208,7 @@ def tdx_job_listing(jobs, *, roster=False):
     )
 
 
-def tdx_router(runtime=None):
+def tdx_router(runtime=None, *, stock_weekly_read_session=None):
     fail = tdx_failure
     router = APIRouter(prefix=PREFIX, tags=["tdx-stock-daily"])
 
@@ -287,6 +287,12 @@ def tdx_router(runtime=None):
 
     @router.get("/query")
     def query(request: Request):
+        if request.query_params.get("period") in {"1w", "week"}:
+            from market_data_foundation.web.tdx_stock_weekly_api import (
+                stock_weekly_query,
+            )
+
+            return stock_weekly_query(request, stock_weekly_read_session)
         try:
             ready()
             parameters(
