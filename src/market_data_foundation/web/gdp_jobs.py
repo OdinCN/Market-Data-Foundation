@@ -5,11 +5,33 @@ from decimal import Decimal
 from types import SimpleNamespace
 from uuid import UUID
 
+from market_data_foundation.historical.cpi_timeseries_store import canonical, digest
 from market_data_foundation.historical.gdp_contract import SERIES_IDS
-from market_data_foundation.historical.gdp_timeseries import quarters
+from market_data_foundation.historical.gdp_history_checkpoint import (
+    GdpHistoryCheckpoint,
+    history_identity,
+)
+from market_data_foundation.historical.gdp_timeseries import (
+    GdpTimeSeriesError,
+    quarters,
+)
 from market_data_foundation.web.cpi_timeseries_jobs import JobJournal, WebError
 
 GDP_PROFILE = SimpleNamespace(key="gdp", label="GDP 与增长", earliest_month=None)
+
+
+def history_scope_digest(command, history_scope):
+    if history_scope is not None:
+        return digest(canonical(history_identity(command, history_scope)).encode())
+
+
+def check_job_intent(existing, command, scope_digest):
+    if (
+        any(existing.get(k) != v for k, v in command.items())
+        or existing.get("history_scope_sha256") != scope_digest
+    ):
+        raise WebError("request_id_conflict", 409)
+    return existing
 
 
 def validate_command(command, now):
@@ -77,16 +99,27 @@ class GdpJobRunner:
     def executions(self):
         return {"executions": [dict(j, id=j["job_id"]) for j in self.journal.list()]}
 
-    def submit(self, command, *, origin="manual", stage=None, on_started=None):
+    def submit(
+        self,
+        command,
+        *,
+        origin="manual",
+        stage=None,
+        on_started=None,
+        history_scope=None,
+    ):
         validate_command(command, self.clock())
         if origin not in {"manual", "schedule"}:
             raise WebError("gdp_invalid_job_origin")
+        if history_scope is not None and (
+            (origin, stage, command["action"]) != ("schedule", "history", "update")
+        ):
+            raise WebError("gdp_invalid_history_scope")
+        scope_digest = history_scope_digest(command, history_scope)
         with self.journal.execution():
             existing = self.journal.read(command["request_id"])
             if existing:
-                if any(existing.get(k) != v for k, v in command.items()):
-                    raise WebError("request_id_conflict", 409)
-                return existing
+                return check_job_intent(existing, command, scope_digest)
             at = self.clock().isoformat()
             job = dict(
                 command,
@@ -101,6 +134,9 @@ class GdpJobRunner:
                 classification=None,
                 result=None,
             )
+            if scope_digest is not None:
+                job["history_scope_sha256"] = scope_digest
+            checkpoint = None
             self.journal.save(job)
             try:
                 if on_started is not None:
@@ -110,7 +146,11 @@ class GdpJobRunner:
                     if command["action"] == "init"
                     else self.service.update_range
                 )
-                written = method(command["start"], command["end"])
+                args = {}
+                if history_scope is not None:
+                    checkpoint = GdpHistoryCheckpoint(self.journal, job, history_scope)
+                    args["checkpoint"] = checkpoint
+                written = method(command["start"], command["end"], **args)
                 readback = self.service.query_range(
                     command["start"],
                     command["end"],
@@ -162,15 +202,29 @@ class GdpJobRunner:
                         for token in ("storage", "readback", "availability", "raw_")
                     )
                 )
+                result = {
+                    "provider_requests": getattr(error, "provider_requests", 0),
+                    "provider_attempts": getattr(error, "provider_attempts", 0),
+                    "retry_at": str(getattr(error, "retry_at", "") or "") or None,
+                }
+                if (
+                    isinstance(error, GdpTimeSeriesError)
+                    and code == "gdp_timeseries_http_failure"
+                    and type(error.http_status) is int
+                    and 100 <= error.http_status <= 599
+                ):
+                    result["provider_http_status"] = error.http_status
                 job.update(
                     state="unknown" if unknown else "failed",
                     classification=code,
-                    result={
-                        "provider_requests": getattr(error, "provider_requests", 0),
-                        "provider_attempts": getattr(error, "provider_attempts", 0),
-                        "retry_at": str(getattr(error, "retry_at", "") or "") or None,
-                    },
+                    result=result,
                 )
             job["finished_at"] = self.clock().isoformat()
             self.journal.save(job)
+            if (
+                checkpoint
+                and job["state"] == "complete"
+                and (job["result"]["completion"] == "local_readback_verified")
+            ):
+                checkpoint.retire()
             return job

@@ -51,6 +51,7 @@ class GdpSourceBatch:
     request: dict
     observed_at: datetime
     attempts: int
+    reused: bool = False
 
 
 def _gdp_error(error, *, attempts=None, request_count=None):
@@ -211,7 +212,7 @@ class GdpRangeSource:
             max_requests=self._max_requests,
         )
 
-    def fetch(self, series_ids, start, end):
+    def fetch(self, series_ids, start, end, *, checkpoint=None):
         tables = requested_tables(series_ids)
         windows = self.plan_windows(series_ids, start, end)
         try:
@@ -236,8 +237,29 @@ class GdpRangeSource:
                     "Year": ",".join(map(str, range(first, last + 1))),
                     "ResultFormat": "JSON",
                 }
-                total_requests += 1
+                request = {
+                    **params,
+                    "provider": "BEA",
+                    "start_quarter": max(start, f"{first:04d}-Q1"),
+                    "end_quarter": min(end, f"{last:04d}-Q4"),
+                    "seriesid": [
+                        s
+                        for s in series_ids
+                        if any(m.series_id == s and m.table == table for m in METRICS)
+                    ],
+                    "request_count": 1,
+                    "retention_class": _PROJECTION_CLASS,
+                    "exact_original_retained": False,
+                }
                 try:
+                    if checkpoint is not None:
+                        retained = checkpoint.load(
+                            request, start, end, series_ids, now=self._clock(), key=key
+                        )
+                        if retained is not None:
+                            batches.append(retained)
+                            continue
+                    total_requests += 1
                     try:
                         response, attempts = self._edge._request(
                             urlencode({**params, "UserID": key}).encode("ascii")
@@ -252,6 +274,8 @@ class GdpRangeSource:
                         or observed.utcoffset() is None
                     ):
                         raise GdpSourceError("gdp_timeseries_observed_at_invalid")
+                    if checkpoint is not None:
+                        checkpoint.check_boundary(observed)
                     if response.status == 204 and response.body:
                         raise GdpSourceError("gdp_timeseries_nonempty_no_content")
                     if any(
@@ -267,8 +291,8 @@ class GdpRangeSource:
                     points = _parse_results(
                         results,
                         series_ids,
-                        max(start, f"{first:04d}-Q1"),
-                        min(end, f"{last:04d}-Q4"),
+                        request["start_quarter"],
+                        request["end_quarter"],
                         table=table,
                     )
                     raw = json.dumps(
@@ -281,33 +305,19 @@ class GdpRangeSource:
                         sort_keys=True,
                         separators=(",", ":"),
                     ).encode()
-                    batches.append(
-                        GdpSourceBatch(
-                            points,
-                            raw,
-                            {
-                                **params,
-                                "provider": "BEA",
-                                "start_quarter": max(start, f"{first:04d}-Q1"),
-                                "end_quarter": min(end, f"{last:04d}-Q4"),
-                                "seriesid": [
-                                    s
-                                    for s in series_ids
-                                    if any(
-                                        m.series_id == s and m.table == table
-                                        for m in METRICS
-                                    )
-                                ],
-                                "request_count": 1,
-                                "retention_class": _PROJECTION_CLASS,
-                                "exact_original_retained": False,
-                            },
-                            observed,
-                            attempts,
-                        )
-                    )
+                    batch = GdpSourceBatch(points, raw, request, observed, attempts)
+                    if checkpoint is not None:
+                        checkpoint.save(batch, start, end, series_ids)
+                    batches.append(batch)
                 except PceSourceError as error:
                     raise _gdp_error(
                         error, attempts=total_attempts, request_count=total_requests
                     ) from None
+        if checkpoint is not None:
+            try:
+                checkpoint.check_boundary(self._clock())
+            except GdpSourceError as error:
+                raise _gdp_error(
+                    error, attempts=total_attempts, request_count=total_requests
+                ) from None
         return tuple(batches)

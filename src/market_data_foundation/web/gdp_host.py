@@ -27,6 +27,8 @@ from market_data_foundation.web.cpi_timeseries_jobs import JobJournal, WebError
 from market_data_foundation.web.gdp_jobs import (
     GDP_PROFILE,
     GdpJobRunner,
+    check_job_intent,
+    history_scope_digest,
     validate_command,
 )
 
@@ -49,6 +51,7 @@ class GdpTimeSeriesHost:
         job_directory,
         schedule_path,
         write_service_factory=None,
+        history_write_service_factory=None,
         query_service_factory=None,
         query_allowed=False,
         allow_collect=False,
@@ -65,6 +68,11 @@ class GdpTimeSeriesHost:
         self.write_factory, self.query_factory = (
             write_service_factory,
             query_service_factory,
+        )
+        self.history_write_factory = (
+            write_service_factory
+            if history_write_service_factory is None
+            else history_write_service_factory
         )
         self.query_allowed, self.allow_collect, self.allow_source = (
             query_allowed,
@@ -97,14 +105,13 @@ class GdpTimeSeriesHost:
         return result
 
     @contextmanager
-    def service(self, *, write=False, upstream=False, credential_loader=None):
-        factory = (
-            self.write_factory
-            if write
-            else self.query_factory
-            if upstream
-            else self.read_factory
-        )
+    def service(
+        self, *, write=False, history=False, upstream=False, credential_loader=None
+    ):
+        if write:
+            factory = self.history_write_factory if history else self.write_factory
+        else:
+            factory = self.query_factory if upstream else self.read_factory
         if factory is None:
             raise WebError("gdp_service_not_bound", 503)
         service = (
@@ -310,7 +317,15 @@ class GdpTimeSeriesHost:
         self._read_allowed()
         return {"executions": [dict(j, id=j["job_id"]) for j in self.journal.list()]}
 
-    def submit(self, command, *, on_started=None, origin="manual", stage=None):
+    def submit(
+        self,
+        command,
+        *,
+        on_started=None,
+        origin="manual",
+        stage=None,
+        history_scope=None,
+    ):
         self._read_allowed()
         validate_command(command, self.clock())
         existing = next(
@@ -321,11 +336,22 @@ class GdpTimeSeriesHost:
             ),
             None,
         )
-        if existing:
-            if any(existing.get(k) != v for k, v in command.items()):
-                raise WebError("request_id_conflict", 409)
-            return existing
+        if existing and history_scope is None:
+            return check_job_intent(existing, command, None)
         record = self.packages.store.read(self.packages.environment_id, "macro")
+        if history_scope is not None and record is not None:
+            history_scope = {
+                **history_scope,
+                "configuration": [
+                    record.environment_id,
+                    record.package_id,
+                    record.revision,
+                ],
+            }
+        if existing:
+            return check_job_intent(
+                existing, command, history_scope_digest(command, history_scope)
+            )
         access = self.capabilities(self.source(record))
         if not access["collect"]:
             raise WebError(access["reason"], 403)
@@ -334,9 +360,17 @@ class GdpTimeSeriesHost:
             current = self.packages.store.read(self.packages.environment_id, "macro")
             if current != record:
                 raise WebError("package_configuration_changed", 409)
+            if history_scope is not None:
+                return self.packages.load_credential(
+                    "macro", self.source_id, record=current
+                )
             return self.effective_credential()
 
-        with self.service(write=True, credential_loader=credential_loader) as service:
+        with self.service(
+            write=True,
+            history=origin == "schedule" and stage == "history",
+            credential_loader=credential_loader,
+        ) as service:
             return GdpJobRunner(
                 service, self.journal.directory, clock=self.clock
             ).submit(
@@ -344,6 +378,7 @@ class GdpTimeSeriesHost:
                 origin=origin,
                 stage=stage,
                 on_started=on_started,
+                history_scope=history_scope,
             )
 
     def api_help(self):

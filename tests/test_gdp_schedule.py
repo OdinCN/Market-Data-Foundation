@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from market_data_foundation.historical.bls_cpi_direct_live import HttpResult
 from market_data_foundation.historical.gdp_calendar import (
     GdpScheduleError,
     backup_events,
@@ -291,8 +292,6 @@ def test_job_rejects_future_before_writes(tmp_path):
 def test_source_did_not_return_old_target_is_partial_not_success(tmp_path):
     import json
 
-    from market_data_foundation.historical.bls_cpi_direct_live import HttpResult
-
     _, runner, wire, _ = setup(tmp_path)
     command = dict(
         request_id=str(uuid4()), action="init", start="2026-Q3", end="2026-Q3"
@@ -317,6 +316,57 @@ def test_source_did_not_return_old_target_is_partial_not_success(tmp_path):
     assert result["result"]["coverage"]["available"] == 8
 
 
+def test_history_http_failure_keeps_status_and_current_readback(tmp_path, monkeypatch):
+    scheduler, runner, wire, clock = setup(tmp_path)
+    scheduler.history_start = "2022-Q4"
+    scheduler.refresh_calendar()
+    clock[0] = datetime(2026, 11, 25, 13, 30, tzinfo=UTC)
+    assert scheduler.due_check()["state"] == "complete"
+    current = runner.service.query_range("2026-Q3", "2026-Q3")
+    before = scheduler.status()["targets"][0]["target"]
+    post = wire.post
+
+    def fail_third(*args, **kwargs):
+        result = post(*args, **kwargs)
+        if len(wire.calls) == 7:
+            return HttpResult(503, b"private upstream body", {})
+        return result
+
+    monkeypatch.setattr(wire, "post", fail_third)
+    outcome = scheduler.due_check()
+    assert outcome["state"] == "awaiting_provider"
+    jobs = runner.journal.list()
+    job = next(item for item in jobs if item["job_id"] == outcome["job_id"])
+    assert job["state"] == "failed"
+    assert job["classification"] == "gdp_timeseries_http_failure"
+    assert job["result"] == {
+        "provider_requests": 3,
+        "provider_attempts": 3,
+        "provider_http_status": 503,
+        "retry_at": None,
+    }
+    assert "private upstream body" not in str(job)
+    assert "provider_http_status" not in before["result"]
+    assert runner.service.query_range("2026-Q3", "2026-Q3") == current
+    state = scheduler.status()
+    target = state["targets"][0]
+    assert target["target"] == before
+    assert target["history"]["result"] == job["result"]
+    assert target["history"]["next_start"] == "2022-Q4"
+    assert (
+        target["history"]["next_attempt_at"]
+        == (clock[0] + timedelta(seconds=15)).isoformat()
+    )
+    assert [item["reserved_http"] for item in state["data_admissions"]] == [8, 24]
+    assert scheduler.due_check()["action"] == "not_due"
+    assert [call["TableName"][0] for call in wire.calls[4:]] == [
+        "T10106",
+        "T10406",
+        "T10101",
+    ]
+    assert all(call["Year"] == ["2021,2022,2023,2024,2025"] for call in wire.calls[4:])
+
+
 def test_budget_stops_before_source_and_unknown_errors_do_not_retry(tmp_path):
     scheduler, runner, wire, clock = setup(tmp_path)
     scheduler.refresh_calendar()
@@ -338,6 +388,24 @@ def test_budget_stops_before_source_and_unknown_errors_do_not_retry(tmp_path):
     assert result["state"] == "unknown"
     assert result["classification"] == "gdp_execution_unknown"
     assert "private text" not in str(result)
+
+
+def test_target_fits_when_history_reservation_would_exceed_budget(tmp_path):
+    scheduler, _, wire, clock = setup(tmp_path)
+    scheduler.refresh_calendar()
+    clock[0] = datetime(2026, 11, 25, 13, 30, tzinfo=UTC)
+    scheduler.refresh_calendar()
+    state = scheduler._read()
+    state["data_admissions"] = [{"at": clock[0].isoformat(), "reserved_http": 49}]
+    scheduler._save(state)
+    assert scheduler.due_check()["state"] == "complete"
+    assert len(wire.calls) == 4
+    assert scheduler.due_check()["action"] == "budget_exhausted"
+    assert len(wire.calls) == 4
+    assert [b["reserved_http"] for b in scheduler.status()["data_admissions"]] == [
+        49,
+        8,
+    ]
 
 
 def test_actual_tls_failure_classification_blocks_fallback(inline_worker):  # noqa: F811

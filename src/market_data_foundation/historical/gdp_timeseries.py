@@ -174,10 +174,12 @@ class GdpTimeSeriesService:
     def init_range(self, start, end, *, series_ids=SERIES_IDS):
         return self._collect(start, end, series_ids, refresh=False)
 
-    def update_range(self, start, end, *, series_ids=SERIES_IDS):
-        return self._collect(start, end, series_ids, refresh=True)
+    def update_range(self, start, end, *, series_ids=SERIES_IDS, checkpoint=None):
+        return self._collect(
+            start, end, series_ids, refresh=True, checkpoint=checkpoint
+        )
 
-    def _collect(self, start, end, series_ids, *, refresh):
+    def _collect(self, start, end, series_ids, *, refresh, checkpoint=None):
         series, buffer = _request_args(start, end, series_ids)
         requests = attempts = 0
         returned = set()
@@ -191,12 +193,22 @@ class GdpTimeSeriesService:
                 selected = tuple(s for s in series if any(k[0] == s for k in missing))
                 try:
                     batches = self.source.fetch(
-                        selected, min(q for _, q in missing), max(q for _, q in missing)
+                        selected,
+                        min(q for _, q in missing),
+                        max(q for _, q in missing),
+                        **(
+                            {"checkpoint": checkpoint} if checkpoint is not None else {}
+                        ),
                     )
                 except GdpSourceError as error:
                     raise _source_error(error) from None
-                requests = sum(b.request["request_count"] for b in batches)
-                attempts = sum(b.attempts for b in batches)
+                fetched = (
+                    batches
+                    if checkpoint is None
+                    else [b for b in batches if not b.reused]
+                )
+                requests = sum(b.request["request_count"] for b in fetched)
+                attempts = sum(b.attempts for b in fetched)
                 returned = {(p.series_id, p.quarter) for b in batches for p in b.points}
                 try:
                     saved = self.store.save_batches(batches, missing_only=not refresh)
