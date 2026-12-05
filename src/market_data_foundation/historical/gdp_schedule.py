@@ -39,6 +39,9 @@ from market_data_foundation.historical.pce_release_schedule import (
 )
 from market_data_foundation.web.gdp_jobs import GDP_PROFILE
 
+HISTORY_MAX_TRANSPORT_ATTEMPTS = 3
+SCHEDULE_MAX_LOGICAL_REQUESTS = 8
+
 POLICY = {
     "identity": "reference_quarter_and_native_estimate_kind",
     "event_binding": "calendar_is_not_value_evidence",
@@ -327,7 +330,9 @@ class GdpReleaseScheduler(PceReleaseScheduler):
             if _instant(b["at"]) > now - timedelta(hours=24)
         ]
         # Four tables, at most two five-year windows including the four-quarter buffer.
-        reserve = 8
+        reserve = SCHEDULE_MAX_LOGICAL_REQUESTS
+        if name == "history":
+            reserve *= HISTORY_MAX_TRANSPORT_ATTEMPTS
         if (
             sum(b["reserved_http"] for b in budget) + reserve
             > POLICY["rolling_24h_reserved_http"]
@@ -348,6 +353,33 @@ class GdpReleaseScheduler(PceReleaseScheduler):
             )
         )
         stage["request_id"] = request_id
+        options = {}
+        if name == "history":
+            origin = stage.setdefault("checkpoint_origin", request_id)
+            admitted = sorted(
+                (
+                    t
+                    for t in state["targets"]
+                    if not t.get("calendar_execution_blocked")
+                ),
+                key=lambda t: (_instant(t["release_at"]), t["key"]),
+            )
+            latest = next(
+                t for t in reversed(admitted) if _instant(t["release_at"]) <= now
+            )
+            boundary = next(
+                (t["release_at"] for t in admitted if _instant(t["release_at"]) > now),
+                None,
+            )
+            options["history_scope"] = {
+                **{k: target[k] for k in ("key", "uid", "event_id", "release_at")},
+                "target_job_id": target["target"]["last_job_id"],
+                "origin_job_id": origin,
+                "latest_release": [
+                    latest[k] for k in ("uid", "event_id", "release_at")
+                ],
+                "release_boundary": boundary,
+            }
         state["data_admissions"] = budget + [
             {"at": now.isoformat(), "reserved_http": reserve}
         ]
@@ -362,6 +394,7 @@ class GdpReleaseScheduler(PceReleaseScheduler):
                 },
                 origin="schedule",
                 stage=name,
+                **options,
             )
         except Exception:
             stage.update(state="unknown", classification="execution_interrupted")
@@ -378,6 +411,7 @@ class GdpReleaseScheduler(PceReleaseScheduler):
             job["state"] == "complete"
             and job["result"]["completion"] != "source_coverage_partial"
         ):
+            stage.pop("checkpoint_origin", None)
             if name == "history" and end < q:
                 stage.update(
                     state="pending",

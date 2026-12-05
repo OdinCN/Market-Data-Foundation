@@ -1,10 +1,14 @@
 """Opt-in GDP composition, independent paths and read-only query connections."""
 
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from market_data_foundation.historical.bea_shared_material import calendar_fetcher
 from market_data_foundation.historical.gdp_calendar import parse_official_ics
+from market_data_foundation.historical.gdp_schedule import (
+    HISTORY_MAX_TRANSPORT_ATTEMPTS,
+)
 from market_data_foundation.historical.gdp_source import GdpRangeSource
 from market_data_foundation.historical.gdp_store import PostgresGdpStore
 from market_data_foundation.historical.gdp_timeseries import (
@@ -29,6 +33,7 @@ class GdpOptions:
     write_factory: object = None
     query_factory: object = None
     calendar_fetcher: object = None
+    history_write_factory: object = None
 
 
 def bind_gdp(runtime, options, *, occupied_paths):
@@ -96,7 +101,7 @@ def bind_gdp(runtime, options, *, occupied_paths):
             service.close()
             raise
 
-    def write(*, credential_loader):
+    def write(*, credential_loader, max_transport_attempts=1):
         if load_pg_config(config / "runtime.toml") != runtime.profile:
             raise WebError("postgres_profile_changed", 503)
         return build_service(
@@ -104,13 +109,21 @@ def bind_gdp(runtime, options, *, occupied_paths):
             secret_path=config / "secret.toml",
             request_control_path=control,
             credential_loader=credential_loader,
-            max_transport_attempts=1,
+            max_transport_attempts=max_transport_attempts,
         )
 
+    history_write_factory = options.history_write_factory
+    if history_write_factory is None and not options.write_factory:
+        history_write_factory = partial(
+            write, max_transport_attempts=HISTORY_MAX_TRANSPORT_ATTEMPTS
+        )
     host = GdpTimeSeriesHost(
         packages=runtime.packages,
         read_service_factory=options.read_factory or read,
         write_service_factory=(options.write_factory or write)
+        if options.allow_collect
+        else None,
+        history_write_service_factory=history_write_factory
         if options.allow_collect
         else None,
         query_service_factory=(options.query_factory or query)
