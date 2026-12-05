@@ -223,8 +223,11 @@ def collect_suspensions(get, market, day, candidates):
 
 def validate_suspensions(census, sources, *, market, day, candidates, positive):
     events = exchange_suspensions({s["kind"]: (read_proof(s), s) for s in sources}, day)
+    day_text = day.isoformat()
     suspended = {
-        e["instrument"] for e in events if e["start"] <= day.isoformat() <= e["end"]
+        event["instrument"]
+        for event in events
+        if event["market"] == market and event["start"] <= day_text <= event["end"]
     }
     require(
         not any((market, code) in positive for code in suspended),

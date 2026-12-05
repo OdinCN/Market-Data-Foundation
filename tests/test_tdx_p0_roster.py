@@ -56,6 +56,62 @@ def test_exchange_halts_apply_explicit_resumption_and_do_not_extend_past_receipt
         exchange_suspensions(sources, date(2026, 11, 12))
 
 
+@pytest.mark.parametrize(
+    ("overrides", "qualifies"),
+    [
+        ({}, True),
+        ({"stopTime": "09:30"}, False),
+        ({"stopTime": ""}, False),
+        ({"endStopDate": ""}, False),
+        ({"endStopDate": "20261130"}, False),
+        ({"startStopDate": "20261126", "endStopDate": "20261126"}, False),
+        ({"controlType": "GB"}, False),
+        ({"productCode": "110081"}, False),
+        ({"type": "LXTP"}, False),
+    ],
+)
+def test_shanghai_temporary_halt_requires_explicit_whole_day(overrides, qualifies):
+    through = date(2026, 11, 27)
+    proof = {
+        "received_at": "2026-11-27T08:05:22.463870Z",
+        "parameters": {"sqlId": "GW_PL_JYTS_TFPXX", "endStopDate": through.isoformat()},
+    }
+    ongoing = {
+        "productCode": "688121",
+        "controlType": "TR",
+        "type": "LXTP",
+        "stopTime": "",
+        "startStopDate": "20261125",
+        "endStopDate": "",
+    }
+    temporary = {
+        **ongoing,
+        "productCode": "600381",
+        "type": "LSTP",
+        "stopTime": "WH",
+        "startStopDate": "20261127",
+        "endStopDate": "20261127",
+        **overrides,
+    }
+    body = json.dumps({"result": [ongoing, temporary], "pageHelp": {"total": 2}})
+    result = exchange_suspensions({"sh_suspension_current": (body, proof)}, through)
+    expected = [
+        {
+            "market": 1,
+            "instrument": "688121",
+            "start": "2026-11-25",
+            "end": through.isoformat(),
+            "available_at": proof["received_at"],
+            "evidence": proof,
+        }
+    ]
+    if qualifies:
+        expected.append(
+            dict(expected[0], instrument="600381", start=through.isoformat())
+        )
+    assert result == expected
+
+
 def shenzhen_duration_events(through, *rows):
     code = "002999"
     proof = dict(

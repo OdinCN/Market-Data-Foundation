@@ -1,7 +1,39 @@
+from datetime import date
+
 import httpx
 import pytest
 
+from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import tdx_p0_exchange_daily as exchange
+
+
+def test_trade_conflict_and_missing_symbols_use_the_event_market(monkeypatch):
+    day = date(2026, 11, 27)
+    code = "600381"
+    event = {
+        "market": 1,
+        "instrument": code,
+        "start": "2026-11-27",
+        "end": "2026-11-27",
+    }
+    monkeypatch.setattr(exchange, "exchange_suspensions", lambda *_: [event])
+    candidates = {code: {}}
+
+    assert exchange.validate_suspensions(
+        [], [], market=0, day=day, candidates=candidates, positive={(0, code)}
+    ) == [code]
+    assert (
+        exchange.validate_suspensions(
+            [], [], market=1, day=day, candidates=candidates, positive={(0, code)}
+        )
+        == []
+    )
+    with pytest.raises(
+        ContractError, match="tdx_exchange_halt_conflicts_with_positive_bar"
+    ):
+        exchange.validate_suspensions(
+            [], [], market=1, day=day, candidates=candidates, positive={(1, code)}
+        )
 
 
 @pytest.mark.parametrize(

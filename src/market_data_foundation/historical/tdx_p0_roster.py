@@ -217,22 +217,27 @@ def exchange_suspensions(sources, through):
             and date.fromisoformat(proof["parameters"]["endStopDate"]) == through,
             "tdx_suspension_query_scope",
         )
+        requested = through.strftime("%Y%m%d")
         for row in data["result"]:
-            if (
-                a_share(1, row["productCode"])
-                and row["controlType"] == "TR"
-                and row["type"] == "LXTP"
-                and not row["stopTime"]
-            ):
+            code = row["productCode"]
+            if not a_share(1, code) or row["controlType"] != "TR":
+                continue
+            if row["type"] == "LXTP" and not row["stopTime"]:
                 add(
                     1,
-                    row["productCode"],
+                    code,
                     date.fromisoformat(row["startStopDate"]),
                     date.fromisoformat(row["endStopDate"])
                     if row["endStopDate"]
                     else through,
                     proof,
                 )
+            elif (
+                row["type"] == "LSTP"
+                and row.get("stopTime") == "WH"
+                and row.get("startStopDate") == row.get("endStopDate") == requested
+            ):
+                add(1, code, through, through, proof)
     sz_groups = {}
     for kind, (raw, proof) in sources.items():
         match = re.fullmatch(r"sz_suspension_([0-9]{6})(?:_page_([0-9]+))?", kind)
