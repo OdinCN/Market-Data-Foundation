@@ -17,6 +17,7 @@ afterEach(() => {
   cleanup();
   location.hash = "";
   sessionStorage.clear();
+  vi.useRealTimers();
 });
 const prefix = "/api/r5/tdx/etf/daily";
 const pub = {
@@ -368,4 +369,207 @@ it("rejects the other market even when the returned ETF code matches", async () 
   await screen.findByText("tdx_etf_kline_scope_mismatch");
   expect(screen.queryByRole("table", { name: "ETF K线结果" })).toBeNull();
   expect(urls.filter((url) => url.pathname.endsWith("/query"))).toHaveLength(1);
+});
+
+const sourceOptIn = () =>
+  screen.getByRole<HTMLInputElement>("checkbox", {
+    name: "允许近期周线临时回源",
+  });
+
+function fixedRecentWeek() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-05-13T09:30:00Z"));
+}
+
+function weeklyResult() {
+  return {
+    ...pub,
+    period: "1w",
+    version: "synthetic-week-a",
+    offset: 0,
+    total: 2,
+    limit: 50,
+    next_offset: null,
+    calendar: null,
+  };
+}
+
+function isSourceQuery(url: URL) {
+  return (
+    url.pathname.endsWith("/query") &&
+    url.searchParams.get("local_only") === "false"
+  );
+}
+
+it("uses the current ETF identity without picker pins only after explicit opt-in and distinguishes temporary rows", async () => {
+  fixedRecentWeek();
+  const urls: URL[] = [];
+  setup(
+    fixture(urls, (url) =>
+      isSourceQuery(url)
+        ? Response.json({
+            ...weeklyResult(),
+            provider_requests: 1,
+            provider_requests_complete: false,
+            local_only: false,
+            readthrough: {
+              state: "FILLED",
+              attempted: true,
+              requested_weeks: ["2026-05-04", "2026-05-11"],
+              filled_weeks: ["2026-05-11"],
+            },
+            rows: [
+              {
+                ...row,
+                storage: "published",
+                week_start: "2026-05-04",
+                week_end: "2026-05-08",
+                source_trading_day: "2026-05-08",
+                is_final: true,
+                version: "synthetic-retained-week",
+              },
+              {
+                ...row,
+                storage: "temporary",
+                week_start: "2026-05-11",
+                week_end: "2026-05-15",
+                source_trading_day: "2026-05-13",
+                is_final: false,
+                version: null,
+                available_at: null,
+                snapshot_available_at: null,
+                received_at: "2026-05-13T09:25:00Z",
+                received_at_raw: "2026-05-13T09:25:00.123456789Z",
+              },
+            ],
+          })
+        : undefined,
+    ),
+  );
+  change("周期", "1w");
+  change("开始日期", "2026-05-04");
+  change("结束日期", "2026-05-13");
+  await select();
+  expect(sourceOptIn().disabled).toBe(false);
+  expect(sourceOptIn().checked).toBe(false);
+  fireEvent.click(query());
+  await screen.findByRole("table", { name: "ETF K线结果" });
+  const local = urls.filter((url) => url.pathname.endsWith("/query"))[0];
+  expect(local.searchParams.get("local_only")).toBe("true");
+  expect(local.searchParams.get("version")).toBe("synthetic-week-a");
+  expect(local.searchParams.get("catalog_version")).toBe(pub.catalog_version);
+  await waitFor(() => expect(sourceOptIn().disabled).toBe(false));
+  fireEvent.click(sourceOptIn());
+  expect(urls.filter(isSourceQuery)).toHaveLength(0);
+  expect(
+    within(screen.getByRole("region", { name: "请求预览" })).getByLabelText(
+      "请求 URL",
+    ).textContent,
+  ).toContain("local_only=false");
+  fireEvent.click(query());
+  expect(
+    await screen.findByText(/临时补取 1 \/ 2 周，部分缺口待补/),
+  ).toBeTruthy();
+  expect(screen.getByText(/来源请求 至少 1（计数未完整核实）/)).toBeTruthy();
+  const temp = urls.find(isSourceQuery)!;
+  expect(temp.searchParams.get("market")).toBe("1");
+  expect(temp.searchParams.get("instrument")).toBe("519990");
+  expect(temp.searchParams.get("period")).toBe("1w");
+  for (const key of ["version", "catalog_version", "as_of"]) {
+    expect(temp.searchParams.has(key)).toBe(false);
+  }
+  const table = within(
+    await screen.findByRole("table", { name: "ETF K线结果" }),
+  );
+  expect(table.getByText("本地留存")).toBeTruthy();
+  expect(table.getByText("临时回源")).toBeTruthy();
+  expect(table.getByText("临时，未发布")).toBeTruthy();
+  expect(table.getByText("synthetic-retained-week")).toBeTruthy();
+  expect(table.getByText("2026-05-13T09:25:00.123456789Z")).toBeTruthy();
+  expect(table.getByText("未收周")).toBeTruthy();
+  expect(table.getByText("已收周")).toBeTruthy();
+});
+
+it("keeps out-of-scope weeks and cross-sections local and clears consent when the dates change", async () => {
+  fixedRecentWeek();
+  const urls: URL[] = [];
+  setup(fixture(urls));
+  change("周期", "1w");
+  change("开始日期", "2026-04-12");
+  change("结束日期", "2026-05-13");
+  await select();
+  expect(sourceOptIn().disabled).toBe(true);
+  change("开始日期", "2026-04-13");
+  expect(sourceOptIn().disabled).toBe(false);
+  fireEvent.click(sourceOptIn());
+  change("结束日期", "2026-05-12");
+  expect(sourceOptIn().checked).toBe(false);
+  change("查询方式", "cross");
+  change("交易日", "2026-05-13");
+  expect(sourceOptIn().disabled).toBe(true);
+  await waitFor(() => expect(query().disabled).toBe(false));
+  fireEvent.click(query());
+  await screen.findByRole("table", { name: "ETF K线结果" });
+  expect(urls.filter(isSourceQuery)).toHaveLength(0);
+  expect(urls.at(-1)?.searchParams.get("local_only")).toBe("true");
+});
+
+it("locks a route time or user historical query to the local reader", async () => {
+  fixedRecentWeek();
+  const urls: URL[] = [];
+  setup(
+    fixture(urls),
+    new URLSearchParams({ as_of: pub.as_of, version: "synthetic-week-a" }),
+  );
+  change("周期", "1w");
+  change("开始日期", "2026-05-04");
+  change("结束日期", "2026-05-13");
+  await select();
+  expect(sourceOptIn().disabled).toBe(true);
+  fireEvent.click(query());
+  await screen.findByRole("table", { name: "ETF K线结果" });
+  expect(urls.filter(isSourceQuery)).toHaveLength(0);
+  expect(urls.at(-1)?.searchParams.get("as_of")).toBe(pub.as_of);
+});
+
+it("renders authoritative pending and unassembled local fallback without inventing a temporary row", async () => {
+  fixedRecentWeek();
+  const urls: URL[] = [];
+  let asLocal = false;
+  setup(
+    fixture(urls, (url) =>
+      isSourceQuery(url)
+        ? Response.json({
+            ...weeklyResult(),
+            rows: [],
+            total: 0,
+            provider_requests: asLocal ? 0 : 1,
+            local_only: asLocal,
+            ...(asLocal
+              ? {}
+              : {
+                  readthrough: {
+                    state: "NO_QUOTE",
+                    attempted: true,
+                    filled_weeks: [],
+                    requested_weeks: ["2026-05-11"],
+                  },
+                }),
+          })
+        : undefined,
+    ),
+  );
+  change("周期", "1w");
+  change("开始日期", "2026-05-11");
+  change("结束日期", "2026-05-13");
+  await select();
+  fireEvent.click(sourceOptIn());
+  fireEvent.click(query());
+  expect(await screen.findByText(/本次未取得可用周线，缺口待补/)).toBeTruthy();
+  expect(screen.queryByRole("table", { name: "ETF K线结果" })).toBeNull();
+  await waitFor(() => expect(query().disabled).toBe(false));
+  asLocal = true;
+  fireEvent.click(query());
+  expect(await screen.findByText(/本次按本地返回/)).toBeTruthy();
+  expect(screen.queryByRole("table", { name: "ETF K线结果" })).toBeNull();
 });

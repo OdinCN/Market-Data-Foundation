@@ -176,6 +176,25 @@ class PostgresEtfKlineStore(PostgresFundStore):
         )[0]
         return dict(result, version=selected)
 
+    def weekly_readthrough_context(
+        self, cutoff, catalog, market, instrument, start, end
+    ):
+        members = self.fetch(
+            """SELECT 1 FROM {s}.members_at(%s,%s)
+                WHERE market=%s AND instrument=%s
+                  AND category='ETF' AND fund_type='ETF' LIMIT 1""",
+            (cutoff, catalog, market, instrument),
+        )
+        if not members:
+            return None
+        return {
+            row["day"]: row["is_open"]
+            for row in self.fetch(
+                "SELECT day,is_open FROM mdf_calendar.days_at(%s,%s,%s)",
+                (start, end, cutoff),
+            )
+        }
+
     def schedule(self, start, end, cutoff, period):
         if period == "1w":
             start -= timedelta(days=start.weekday())

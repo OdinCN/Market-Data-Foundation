@@ -18,9 +18,8 @@ Host 继续管理连接与权限；`etf_kline_session(..., connector=...)` 支�
 没有按名称猜测视图输出、迁移、重建投影或授权操作；缺函数、缺权限、超时明确为 503。
 没有可用日历发布时保留未知日数，不猜星期或套用当前日历。
 
-本切片始终零上游，`local_only=false/0` 的兼容输入也不会补源。
-普通现役回源、采集与策略需要各自的运行时和准入；此候选不替代这些能力。
-不登记采集或周期任务，不伪造执行记录，目录声明这些能力不可用。
+默认查询只读本地。服务单独装配 ETF 周线来源时，可在同一接口显式补缺。
+ETF 行情入口提供查询和接口说明，采集及周期任务继续使用各自的能力合同。
 
 ## 接口与分页
 
@@ -50,6 +49,23 @@ Host 继续管理连接与权限；`etf_kline_session(..., connector=...)` 支�
 应用只接收请求页，页面没有二次分页。SQL 语句设 15 秒上限。
 周发布身份探测可能在数据库内扫描所选发布；未对实库规模或延迟作资格声明。
 
+## 近期周线显式补缺
+
+沿用 `period=1w` 的主接口和周线兼容入口。查询需指定已在同一截止的基金名录验证的
+沪深 ETF、起止日期或 `day`，并传 `local_only=false`。服务按北京时间接受自当前周周一起
+向前四周至当天之间的区间。首查 `offset=0`，每页能容纳整个周范围。
+日线、横截面、续页、显式 `as_of`、`version` 或 `catalog_version` 均继续只读本地。
+
+服务在只读事务内核实留存、标的和交易日历，事务结束后才可读取已绑定的原生周线来源。
+本地同周已有行时直接使用，包括已有未收周。取得的临时行带 `storage=temporary`，保留原始
+源接收时间、来源交易日和收周状态，`available_at`、`version` 与 `publication_id` 为空。
+响应的顶层发布身份继续指本地发布。上游请求数和补取结果随本次响应返回。
+
+用 `scripts/build_tdx_driver.py --etf-weekly` 离线构建单独的 ETF 周线驱动，使用已钉定
+的 injoyai/tdx v1.0.0 派生版本。服务同时指定 `--tdx-etf-kline-public-schema`、
+`--tdx-etf-weekly-driver`、`--tdx-etf-weekly-driver-sha256` 和既有 `--tdx-endpoint` 才
+启用此来源。端点使用已批准的 IP 地址和端口。接口帮助的 `readthrough_enabled` 显示装配状态。
+
 ## 结果与缺口
 
 原生 OHLC、量、额原样保留。只有关系返回的三个单位分别为
@@ -70,7 +86,7 @@ Host 继续管理连接与权限；`etf_kline_session(..., connector=...)` 支�
 
 ## 验证
 
-确定性回归为 `tests/test_etf_kline.py`、`web/src/TdxLocalEtfKline.test.tsx`，
+确定性回归见 `tests/test_etf_kline.py`、`tests/test_etf_weekly_readthrough.py` 与 ETF 工作台测试，
 覆盖实际目录入口、市场身份、精确截止、日／周切换、分页、错误恢复、取消与 API 说明。
 既有基金名录和指数查询组件同时回归。
 

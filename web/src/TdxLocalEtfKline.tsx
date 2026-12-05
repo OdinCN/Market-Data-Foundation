@@ -14,6 +14,7 @@ import {
 import {
   beijingInputToIso,
   beijingInstantKey,
+  beijingToday,
   formatBeijingTime,
   toBeijingIso,
 } from "./beijingTime";
@@ -60,15 +61,23 @@ type Bar = Member & {
   native_price_unit?: string | null;
   native_volume_unit?: string | null;
   native_amount_unit?: string | null;
-  version: string;
-  available_at: string;
-  snapshot_available_at?: string;
+  storage?: "temporary" | "local" | "published";
+  version: string | null;
+  available_at: string | null;
+  snapshot_available_at?: string | null;
   source_event_time?: string;
   week_start?: string;
   week_end?: string;
   source_trading_day?: string;
-  received_at_raw?: string;
-  is_final?: boolean;
+  received_at?: string | null;
+  received_at_raw?: string | null;
+  is_final?: boolean | null;
+};
+type Readthrough = {
+  state: string;
+  attempted?: boolean;
+  requested_weeks?: string[];
+  filled_weeks?: string[];
 };
 type Result = Pins & {
   rows: Bar[];
@@ -78,6 +87,8 @@ type Result = Pins & {
   next_offset: number | null;
   provider_requests: number;
   local_only: boolean;
+  readthrough?: Readthrough;
+  provider_requests_complete?: boolean;
   calendar: {
     open_sessions: number;
     unknown_days: number;
@@ -109,6 +120,52 @@ function validDate(value: string) {
     !!beijingInputToIso(value + "T00:00:00")
   );
 }
+function recentWeekRange(start: string, end: string) {
+  if (!validDate(start) || !validDate(end) || start > end) return false;
+  const today = beijingToday();
+  const date = new Date(today + "T00:00:00Z");
+  date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7) - 28);
+  return start >= date.toISOString().slice(0, 10) && end <= today;
+}
+
+function sourceStatus(receipt: Readthrough) {
+  switch (receipt.state) {
+    case "FILLED":
+    case "PARTIAL": {
+      const filled =
+        Array.isArray(receipt.filled_weeks) &&
+        receipt.filled_weeks.every((day) => typeof day === "string")
+          ? receipt.filled_weeks.length
+          : null;
+      const requested =
+        Array.isArray(receipt.requested_weeks) &&
+        receipt.requested_weeks.every((day) => typeof day === "string")
+          ? receipt.requested_weeks.length
+          : null;
+      return typeof filled === "number" && typeof requested === "number"
+        ? "临时补取 " +
+            filled +
+            " / " +
+            requested +
+            " 周" +
+            (filled < requested ? "，部分缺口待补" : "")
+        : receipt.state === "PARTIAL"
+          ? "部分临时补取可用，缺口待补"
+          : "本次返回临时回源观测";
+    }
+    case "NO_QUOTE":
+      return "本次未取得可用周线，缺口待补";
+    case "SOURCE_FAILED":
+      return "临时回源失败，缺口待补";
+    case "CAPACITY":
+      return "临时回源容量受限，缺口待补";
+    case "NOT_NEEDED":
+      return "本地已有符合条件的周线";
+    default:
+      return "回源回执已返回";
+  }
+}
+
 function Query({ transport, generation, route, navigate }: FamilyProps) {
   const routeCutoff = route.fields.get("as_of") ?? "";
   const [period, setPeriod] = useState<Period>("1d");
@@ -136,6 +193,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState("table");
+  const [sourceScope, setSourceScope] = useState("");
   const active = useRef<AbortController | null>(null);
   const picking = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -151,9 +209,26 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
     mode === "range"
       ? picker?.rows.find((row) => identity(row) === selected)
       : undefined;
+  const eligibleSourceScope =
+    period === "1w" &&
+    member &&
+    !history &&
+    !routeCutoff &&
+    !routeVersion &&
+    !route.fields.get("version") &&
+    recentWeekRange(start, end)
+      ? [identity(member), start, end].join("/")
+      : "";
+  const sourceEnabled =
+    !!eligibleSourceScope && sourceScope === eligibleSourceScope;
+
+  useEffect(() => {
+    if (sourceScope && sourceScope !== eligibleSourceScope) setSourceScope("");
+  }, [eligibleSourceScope, sourceScope]);
+
   const params = new URLSearchParams({
     period,
-    local_only: "true",
+    local_only: sourceEnabled ? "false" : "true",
     order,
     limit: "50",
     offset: "0",
@@ -163,7 +238,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   if (member && picker) {
     params.set("market", String(member.market));
     params.set("instrument", member.instrument);
-    pin(params, picker);
+    if (!sourceEnabled) pin(params, picker);
   }
   if (mode === "range") {
     params.set("start", start);
@@ -253,7 +328,11 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
     active.current = controller;
     const fields = new URLSearchParams(params);
     fields.set("offset", String(offset));
-    if (page && result) pin(fields, result);
+    if (page && result) {
+      fields.set("local_only", "true");
+      pin(fields, result);
+    }
+    const sourceRequested = fields.get("local_only") === "false";
     const url = prefix + "/query?" + fields;
     if (!page) {
       setResult(null);
@@ -278,8 +357,23 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
         data.period !== period ||
         data.offset !== offset ||
         !Array.isArray(data.rows) ||
-        data.provider_requests !== 0 ||
-        data.local_only !== true ||
+        !Number.isSafeInteger(data.provider_requests) ||
+        data.provider_requests < 0 ||
+        (!sourceRequested &&
+          (data.provider_requests !== 0 || data.local_only !== true)) ||
+        (sourceRequested &&
+          (data.provider_requests !== 0 || data.local_only !== true) &&
+          typeof data.readthrough?.state !== "string") ||
+        data.rows.some(
+          (row) =>
+            row.storage === "temporary" &&
+            (!sourceRequested ||
+              data.provider_requests === 0 ||
+              row.version != null ||
+              row.available_at != null ||
+              row.snapshot_available_at != null ||
+              !(row.received_at_raw || row.received_at)),
+        ) ||
         (member && data.rows.some((row) => identity(row) !== identity(member)))
       )
         throw Error("tdx_etf_kline_scope_mismatch");
@@ -293,10 +387,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   }
   return (
     <>
-      <p>
-        只读本地发布，来源请求为
-        0。无留存或缺口不触发补取；普通现役回源和采集由独立能力提供。
-      </p>
+      <p>默认读取本地发布。近期单标周线范围可请求临时补取。</p>
       <button
         onClick={() =>
           navigate("assets", {
@@ -433,7 +524,27 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
           />
         )}
         {period === "1w" && (
-          <p>周内日期映射相同原生周；保留未收周，不从日线重算。</p>
+          <>
+            <p>周内日期映射相同原生周；保留未收周，不从日线重算。</p>
+            <label className="cpi-history-toggle">
+              <input
+                type="checkbox"
+                checked={sourceEnabled}
+                disabled={!eligibleSourceScope || busy}
+                onChange={(event) =>
+                  setSourceScope(
+                    event.target.checked ? eligibleSourceScope : "",
+                  )
+                }
+              />
+              <span>允许近期周线临时回源</span>
+            </label>
+            <p className="small">
+              {eligibleSourceScope
+                ? "临时观测仅用于本次查询，取数以服务端回执为准。"
+                : "选择最近五个自然周内的单标区间可启用。历史、指定版本和横截面读取本地。"}
+            </p>
+          </>
         )}
         <button type="submit" className="primary" disabled={!ready || busy}>
           查询数据
@@ -442,7 +553,13 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
       {(ready || requested) && (
         <RequestPreview request={{ method: "GET", path: requested || draft }} />
       )}
-      {busy && <p role="status">正在读取本地 ETF K线…</p>}
+      {busy && (
+        <p role="status">
+          {sourceEnabled
+            ? "正在查询 ETF 周线，允许临时补取…"
+            : "正在读取本地 ETF K线…"}
+        </p>
+      )}
       {error && <p role="alert">{error}</p>}
       {(result || exchange) && (
         <QueryResultTabs label={title} value={view} onChange={setView} />
@@ -453,16 +570,29 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
       {result && view === "table" && (
         <>
           <p role="status">
-            {result.rows.length
-              ? "本地留存观测；范围完整性未核实"
-              : "本地缺口：没有符合条件的已发布行情"}{" "}
-            · 来源请求 {result.provider_requests}
+            {result.readthrough
+              ? sourceStatus(result.readthrough)
+              : sourceEnabled
+                ? "本次按本地返回"
+                : result.rows.length
+                  ? "本地留存观测；范围完整性未核实"
+                  : "本地缺口：没有符合条件的已发布行情"}{" "}
+            · 来源请求{" "}
+            {result.provider_requests_complete === false
+              ? result.provider_requests > 0
+                ? "至少 " + result.provider_requests + "（计数未完整核实）"
+                : "计数未完整核实"
+              : result.provider_requests}
           </p>
           <p>
-            截止 {formatBeijingTime(result.as_of)} · 名录版本{" "}
+            {result.local_only ? "截止" : "本地截止"}{" "}
+            {formatBeijingTime(result.as_of)} · 名录版本{" "}
             <code>{result.catalog_version}</code> ·{" "}
-            {period === "1w" ? "周发布版本" : "限定发布版本"}{" "}
-            <code>{result.version ?? "跨发布，见逐行版本"}</code>
+            {period === "1w" ? "本地周发布版本" : "限定发布版本"}{" "}
+            <code>
+              {result.version ??
+                (period === "1w" ? "未发布" : "跨发布，见逐行版本")}
+            </code>
           </p>
           {result.calendar && (
             <p>
@@ -472,15 +602,17 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
               {(result.calendar.closure_reasons ?? []).join("、") || "无"}
             </p>
           )}
-          <QueryPagination
-            label={title}
-            offset={result.offset}
-            total={result.total}
-            pageSize={result.limit}
-            nextOffset={result.next_offset}
-            pending={busy}
-            onPage={(offset) => void read(offset, true)}
-          />
+          {result.local_only && (
+            <QueryPagination
+              label={title}
+              offset={result.offset}
+              total={result.total}
+              pageSize={result.limit}
+              nextOffset={result.next_offset}
+              pending={busy}
+              onPage={(offset) => void read(offset, true)}
+            />
+          )}
           {!!result.rows.length && (
             <CompactTable
               label="ETF K线结果"
@@ -488,7 +620,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
                 "市场＋代码",
                 "名称（同截止）",
                 ...(period === "1w"
-                  ? ["周开始", "周结束", "来源日期", "周状态"]
+                  ? ["周开始", "周结束", "来源日期", "周状态", "数据来源"]
                   : ["交易日"]),
                 "开盘（元）",
                 "最高（元）",
@@ -509,7 +641,12 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
                       row.week_start ?? "—",
                       row.week_end ?? "—",
                       row.source_trading_day ?? "—",
-                      row.is_final ? "已收周" : "未收周",
+                      row.is_final === true
+                        ? "已收周"
+                        : row.is_final === false
+                          ? "未收周"
+                          : "待核实",
+                      row.storage === "temporary" ? "临时回源" : "本地留存",
                     ]
                   : [row.trading_day]),
                 ...["open", "high", "low", "close"].map(
@@ -518,12 +655,15 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
                 row.volume_lots ?? "未核实",
                 row.amount_yuan ?? "未核实",
                 row.economic_units,
-                <code>{row.version}</code>,
+                <code>
+                  {row.version ??
+                    (row.storage === "temporary" ? "临时，未发布" : "未记录")}
+                </code>,
                 formatBeijingTime(row.available_at),
                 ...(period === "1w"
                   ? [
                       formatBeijingTime(row.snapshot_available_at),
-                      row.received_at_raw ?? "未提供",
+                      row.received_at_raw ?? formatBeijingTime(row.received_at),
                     ]
                   : [row.source_event_time ?? "未提供"]),
               ])}
@@ -540,6 +680,7 @@ function Help({ transport, generation }: FamilyProps) {
       requestCpiJson<{
         query_parameters: Record<string, string>;
         boundaries: string[];
+        readthrough_enabled?: boolean;
       }>(transport, prefix + "/help", { signal }, 60000),
     [transport, generation],
     true,
@@ -558,6 +699,13 @@ function Help({ transport, generation }: FamilyProps) {
       )}
       {help.data && (
         <>
+          {typeof help.data.readthrough_enabled === "boolean" && (
+            <p>
+              {help.data.readthrough_enabled
+                ? "本服务已装配 ETF 周线临时回源。"
+                : "本服务当前提供 ETF 周线本地查询。"}
+            </p>
+          )}
           <CompactTable
             label="ETF K线查询参数"
             headers={["参数", "说明"]}
