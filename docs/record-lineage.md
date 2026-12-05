@@ -21,6 +21,36 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 默认选择截止时点可用的版本。`--revision` 可固定一个已发布修订。省略 `--verify-originals` 可只检查记录和原件定位。输出包含采集批次、观测时间、发布可用时间、原件摘要和核验结果。退出码 `0` 表示找到记录且通过所请求的核验，`1` 表示截止时点无记录，`2` 表示参数错误，`3` 表示记录已找到但原件核验未全部通过。
 
+### 普通 TDX 板块目录
+
+```bash
+uv run --frozen python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_CUTOFF" --verify-originals \
+  --archive-root "$MDF_BOARD_ARCHIVE_ROOT" \
+  board-record directory "$MDF_BOARD_CODE" --revision "$MDF_BOARD_VERSION"
+```
+
+仅接普通板块目录，包括现有行业、概念、风格、地区分类；统计指数、板块日 K、周 K 使用各自独立读口，本命令不注册这些溯源入口。`CODE` 接受六位原代码、`sh` 路由、完整 `tdx:board:sh:CODE` 或既有普通板块业务标识。裸码多项时须用 `--sector-id` 指定准确业务标识，不按名称选行，也不把统计项作为普通板块。现有目录分类、层级、成员视图和数据库关系均保持原样。
+
+程序从现有 `mdf_sector.members_at(timestamptz,text,date,text)` 的唯一 `board_release_at` backing 解析 schema，并直接复用公版 `BoardCatalogReader.release()`。默认读取截止点可见版；`--revision` 固定当时可见的历史版。首次可见时间及撤回、恢复均沿用公版函数，恢复后仍返回原首次可见时间。仅固定版本的明确 `sector_snapshot_not_visible` 映射为查无；其他权限、运行及选择异常保留故障类别。已选版本缺行不回退旧版。
+
+先独立读取当版 `board_item` 业务行，再在同一可重复读只读事务的保存点内，以相同版本和准确板块身份补读目录证据、节点、成员视图、有效发布决定和 `board_original`。`directory_row` 保留发布事实，`publication_details` 表示有效发布或恢复决定；`snapshot_summary` 的规范化内容摘要不充当原件摘要。补证权限不足或元数据矛盾仍返回业务事实与 `evidence_gaps`；SQL 诊断只含异常类别和 SQLSTATE。
+
+省略 `--verify-originals` 时只查定位和持久元数据，不打开或探测归档。核验时仅按该版持久 locator 读取显式允许根内的普通文件，复用公共路径、文件模式及有界读取检查；不扫描目录、不调用上游、不解包落盘。当前支持当版 live sector-list 留存的 `0/capture.jsonl` 和 `zhb.zip`，版本、作业目录、原件位置及持久 SHA 必须一致，漂移路径和其他格式列为明确缺口。
+
+两种原件分别陈述证明字段：
+
+| 原件角色 | 核验与定位 |
+| --- | --- |
+| `tdx_directory_response` | 有界 JSONL 抓包内按唯一原代码选行，核对 GetCode 的 SH 市场、原生路由、Name、原请求/响应帧及 29 字节业务原行；返回实际行号、包含换行的半开文件范围、JSON 字节范围、Code/Name JSON Pointer、业务行位置和原帧范围。完整纳秒接收串保留，逐项核对全精度时序及 PostgreSQL 微秒投影，批次接收时间不以截断值代替。归档下载的协议字节和投影另与持久 ZIP 摘要绑定。 |
+| `tdx_classification_archive` | 只读取准确的 `tdxzs3.cfg`，行业另读 `incon.dat`；逐行核对唯一代码、名称、配置行、原始类型/子类/标志、分类体系、节点、层级和父节点，返回成员摘要、实际行号及成员内字节范围。目录的成员视图仍作为发布事实呈现，不声称仅凭这两个成员重放了全部原生分类视图。 |
+
+每个非连接回执还须与当版 `provenance.requests` 一一绑定：规范化回执 SHA、操作、市场、路由参数以及完整请求/接收时间串都须相同。输出保留持久请求序号，区分规范化回执摘要与实际 JSONL 行摘要；即使原始纳秒串变化后仍舍入到同一 PostgreSQL 微秒，也不能认领旧回执。
+
+抓包上限 32 MiB、512 条工作项；ZIP 上限 2 MiB、256 个成员；每个必要成员上限 2 MiB、32768 行，每行上限 4096 字节。拒绝重复成员、越界或漂移路径、特殊文件成员、加密、未支持的压缩方式及超预算内容。ZIP 中其他成员不解压读取。整文件 SHA 正确但原行、身份、市场、时钟或分类不符仍不能标记 `matched`/`verified`。原件缺失、根未许可、格式不支持或证据矛盾均保留业务事实，请求核验时退出 `3`。
+
+合成回归不接实库或上游；真实发布与留存物料验收由 MDF-DEV 控制端另行执行。本改动不变更服务装配、schema 或授权。
+
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
 
 ## 沪深场内基金目录单行

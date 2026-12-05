@@ -13,6 +13,7 @@ from market_data_foundation.historical import (
     lineage_index_directory,
     lineage_macro_agencies,
     lineage_macro_releases,
+    lineage_market_board,
     lineage_market_fund,
     lineage_market_index,
 )
@@ -135,6 +136,7 @@ def parser():
     lineage_market_fund.register_routes(routes, day_type=calendar_query_day)
     lineage_index_directory.register_routes(routes)
     lineage_fund_directory.register_routes(routes)
+    lineage_market_board.register_routes(routes)
     return root
 
 
@@ -272,6 +274,7 @@ def main(argv=None):
                 "fund-bars",
                 "index-directory",
                 "fund-directory",
+                "board-record",
             ):
                 cli.error(str(error))
             raise
