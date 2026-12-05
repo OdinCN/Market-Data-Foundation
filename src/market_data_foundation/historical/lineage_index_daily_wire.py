@@ -1,4 +1,4 @@
-"""Offline Type9 index decoding, using the public daily integer primitives."""
+"""Offline index frames, sharing integer/float32 decoding across explicit periods."""
 
 import math
 import struct
@@ -50,8 +50,12 @@ def quote_pair(sent, received):
     return request, response, body
 
 
-def decode_capture(capture, route):
+def decode_capture(capture, route, *, expected_period=9):
     """Validate both retained envelope variants; never construct a source."""
+    require(
+        type(expected_period) is int and expected_period in {9, 5},
+        "index_capture_expected_period",
+    )
     channel, market, category, code = route
     operation = "GetIndex" if channel == "standard" else "ExBars"
     modern = "request" in capture
@@ -64,7 +68,7 @@ def decode_capture(capture, route):
         and request["market"] == market
         and request["code"] == (code if modern else ("sz", "sh", "bj")[market] + code)
         and type(request["period"]) is int
-        and request["period"] == 9
+        and request["period"] == expected_period
         and type(request["start"]) is int
         and 0 <= request["start"] < (2**16 if channel == "standard" else 2**32)
         and type(request["count"]) is int
@@ -89,13 +93,15 @@ def decode_capture(capture, route):
     )
     query, response, body = quote_pair(sent, raw)
     if channel == "standard":
-        # GetIndex shares Type9 request/price/quantity encoding with GetKline.
+        # GetIndex shares request/price/quantity encoding with GetKline.
         # Its tail adds breadth counts and scales SDK volume by 100.
         normalized = dict(
             capture,
             request=dict(request, operation=operation, code=code),
         )
-        decoded = decode_daily_receipt(normalized, index=True)
+        decoded = decode_daily_receipt(
+            normalized, index=True, expected_period=expected_period
+        )
         rows = [item["value"] for item in decoded]
         widths = [4 + sum(len(d) // 2 for d in v["deltas"]) + 12 for v in decoded]
         starts, position = [], 2
@@ -105,7 +111,9 @@ def decode_capture(capture, route):
     else:
         require(modern and category is not None, "index_exhq_envelope")
         payload = bytes([market]) + code.encode("ascii").ljust(9, b"\0")
-        payload += struct.pack("<HHIH", 9, 1, request["start"], request["count"])
+        payload += struct.pack(
+            "<HHIH", expected_period, 1, request["start"], request["count"]
+        )
         require(
             len(query) == 32 and query[10:12] == b"\xff\x23" and query[12:] == payload,
             "index_exhq_request_wire",

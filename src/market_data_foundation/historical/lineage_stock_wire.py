@@ -18,14 +18,17 @@ _MAX_COUNT = 800
 _MAX_ROW_BYTES = 4 + len(_PRICES) * 5 + 8  # Date, price deltas, volume and amount.
 
 
-def _quote_body(capture, request, *, index=False):
+def _quote_body(capture, request, *, index=False, expected_period=9):
     sent = frames(b64decode(capture["request_wire"], validate=True))
     responses = frames(b64decode(capture["response_wire"], validate=True), True)
     require(len(sent) == 1, "tdx_daily_wire_single_request")
     expected = request_wire(SimpleNamespace(**request), 0)
+    # Native index weeks use the same request with only the period word changed.
+    if expected_period == 5:
+        expected = expected[:20] + struct.pack("<H", expected_period) + expected[22:]
     query = sent[0]
     # Request IDs belong to the original session. Compare the other bytes
-    # against the existing encoder, including market, code, Type9 and range.
+    # against the existing encoder, including market, code, period and range.
     require(
         query[:1] + query[5:] == expected[:1] + expected[5:],
         "tdx_wire_request_drift",
@@ -95,8 +98,16 @@ def _quantity(bits, scale):
     )
 
 
-def decode_daily_receipt(capture, *, index=False):
+def decode_daily_receipt(capture, *, index=False, expected_period=9):
+    """Keep Type9 by default; index callers may explicitly request Type5."""
     request = capture["request"]
+    require(
+        type(expected_period) is int
+        and (expected_period == 9 or index and expected_period == 5)
+        and type(request.get("period", 9)) is int
+        and request.get("period", 9) == expected_period,
+        "tdx_daily_wire_period",
+    )
     require(
         request["operation"] == ("GetIndex" if index else "GetKline")
         and type(request["market"]) is int
@@ -112,7 +123,7 @@ def decode_daily_receipt(capture, *, index=False):
         receipt_time(capture["requested_at"]) <= receipt_time(capture["received_at"]),
         "tdx_daily_wire_receipt_time",
     )
-    body = _quote_body(capture, request, index=index)
+    body = _quote_body(capture, request, index=index, expected_period=expected_period)
     count = struct.unpack_from("<H", body)[0]
     projection = capture["source_projection"]
     projected_rows = projection["List"] or []

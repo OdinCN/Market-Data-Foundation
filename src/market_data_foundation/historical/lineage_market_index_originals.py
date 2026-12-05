@@ -1,16 +1,16 @@
-"""Bind retained index day originals to one published row, entirely offline."""
+"""Bind retained native index originals to one published row, entirely offline."""
 
 import json
 import re
 import struct
 import zlib
 from base64 import b64decode, b64encode
-from datetime import datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
 from market_data_foundation.canonical.model import ContractError, digest, require
-from market_data_foundation.historical.index_kline import SHANGHAI, SID
+from market_data_foundation.historical.index_kline import SHANGHAI, SID, monday
 from market_data_foundation.historical.lineage_index_daily_wire import (
     EXHQ_UNITS,
     FIELDS,
@@ -86,7 +86,21 @@ def _bind(row, decoded, route, event):
         )
     # Index ingestion uses Python fromisoformat (microsecond truncation), not
     # the rounding performed by PostgreSQL text casts. Keep the raw clock too.
-    require(row["source_date"] == row["slot"], "index_original_daily_slot")
+    if row["period"] == "1w":
+        slots = [monday(day) for day in decoded["days"]]
+        require(len(set(slots)) == len(slots), "index_original_duplicate_week_slot")
+        require(monday(row["source_date"]) == row["slot"], "index_original_week_slot")
+        end = row["week_end"]
+        require(
+            end is None
+            or type(end) is date
+            and monday(end) == row["slot"]
+            and row["source_date"] <= end,
+            "index_original_week_end",
+        )
+    else:
+        require(row["source_date"] == row["slot"], "index_original_daily_slot")
+        end = row["source_date"]
     candidates = [
         i for i, day in enumerate(decoded["days"]) if day == row["source_date"]
     ]
@@ -106,8 +120,14 @@ def _bind(row, decoded, route, event):
             actual /= 1000
         require(row[field] == actual, "index_original_values")
     if row["is_complete"] is not None:
-        closed = datetime.combine(row["slot"], time(15, 5), SHANGHAI)
-        require(row["is_complete"] == (closed <= received), "index_original_completion")
+        require(end is not None, "index_original_completion_calendar_missing")
+        closed = datetime.combine(end, time(15, 5), SHANGHAI)
+        require(
+            type(row["is_complete"]) is bool
+            and row["is_complete"]
+            == (row["source_date"] == end and closed <= received),
+            "index_original_completion",
+        )
     if row["source_version"].startswith("read-through:"):
         request = decoded["request"]
         require(
@@ -129,7 +149,10 @@ def _encoded(value):
 
 
 def _capture(row, capture, route, file_sha, event):
-    decoded = decode_capture(capture, route)
+    require(row["period"] in {"1d", "1w"}, "index_original_period")
+    decoded = decode_capture(
+        capture, route, expected_period=5 if row["period"] == "1w" else 9
+    )
     bases = dict(
         response_wire=decoded["response_sha256"],
         encoded_capture=digest(_encoded(capture)),
@@ -148,6 +171,7 @@ def _capture(row, capture, route, file_sha, event):
         )
     }
     selector.update(
+        period=row["period"],
         native_row_index=index,
         source_date=row["source_date"],
         decoded_body_byte_range=decoded["row_byte_ranges"][index],
@@ -215,17 +239,17 @@ def _stream_capture(row, route, raw, stdout, origin):
         period, flag, request_start, count = struct.unpack_from("<HHHH", query, offset)
     else:
         period, flag, request_start, count = struct.unpack_from("<HHIH", query, offset)
-    require(period == 9 and flag == 1, "index_stream_daily_period")
+    expected = 5 if row["period"] == "1w" else 9
+    require(period == expected and flag == 1, "index_stream_period")
     operation = "GetIndex" if channel == "standard" else "ExBars"
+    label = operation + ("Week" if expected == 5 else "Day")
     projections = [json.loads(line) for line in stdout.splitlines() if line.strip()]
     projections = [
-        p
-        for p in projections
-        if p["operation"] == operation + "Day" and not p.get("error")
+        p for p in projections if p["operation"] == label and not p.get("error")
     ]
     require(len(projections) == 1, "index_stream_projection_unique")
     projection = projections[0]
-    locations = {}
+    locations = dict(projection_operation=label)
     selected_chunks = {}
     for direction, parts, selected in (
         ("request", requests, query),
@@ -255,7 +279,7 @@ def _stream_capture(row, route, raw, stdout, origin):
             operation=operation,
             market=market,
             code=code,
-            period=9,
+            period=expected,
             start=request_start,
             count=count,
         ),
@@ -296,7 +320,12 @@ def _inspect(row, path, fragment, roots, route, event):
             for p, content in ((stdout_path, stdout), (origin_path, origin_raw)):
                 companions.append(
                     dict(
-                        _original(p, digest(content)),
+                        _original(
+                            p,
+                            digest(content),
+                            period=row["period"],
+                            projection_operation=locations["projection_operation"],
+                        ),
                         role="capture_support",
                         record_binding="matched",
                     )
