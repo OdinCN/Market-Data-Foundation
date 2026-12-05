@@ -100,6 +100,14 @@ def parser():
     correction.add_argument(
         "--revision", help="pin a visible new batch by ID or source/ID"
     )
+    bars = routes.add_parser("stock-bars", help="A-share native daily bar")
+    bars.add_argument("exchange", type=str.upper, choices=("SH", "SZ", "BJ"))
+    bars.add_argument("code", type=security_code)
+    bars.add_argument("day", type=trading_day)
+    bars.add_argument("--period", choices=("1d",), default="1d")
+    bars.add_argument(
+        "--revision", help="pin a published value batch by ID or source/ID"
+    )
     roster = routes.add_parser("stock-roster", help="A-share roster and lifecycle")
     roster.add_argument("exchange", type=str.upper, choices=("SH", "SZ", "BJ"))
     roster.add_argument("code", type=security_code)
@@ -171,6 +179,20 @@ def lookup(conn, args):
             **context,
         )
 
+    if args.asset == "stock-bars":
+        from market_data_foundation.historical.lineage_stock_daily import (
+            lookup_stock_daily,
+        )
+
+        return lookup_stock_daily(
+            conn,
+            exchange=args.exchange,
+            code=args.code,
+            day=args.day,
+            archive_roots=args.archive_root,
+            **context,
+        )
+
     if args.asset == "stock-roster":
         from market_data_foundation.historical.lineage_roster import lookup_stock_roster
 
@@ -206,13 +228,17 @@ def lookup(conn, args):
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
-    if args.asset == "stock-roster":
+    if args.asset in ("stock-roster", "stock-bars"):
         from market_data_foundation.historical.tdx_p0_jobs import MARKETS
         from market_data_foundation.historical.tdx_p0_roster import a_share
 
         market = next(key for key, name in MARKETS.items() if name == args.exchange)
         if not a_share(market, args.code):
-            cli.error("stock-roster code does not match the selected A-share exchange")
+            cli.error(f"{args.asset} code does not match the selected A-share exchange")
+        if args.asset == "stock-bars" and not date(1990, 1, 1) <= args.day <= date(
+            2100, 12, 31
+        ):
+            cli.error("stock-bars day must be between 1990 and 2100")
     with connect() as conn, conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         fact = lookup(conn, args)
