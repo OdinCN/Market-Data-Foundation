@@ -9,7 +9,7 @@ from psycopg.rows import dict_row
 
 from market_data_foundation.canonical.model import instant, require
 from market_data_foundation.canonical.postgres import PostgresLedger, validate_schema
-from market_data_foundation.historical.index_kline import IndexKline, public_row
+from market_data_foundation.historical.index_kline import IndexKline, monday, public_row
 from market_data_foundation.historical.index_kline_store import VISIBLE, Store
 from market_data_foundation.historical.lineage_market_index_originals import (
     retained_originals,
@@ -26,10 +26,10 @@ def _identity(value):
 
 def register_routes(subparsers, *, day_type):
     route = subparsers.add_parser(
-        "index-bars", help="retained official-index native daily bar"
+        "index-bars", help="retained official-index native daily or weekly bar"
     )
     route.add_argument("official_id", type=_identity)
-    route.add_argument("period", choices=("1d",))
+    route.add_argument("period", choices=("1d", "1w"))
     route.add_argument("day", type=day_type)
     route.add_argument("--revision", help="pin an exact source_version")
     route.add_argument("--release-id", help="pin an exact observation release")
@@ -137,7 +137,7 @@ def lookup(conn, args):
     require(
         _OFFICIAL.fullmatch(args.official_id) is not None, "index_lineage_official_id"
     )
-    require(args.period == "1d", "index_lineage_period")
+    require(args.period in {"1d", "1w"}, "index_lineage_period")
     require(
         type(args.day) is date and date(1990, 1, 1) <= args.day <= date(2100, 12, 31),
         "index_lineage_day",
@@ -146,7 +146,7 @@ def lookup(conn, args):
     store = Store(schema)
     head = PostgresLedger(conn, schema).server_now()
     reader = IndexKline(conn, store, head)
-    state = reader.selection("1d", None, args.as_of, None, None)
+    state = reader.selection(args.period, None, args.as_of, None, None)
     routes = reader.admitted_identity(state.routes, args.official_id, state.snapshot)
     require(
         all(r["official_id"] == args.official_id for r in routes),
@@ -165,13 +165,14 @@ def lookup(conn, args):
         require(routes, "index_lineage_route_not_admitted")
     if not routes:
         return None
+    slot = monday(args.day) if args.period == "1w" else args.day
     params = dict(
         state.read_filters(),
         official_ids=[r["official_id"] for r in routes],
         security_ids=[r["security_id"] for r in routes],
-        period="1d",
-        start=args.day,
-        end=args.day,
+        period=args.period,
+        start=slot,
+        end=slot,
         latest=False,
         source_version=args.revision,
         release_id=args.release_id,
@@ -204,8 +205,10 @@ def lookup(conn, args):
             visible_at=row["available_at"],
         )
     return dict(
-        asset="mdf.market.tdx.index.daily.native",
-        key=dict(official_id=args.official_id, period="1d", slot=row["slot"]),
+        asset="mdf.market.tdx.index."
+        + ("weekly" if args.period == "1w" else "daily")
+        + ".native",
+        key=dict(official_id=args.official_id, period=args.period, slot=row["slot"]),
         business_row=dict(
             public_row(row),
             **{

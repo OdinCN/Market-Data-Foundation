@@ -67,13 +67,16 @@ def delta(value):
     return bytes(parts)
 
 
-def capture(*, extended=False, modern=True, compressed=True, setup=False):
+def capture(
+    *, extended=False, modern=True, compressed=True, setup=False, period=9, days=None
+):
+    days = days if days is not None else (DAY - timedelta(days=1), DAY)
     market, code = (99, "TEST99") if extended else (1, "009999")
     request = dict(
         operation="ExBars" if extended else "GetIndex",
         market=market,
         code=code,
-        period=9,
+        period=period,
         start=17,
         count=32,
     )
@@ -81,15 +84,16 @@ def capture(*, extended=False, modern=True, compressed=True, setup=False):
         payload = (
             bytes([market])
             + code.encode().ljust(9, b"\0")
-            + struct.pack("<HHIH", 9, 1, 17, 32)
+            + struct.pack("<HHIH", period, 1, 17, 32)
         )
         query = b"\x0c" + struct.pack("<IBHHH", 42, 1, 22, 22, 0x23FF) + payload
-        body = bytearray(payload[:18] + struct.pack("<H", 2))
+        body = bytearray(payload[:18] + struct.pack("<H", len(days)))
     else:
         query = request_wire(SimpleNamespace(**request), 40)
-        body = bytearray(struct.pack("<H", 2))
+        query = query[:20] + struct.pack("<H", period) + query[22:]
+        body = bytearray(struct.pack("<H", len(days)))
     projection, last = [], 0
-    for day in (DAY - timedelta(days=1), DAY):
+    for day in days:
         body.extend(struct.pack("<I", int(day.strftime("%Y%m%d"))))
         if extended:
             # 1.100000023841858 is the exact decoded float32, not rounded 1.1.
@@ -150,7 +154,9 @@ def capture(*, extended=False, modern=True, compressed=True, setup=False):
         completed_at=PUBLISHED.isoformat(),
         request_wire=b64encode(query).decode(),
         response_wire=b64encode(response).decode(),
-        source_projection=projection if extended else dict(Count=2, List=projection),
+        source_projection=projection
+        if extended
+        else dict(Count=len(days), List=projection),
     )
     if modern:
         doc["request"] = request
@@ -158,7 +164,7 @@ def capture(*, extended=False, modern=True, compressed=True, setup=False):
         doc.update(
             market=market,
             code="sh" + code,
-            period=9,
+            period=period,
             start=17,
             count=32,
             request_wire_writes=1,
@@ -347,6 +353,7 @@ class Cursor:
                 in zip(params["official_ids"], params["security_ids"])
                 and r["available_at"] <= params["cutoff"]
                 and r["slot"] == params["start"]
+                and r["period"] == params["period"]
                 and (
                     params["source_version"] is None
                     or r["source_version"] == params["source_version"]
@@ -420,7 +427,7 @@ class Cursor:
         return self.results
 
 
-def args_for(root=None, *extra, as_of=PUBLISHED, official_id=ID, day=DAY):
+def args_for(root=None, *extra, as_of=PUBLISHED, official_id=ID, day=DAY, period="1d"):
     argv = ["--as-of", as_of.isoformat(), "--verify-originals"]
     if root is not None:
         argv += ["--archive-root", str(root)]
@@ -429,7 +436,7 @@ def args_for(root=None, *extra, as_of=PUBLISHED, official_id=ID, day=DAY):
         + [
             "index-bars",
             official_id,
-            "1d",
+            period,
             str(day),
             "--tdx-index-roster-schema",
             SCHEMA,
@@ -723,7 +730,7 @@ def test_legacy_identity_and_unsupported_period_or_binding_are_explicit(tmp_path
         cli.lookup(conn, args)
     with pytest.raises(SystemExit):
         cli.parser().parse_args(
-            ["--as-of", PUBLISHED.isoformat(), "index-bars", ID, "1w", str(DAY)]
+            ["--as-of", PUBLISHED.isoformat(), "index-bars", ID, "1m", str(DAY)]
         )
     with pytest.raises(SystemExit):
         cli.parser().parse_args(
@@ -731,9 +738,7 @@ def test_legacy_identity_and_unsupported_period_or_binding_are_explicit(tmp_path
         )
 
 
-@pytest.mark.parametrize("extended", [False, True])
-def test_retained_tcp_stream_and_companions(tmp_path, extended):
-    row, doc, _ = archive(tmp_path, extended=extended, compressed=False)
+def stream_files(tmp_path, row, doc, *, extended=False, label=None):
     wire = tmp_path / "wire.jsonl"
     setup_request = request_wire(None, 0)
     setup_response = (
@@ -764,7 +769,9 @@ def test_retained_tcp_stream_and_companions(tmp_path, extended):
             for direction, clock, chunk in chunks
         )
     )
-    operation = "ExBarsDay" if extended else "GetIndexDay"
+    operation = label or ("ExBars" if extended else "GetIndex") + (
+        "Week" if doc["request"]["period"] == 5 else "Day"
+    )
     (tmp_path / "sdk.stdout").write_text(
         json.dumps(
             dict(operation=operation, at=RAW_CLOCK, result=doc["source_projection"])
@@ -781,6 +788,15 @@ def test_retained_tcp_stream_and_companions(tmp_path, extended):
         )
     )
     row["evidence_ref"] = str(wire) + "#quote-response"
+    return query, response, setup_request, setup_response
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_retained_tcp_stream_and_companions(tmp_path, extended):
+    row, doc, _ = archive(tmp_path, extended=extended, compressed=False)
+    query, response, setup_request, setup_response = stream_files(
+        tmp_path, row, doc, extended=extended
+    )
     report = evidence_report(
         cli.lookup(Connection([row]), args_for(tmp_path)),
         verify=True,
@@ -817,10 +833,20 @@ def test_publication_boundary_for_each_source(tmp_path, extended):
 
 
 @pytest.mark.parametrize(
-    "mismatch", ["identity", "version", "digest", "raw_clock", "ambiguous"]
+    "mismatch", ["identity", "version", "digest", "raw_clock", "ambiguous", "period"]
 )
-def test_immutable_event_cannot_borrow_current_directory_root(tmp_path, mismatch):
-    row, _, path = archive(tmp_path, extended=True)
+@pytest.mark.parametrize("period", ["1d", "1w"])
+def test_immutable_event_cannot_borrow_current_directory_root(
+    tmp_path, mismatch, period
+):
+    row, _, path = archive(
+        tmp_path,
+        extended=True,
+        period=5 if period == "1w" else 9,
+        days=(DAY - timedelta(days=7), DAY),
+    )
+    if period == "1w":
+        row.update(period="1w", week_end=DAY + timedelta(days=4), is_complete=False)
     row["evidence_ref"] = path.name
     conn = Connection([row])
     event = conn.events[0]
@@ -833,9 +859,11 @@ def test_immutable_event_cannot_borrow_current_directory_root(tmp_path, mismatch
         event["evidence_sha256"] = "0" * 64
     elif mismatch == "raw_clock":
         event["observation"]["observed_at"] = RAW_CLOCK.replace("789", "788")
+    elif mismatch == "period":
+        event["period"] = "1d" if period == "1w" else "1w"
     else:
         conn.events.append(dict(event, event_id="second-event"))
-    fact = cli.lookup(conn, args_for(tmp_path))
+    fact = cli.lookup(conn, args_for(tmp_path, period=period))
     public = index_kline.public_row(row)
     assert {key: fact["business_row"][key] for key in public} == public
     for key in ("period", "slot", "source_date", "week_end", "is_complete"):
