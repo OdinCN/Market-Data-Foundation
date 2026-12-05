@@ -976,7 +976,7 @@ def test_unique_product_binding_and_no_new_protocol_routes(tmp_path):
         conn.bindings = [dict(prosrc=prosrc)]
         with pytest.raises(ContractError, match="public_binding_required"):
             lookup(conn, tmp_path)
-    for family in ("daily", "weekly", "statistics"):
+    for family in ("weekly", "statistics"):
         with pytest.raises(SystemExit):
             cli.parser().parse_args(
                 ["--as-of", AVAILABLE.isoformat(), "board-record", family, CODE]

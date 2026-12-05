@@ -77,7 +77,7 @@ def _code(value):
     return _identity(value)
 
 
-def register_routes(subparsers):
+def register_routes(subparsers, *, day_type):
     route = subparsers.add_parser("board-record", help=__doc__)
     families = route.add_subparsers(dest="board_family", required=True)
     directory = families.add_parser("directory", help="ordinary board directory row")
@@ -87,6 +87,14 @@ def register_routes(subparsers):
     )
     directory.add_argument("--revision", help="pin an existing directory version")
     directory.set_defaults(lineage_lookup=lookup)
+    from market_data_foundation.historical.lineage_board_daily import lookup_daily
+
+    daily = families.add_parser("daily", help="ordinary board native daily row")
+    daily.add_argument("code", type=_code)
+    daily.add_argument("day", type=day_type)
+    daily.add_argument("--sector-id", type=_identity, help="restrict an exact identity")
+    daily.add_argument("--revision", help="pin an existing daily version")
+    daily.set_defaults(lineage_lookup=lookup_daily)
 
 
 def _schema(conn):

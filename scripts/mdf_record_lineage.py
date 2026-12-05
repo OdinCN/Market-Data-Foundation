@@ -136,7 +136,7 @@ def parser():
     lineage_market_fund.register_routes(routes, day_type=calendar_query_day)
     lineage_index_directory.register_routes(routes)
     lineage_fund_directory.register_routes(routes)
-    lineage_market_board.register_routes(routes)
+    lineage_market_board.register_routes(routes, day_type=calendar_query_day)
     return root
 
 
