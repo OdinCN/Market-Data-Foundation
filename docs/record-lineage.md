@@ -30,7 +30,7 @@ uv run --frozen python -m scripts.mdf_record_lineage \
   board-record directory "$MDF_BOARD_CODE" --revision "$MDF_BOARD_VERSION"
 ```
 
-仅接普通板块目录，包括现有行业、概念、风格、地区分类；统计指数、板块日 K、周 K 使用各自独立读口，本命令不注册这些溯源入口。`CODE` 接受六位原代码、`sh` 路由、完整 `tdx:board:sh:CODE` 或既有普通板块业务标识。裸码多项时须用 `--sector-id` 指定准确业务标识，不按名称选行，也不把统计项作为普通板块。现有目录分类、层级、成员视图和数据库关系均保持原样。
+目录子命令只接普通板块目录，包括现有行业、概念、风格、地区分类；板块日 K 使用下述 `board-record daily` 子命令，统计及周 K 不在本次溯源范围。`CODE` 接受六位原代码、`sh` 路由、完整 `tdx:board:sh:CODE` 或既有普通板块业务标识。裸码多项时须用 `--sector-id` 指定准确业务标识，不按名称选行，也不把统计项作为普通板块。现有目录分类、层级、成员视图和数据库关系均保持原样。
 
 程序从现有 `mdf_sector.members_at(timestamptz,text,date,text)` 的唯一 `board_release_at` backing 解析 schema，并直接复用公版 `BoardCatalogReader.release()`。默认读取截止点可见版；`--revision` 固定当时可见的历史版。首次可见时间及撤回、恢复均沿用公版函数，恢复后仍返回原首次可见时间。仅固定版本的明确 `sector_snapshot_not_visible` 映射为查无；其他权限、运行及选择异常保留故障类别。已选版本缺行不回退旧版。
 
@@ -52,6 +52,84 @@ uv run --frozen python -m scripts.mdf_record_lineage \
 合成回归不接实库或上游；真实发布与留存物料验收由 MDF-DEV 控制端另行执行。本改动不变更服务装配、schema 或授权。
 
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
+
+### 普通 TDX 板块日 K 单行
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_CUTOFF" --verify-originals \
+  --archive-root "$MDF_BOARD_ARCHIVE_ROOT" \
+  board-record daily "$MDF_BOARD_CODE" "$MDF_TRADING_DAY" \
+  --sector-id "$MDF_SECTOR_ID" --revision "$MDF_DAILY_VERSION"
+```
+
+`--sector-id` 和 `--revision` 可省略。代码沿用目录子命令的格式，六位码和 `sh`
+路由只规范到准确原生身份 `tdx:board:sh:CODE`，不按名称或结果首行消歧。完整普通
+业务身份按原值传给公版读端，显式身份冲突拒绝；返回多行须明确身份。公版
+`members_at` 的统计身份与普通身份互斥，已确认的统计项返回无普通记录。
+
+业务事实直接读取现有 `mdf_sector.daily_at` 七参数读口；日期严格使用
+`YYYY-MM-DD`，同时传给 `start_day`、`end_day`，只接受该已入库交易日的准确行。
+不把日期映射到最近日，不把历史行情日当作名录的观察截止日。默认选版、固定可见
+版本、撤回/恢复和选中版本缺行的行为均由公版读端决定，不另选旧版。只有固定版本
+明确抛出的 `sector_snapshot_not_visible` 转为正常查无；其他选择故障继续失败。
+
+CLI 在读取前设置 `REPEATABLE READ READ ONLY`。业务行取得后，才在保存点内从
+已部署 `daily_at` 唯一的 `sector_daily_release_at` 绑定解析补读 namespace，按准确
+快照、ordinal、legacy 身份、日期及证据版本补读关系投影。补读还核对六值、原生
+路由、来源、时钟及持久 locator/SHA 与公版行一致。作业/回执批次归属另用保存点
+补读。元数据不可读、绑定不唯一或不一致时，保留公版事实并列出缺口，诊断只输出
+异常类与 SQLSTATE。无需新增 HTTP API、表、函数或授权。
+
+输出 JSON 沿用事实与证据分离的布局：
+
+| 字段 | 实际形状与含义 |
+| --- | --- |
+| `state` | `found`；无记录仅返回 `{"state":"not_available"}` |
+| `asset`, `key` | 资产 `mdf.market.tdx.sector.daily.native`；`key={code,day}` 使用完整原生身份和准确交易日 |
+| `business_row` | 公版 `daily_at` 的完整行：快照/ordinal、普通与 legacy 身份、category、quote_code、trading_day、六个 `*_native` 值、三个 `native_*_unit`、来源及发布/接收/证据字段；整值 NUMERIC 转 JSON 整数 |
+| `revision`, `version_available_at` | 当前选中快照及该快照的公版可用时刻 |
+| `publication_id`, `evidence_revision`, `available_at` | 行实际证据快照、同一证据版本、该证据的可用时刻；累计快照沿用旧行时可与当前快照不同，不伪造发布决定编号 |
+| `observed_at`, `received_at`, `persisted_received_at` | 原公版批次观察时钟、行接收时钟、数据库持久接收时钟；旧行无接收时钟时，核验成功才可补回 `received_at`，数据库空值仍保留 |
+| `received_at_raw`, `evidence_frozen_at` | 核验绑定回执的原始纳秒串；证据 release 的签入/准备时钟 `prepared_at`，未知为 `null` |
+| `batch_id` | 既有作业/回执能唯一证明的证据发布批次；不能从目录名猜测，未知为 `null` |
+| `snapshot_summary` | 旧快照存在时为 `{revision,sha256,digest_basis:"postgres_jsonb_text_utf8",row_ordinals:[...]}`，否则 `null`；不是原回包摘要 |
+| `originals` | 原件数组；回包角色为 `tdx_board_daily_response`，字段为 `{backend:"local",locator,sha256,representation:"bytes",max_bytes,role,record_binding,selector,verification,verified_bytes}` |
+| `evidence_gaps`, `evidence_diagnostics` | 缺口分类字符串数组；SQL 诊断为 `{exception_class,sqlstate}` 数组 |
+| `provider_requests`, `local_only` | 恒为 `0`、`true` |
+
+省略核验参数只返回持久定位，`record_binding`、`verification` 均为 `not_checked`，
+`verified_bytes=null`；不读取、stat、resolve 或查找文件。核验仅读取元数据确定的
+一个 `raw-batch.json` 普通文件（最多 32 MiB、4,096 个 capture）；只允许显式根内的
+真实路径，拒绝越界软链接、FIFO、设备、目录及超预算文件。旧版显式保留的
+`proofs[].{path,sha256}` 回包指针可指向另一个归档批次；多指针歧义直接报缺口，
+不探测多个文件，不从 `--archive-root` 猜路径，不扫描归档或访问上游。
+
+raw-batch 是 JSON capture 数组，支持实际 JSON 排版；不要求重新序列化后仍是文件
+子串。按持久请求摘要及操作、市场、代码、offset/count、完整请求/接收串唯一绑定
+`proofs`，回执摘要基于 `tdx_sorted_compact_json_utf8`。旧 capture 可省略显式
+`period`，实际请求仍必须是 GetIndex Type9。复用通用日线解码及原行定位 helpers，
+核对完整请求帧、响应身份、可选 setup 帧、压缩边界、唯一交易日、六项整数值及
+单位；GetIndex 量保持协议解码的原生整数，不另套股票缩放。完整纳秒时序须满足
+请求不晚于接收、接收不晚于签入和证据发布，并核对 PostgreSQL 的微秒舍入投影。
+
+核验成功后 `selector` 追加 `json_pointer`、`native_row_index`、
+`receipt_file_byte_range`、规范化 `receipt_sha256/receipt_digest_basis`、
+`persisted_request_ordinal`、`receipt_requested_at/receipt_received_at/received_at_raw`、
+准确 `request={operation,market,code,period,start,count}`，以及 `request_wire` 和
+`response_wire` 的 base64 文件范围与解码字节 SHA。响应另含 `frame_byte_range`、
+`frame_header_bytes`、`body_encoding`、`decoded_body_byte_range`。序号从 0 开始；
+所有字节范围均为对应文件、响应流或解压 body 中从 0 开始的半开区间。
+`business_row_locator`、`evidence_revision` 在定位模式也可用。
+
+只有文件摘要、持久请求、协议、业务行和时钟均一致，才可同时为
+`record_binding=matched`、`verification=verified`。旧版缺少等价回包定位或留存仅为
+快照时仍返回业务行及缺口；唯一旧快照原行可另返回
+`role=tdx_board_daily_snapshot`、`representation=canonical_snapshot`、
+`record_binding=snapshot_only`，请求核验时 `verification=snapshot_only`。
+快照 SHA 不会冒充回包已核。没有根目录许可或任何补证错误都保留事实；请求核验
+存在缺口时退出 `3`。合成回归不连接实库或上游，真实发布时点、旧版留存覆盖及
+权限组合由控制端独立验收；本地回归不构成真实归档验收结论。
 
 ## 沪深场内基金目录单行
 
