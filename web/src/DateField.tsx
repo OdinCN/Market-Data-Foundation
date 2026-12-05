@@ -178,7 +178,8 @@ export function DateField({
     close();
   }
 
-  useEffect(() => {
+  // Keep the native constraint in step with the committed date.
+  useLayoutEffect(() => {
     inputRef.current?.setCustomValidity(
       error || (dirty ? "请确定或取消日期修改" : ""),
     );

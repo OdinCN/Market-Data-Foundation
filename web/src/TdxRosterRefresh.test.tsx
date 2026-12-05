@@ -45,11 +45,15 @@ function fixture(scenario = "normal") {
 const query = () =>
   fireEvent.click(screen.getByRole("button", { name: "查询数据" }));
 async function ready() {
-  await waitFor(() =>
-    expect((screen.getByLabelText("名册日期") as HTMLInputElement).value).toBe(
-      "2026-11-18",
-    ),
-  );
+  await waitFor(() => {
+    const date = screen.getByLabelText<HTMLInputElement>("名册日期");
+    const submit = screen.getByRole<HTMLButtonElement>("button", {
+      name: "查询数据",
+    });
+    expect(date.value).toBe("2026-11-18");
+    expect(submit.disabled).toBe(false);
+    expect(submit.form?.checkValidity()).toBe(true);
+  });
 }
 it("shows real per-security refresh receipts through the catalog while retaining official delistings and raw lifecycle", async () => {
   root = mkdtempSync(join(tmpdir(), "mdf-d01-roster-refresh-"));
@@ -123,14 +127,24 @@ it("shows real per-security refresh receipts through the catalog while retaining
 });
 it("shows a failed refresh without fabricating a later verification time", async () => {
   const backend = fixture();
+  const queries = () =>
+    backend.requests.filter((request) =>
+      request.path.startsWith("/api/r5/tdx/roster/query?"),
+    );
   render(<TdxRosterQuery {...props} transport={backend.transport} />);
   await ready();
   query();
+  await waitFor(() => expect(queries()).toHaveLength(1));
   await screen.findByRole("region", { name: "名册结果" });
+  expect(queries()[0]).toMatchObject({ method: "GET", status: 200 });
   const failure = (await backend.exchange({ control: "fail" })).body;
   expect(failure.state).toBe("PARTIAL");
+  await ready();
   query();
+  await waitFor(() => expect(queries()).toHaveLength(2));
   const table = await screen.findByRole("region", { name: "名册结果" });
+  expect(queries()[1]).toMatchObject({ method: "GET", status: 200 });
+  expect(queries()).toHaveLength(2);
   const row = within(table).getByRole("row", { name: /000001/ });
   expect(within(row).getByText("2026-11-18 09:00:50 北京时间")).toBeTruthy();
   expect(screen.queryByText("新版平安银行")).toBeNull();
