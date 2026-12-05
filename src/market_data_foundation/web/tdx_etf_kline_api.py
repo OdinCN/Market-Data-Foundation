@@ -1,4 +1,4 @@
-"""Read-only ETF native daily primary route and retained weekly aliases."""
+"""ETF native K-line reads with optional bounded weekly source access."""
 
 import re
 from datetime import date, datetime
@@ -10,6 +10,9 @@ from fastapi.responses import JSONResponse
 from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.historical.etf_kline import EtfReadUnavailable
 from market_data_foundation.historical.etf_kline_contract import PREFIX, TITLE, WEEKLY
+from market_data_foundation.historical.etf_weekly_readthrough import (
+    plan_etf_weekly_readthrough,
+)
 from market_data_foundation.historical.fund_roster import FundReadUnavailable
 
 QUERY = {
@@ -60,20 +63,24 @@ HELP = dict(
         order="asc/desc；同日市场、代码升序，排序后分页",
         offset_limit="offset>=0；日 K limit=1..10000，周 K=1..1000；页面每页50",
         search="在同截止名录名称与代码中匹配；无历史名称时仅代码，不回填较新名称",
-        local_only="默认 true；false/0 兼容输入也只读本地，不启用回源",
+        local_only=(
+            "默认 true，读取本地。已装配的服务接受 false/0，"
+            "对单个 ETF 的近期有界周线补缺。"
+            "显式截止、版本、横截面和续页走本地。"
+        ),
         basis="只接受 native；security_type 只接受 etf",
         missing_offset_limit=(
             "兼容缺口分页；没有执行计划证据时 assessed=false，不伪造缺口总数"
         ),
     ),
     boundaries=[
-        "本切片 GET 零上游；普通现役回源、采集、策略与执行写能力由独立运行时装配。",
+        "周线补缺须显式请求及服务准入，只读源响应，临时行不发布。",
         "仅返回已有关系函数证实的列。原包上下文、逐日对账与执行范围未装配，不推断。",
         "返回 HTTP 状态、原始响应；页面显示耗时与北京时间完成。",
         "价格及成交额千分之一元、成交量手仅在关系单位证据匹配时转换。",
         "周 K 为原生发布，绝不以日线重算；保留未收周、来源日期、首次可用和发布时点。",
         "日历为同一 as_of 的已发布安排；unknown_days 与未收时段独立展示。",
-        "本地无行表示缺少符合条件的留存，不承诺补取或完整覆盖。",
+        "本地空结果表示无符合条件的留存，实际补取及缺口以响应为准。",
         "request_id、directory_versions 等执行/计划语义未移植，明确拒绝。",
         "关系函数无行时不能证明一个空发布的版本身份，显式钉该版本返回400。",
     ],
@@ -81,7 +88,7 @@ HELP = dict(
 )
 
 
-def etf_kline_router(*, read_session=None):
+def etf_kline_router(*, read_session=None, weekly_readthrough=None):
     router = APIRouter(tags=["tdx-etf-native-local"])
 
     def run(method, request, default_period):
@@ -116,8 +123,13 @@ def etf_kline_router(*, read_session=None):
                 params["as_of"] = datetime.fromisoformat(params["as_of"])
             if read_session is None:
                 raise EtfReadUnavailable("tdx_etf_reader_not_assembled")
+            plan = None
             with read_session() as reader:
                 result = getattr(reader, method)(**params)
+                if weekly_readthrough is not None and method == "query":
+                    plan = plan_etf_weekly_readthrough(reader, result, params)
+            if plan is not None:
+                result = weekly_readthrough.fill(result, plan)
             return JSONResponse(
                 jsonable_encoder(result), headers={"Cache-Control": "no-store"}
             )
@@ -148,7 +160,7 @@ def etf_kline_router(*, read_session=None):
 
             @router.get(prefix + "/help")
             def help():
-                return HELP
+                return {**HELP, "readthrough_enabled": weekly_readthrough is not None}
 
         register(prefix, period)
     return router

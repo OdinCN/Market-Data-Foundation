@@ -40,15 +40,27 @@ def main():
     parser.add_argument("--module-cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--race", action="store_true", help="Go race detector in tests")
-    parser.add_argument(
+    features = parser.add_mutually_exclusive_group()
+    features.add_argument(
         "--i4-candidate",
         action="store_true",
         help="Explicit offline I-4 candidate profile; requires SDK v1.0.0",
     )
+    features.add_argument(
+        "--etf-weekly",
+        action="store_true",
+        help="Build the separate native ETF weekly read-only driver with SDK v1.0.0",
+    )
     args = parser.parse_args()
     if args.i4_candidate and args.sdk_version != "v1.0.0":
         parser.error("I-4 candidate profile requires SDK v1.0.0")
-    profile = "i4-candidate" if args.i4_candidate else "default"
+    if args.etf_weekly and args.sdk_version != "v1.0.0":
+        parser.error("ETF weekly profile requires SDK v1.0.0")
+    profile = "default"
+    if args.i4_candidate:
+        profile = "i4-candidate"
+    if args.etf_weekly:
+        profile = "etf-weekly"
     tags = ["mdf_i4"] if args.i4_candidate else []
     tag_flags = [f"-tags={','.join(tags)}"] if tags else []
     sdk = args.sdk_checkout.resolve()
@@ -66,6 +78,8 @@ def main():
     )
     if args.i4_candidate:
         release += "+i4-raw-r1"
+    if args.etf_weekly:
+        release += "+etf-native-weekly-r1"
     report = {
         "state": "validating",
         "build_profile": profile,
@@ -99,7 +113,8 @@ def main():
             != "go1.25.3"
         ):
             raise ValueError("Go toolchain mismatch")
-        source = Path(__file__).resolve().parents[1] / "drivers" / "tdx"
+        drivers = Path(__file__).resolve().parents[1] / "drivers"
+        source = drivers / ("tdx-etf-weekly" if args.etf_weekly else "tdx")
         report["driver_inputs"] = {
             file.name: sha256(file.read_bytes()).hexdigest()
             for file in sorted(source.glob("*.go"))
@@ -109,7 +124,7 @@ def main():
             for name in ("go.mod", "go.sum")
         }
         report["race_detector"] = args.race
-        patch = source / "sdk-wait-preregister.patch"
+        patch = drivers / "tdx" / "sdk-wait-preregister.patch"
         if sha256(patch.read_bytes()).hexdigest() != PATCH_SHA256:
             raise ValueError("Patch bytes mismatch")
         if sha256((sdk / "client.go").read_bytes()).hexdigest() != CLIENT_SHA256:

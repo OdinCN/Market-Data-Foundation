@@ -178,6 +178,15 @@ def main():
         help="Existing SQL reader for retained native stock weekly bars",
     )
     parser.add_argument("--tdx-driver", type=Path)
+    parser.add_argument(
+        "--tdx-etf-weekly-driver",
+        type=Path,
+        help="Explicitly assemble the separate read-only, pinned ETF weekly driver",
+    )
+    parser.add_argument(
+        "--tdx-etf-weekly-driver-sha256",
+        help="Qualified digest for the separate ETF weekly driver",
+    )
     parser.add_argument("--tdx-endpoint")
     parser.add_argument("--allow-tdx-collect", action="store_true")
     parser.add_argument(
@@ -408,6 +417,29 @@ def main():
         )
 
         etf_kline_read_session = etf_kline_session(args.tdx_etf_kline_public_schema)
+    etf_weekly_readthrough = None
+    if args.tdx_etf_weekly_driver or args.tdx_etf_weekly_driver_sha256:
+        require(
+            etf_kline_read_session is not None
+            and args.tdx_etf_weekly_driver
+            and args.tdx_etf_weekly_driver_sha256
+            and args.tdx_endpoint,
+            "tdx_etf_weekly_binding_required",
+        )
+        from market_data_foundation.historical.etf_weekly_readthrough import (
+            EtfWeeklyReadthrough,
+        )
+        from market_data_foundation.historical.tdx_etf_weekly_source import (
+            GoEtfWeeklySource,
+        )
+
+        etf_weekly_readthrough = EtfWeeklyReadthrough(
+            GoEtfWeeklySource(
+                args.tdx_etf_weekly_driver,
+                args.tdx_endpoint,
+                sha256=args.tdx_etf_weekly_driver_sha256,
+            )
+        )
     board_roster_read_session = None
     if args.tdx_board_roster_schema:
         from market_data_foundation.historical.tdx_board_roster_postgres import (
@@ -458,6 +490,7 @@ def main():
         index_kline_read_session=index_kline_read_session,
         fund_roster_read_session=fund_roster_read_session,
         etf_kline_read_session=etf_kline_read_session,
+        etf_weekly_readthrough=etf_weekly_readthrough,
         board_roster_read_session=board_roster_read_session,
         board_kline_read_session=board_kline_read_session,
         board_statistics_read_session=board_statistics_read_session,
