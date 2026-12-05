@@ -23,6 +23,57 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
 
+## 沪深场内基金目录单行
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_FUND_CUTOFF" --verify-originals \
+  --archive-root "$MDF_FUND_ARCHIVE_ROOT" \
+  fund-directory SH "$MDF_FUND_CODE" --revision "$MDF_FUND_DIRECTORY_VERSION"
+```
+
+交易所只接受 `SH`、`SZ`，代码为六位数字。`--revision` 可省略。发布选择沿用
+`PostgresFundStore` 使用的公版 `mdf_fund.release_at`，业务行读取
+`classified_members_at`；仅当该函数未安装时使用同库的 `members_at`，并返回
+`compatibility`。固定版本仍受发布截止、撤回及恢复规则约束。按已选版本、市场和
+准确代码取行，缺行不回退旧版，也不把行情 `security_id` 当作基金身份。
+仅明确的 `tdx_etf_version_unavailable` 映射为历史不可见，其他事务、权限和产品错误
+保留故障类别，不冒充无记录。
+
+先独立读取业务事实，再在同一只读可重复读事务的保存点中，通过
+`mdf_fund.binding` 唯一绑定补读该版、该市场、该代码的留存元数据。
+`directory_row` 保留公版业务事实，`publication` 表示截止点的有效发布或恢复决定，
+`available_at` 保持公版首次发布口径；规范化目录摘要单独放在 `snapshot_summary`。
+`supporting_evidence` 和 `originals` 分开列出实际留存的证据角色，不输出整行已证的
+合并结论。补读权限、绑定、映射和回执失败均保留已选事实并报告 `evidence_gaps`；
+SQL 诊断只含异常类别和 SQLSTATE。
+
+核验按字段用途分别处理：
+
+| 原件角色 | 核验内容 |
+| --- | --- |
+| `tdx_directory_response` | 同一 GetCode 原件的市场、offset、请求与响应帧、纳秒接收时钟、持久页摘要、唯一代码、短名和 29 字节原行；返回 JSON Pointer、帧及原行字节范围和摘要 |
+| `official_directory` | 官方主表准确代码行中的名称字段、基金类型与交易所原始类别，不以行情短名代替官方名称 |
+| `official_limit_20pct` | 20% 官方附表中的代码成员或完整列表负证，核对该行已发布的布尔值与状态 |
+| `official_t0` | T+0 官方附表中的代码成员或完整列表负证，核对该行已发布的回转状态 |
+
+官方响应核对留存 URL、来源身份、payload SHA-256 和回执时钟。沪市 JSON 核对
+完整页声明及准确 `result` 行；深市 XLSX 在 ZIP/XML 大小限制内校验工作表名称与
+关系，只读取 `sheet1.xml` 的实际行和字段，返回原生行号及单元格位置。
+附表角色依据留存元数据。阴性结论须先核验同版官方主表中的基金行。沪市核对
+专表自身的分页完整性；深市核对该次发布保留的目录互补完整性元数据，T+0 还比对
+业务日期、主目录 SHA 与两个元数据摘要。深市的这一结论范围为发布留存的完整性
+证据。附表材料缺失时单独报告证据缺口。
+
+省略 `--verify-originals` 时只返回事实、定位及元数据，不打开归档。
+核验只读显式 `--archive-root` 内的普通文件，拒绝越界软链接及特殊文件；GetCode
+批次上限 64 MiB，单份官方响应上限 4 MiB，XLSX 解包总量上限 16 MiB、单成员
+8 MiB。TDX 原件仅在留存任务位置或显式根内的确定位置查找，不扫描归档目录。
+原件字节摘要与记录绑定都通过才标记 `verified`。仅许可 `official-fund` 根时，
+仍可核验官方材料并返回业务行，同时报告独立 TDX 缺口；核验退出 `3`。
+已发布字段明确表示未匹配 TDX、且没有留下匹配主张的记录标记 `not_claimed`；
+已声明但不可核验的行情或官方材料报告证据缺口。命令只读现有发布与留存归档。
+
 ## 指数目录单行
 
 ```bash
