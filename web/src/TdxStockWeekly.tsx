@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   CompactTable,
   HttpExchangePanel,
@@ -321,7 +321,8 @@ export function TdxStockWeeklyQuery({
           (dateIsValid(start) && dateIsValid(end) && start <= end)));
   const draft = queryPath + "?" + params;
 
-  useEffect(() => {
+  // Cancel the old query scope before the updated form accepts a new submit.
+  useLayoutEffect(() => {
     active.current?.abort();
     setBusy(false);
     setError("");
