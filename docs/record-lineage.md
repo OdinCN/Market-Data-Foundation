@@ -23,6 +23,17 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
 
+## A 股日 K 单行
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_TDX_CUTOFF" --verify-originals \
+  --archive-root "$MDF_TDX_ARCHIVE_ROOT" \
+  stock-bars "$MDF_TDX_MARKET" "$MDF_TDX_CODE" "$MDF_TDX_DAY" --period 1d
+```
+
+市场为 `SH`、`SZ` 或 `BJ`，日期为 `YYYY-MM-DD`。默认沿用日线 PIT 读侧选择截止点已发布的可见值；`--revision` 接受值批次号或 `来源/值批次号`，仍须通过截止点发布门。仅再次证明相同值的批次不能作为值版本。输出包含六项原生整数值、值摘要、批次摘要和请求证据；只有请求身份、Type9 原帧、唯一交易日原行、六项值及摘要逐项匹配后，原件才能为 `verified`。定位包含请求内容、JSON Pointer 和文件、帧及解压后原行的半开字节区间。原件缺失或绑定失败保留已发布值并列出 `evidence_gaps`，核验退出码为 `3`。命令只读取已有数据库与显式允许的本地归档，不获取上游。
+
 ## A 股日 K 更正
 
 ```bash
