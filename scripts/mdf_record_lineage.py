@@ -7,9 +7,11 @@ import tomllib
 from datetime import date, datetime
 from pathlib import Path
 
+from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import (
     lineage_macro_agencies,
     lineage_macro_releases,
+    lineage_market_index,
 )
 from market_data_foundation.historical.bls_cpi_material_store import (
     BUCKET,
@@ -126,6 +128,7 @@ def parser():
     )
     for adapter in (lineage_macro_agencies, lineage_macro_releases):
         adapter.register_routes(routes, revision_type=positive_revision)
+    lineage_market_index.register_routes(routes, day_type=calendar_query_day)
     return root
 
 
@@ -255,7 +258,12 @@ def main(argv=None):
             cli.error("stock-bars day must be between 1990 and 2100")
     with connect() as conn, conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        fact = lookup(conn, args)
+        try:
+            fact = lookup(conn, args)
+        except ContractError as error:
+            if args.asset == "index-bars":
+                cli.error(str(error))
+            raise
     garage_get = None
     if (
         args.verify_originals

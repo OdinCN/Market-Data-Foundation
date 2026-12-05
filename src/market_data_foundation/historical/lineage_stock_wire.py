@@ -18,7 +18,7 @@ _MAX_COUNT = 800
 _MAX_ROW_BYTES = 4 + len(_PRICES) * 5 + 8  # Date, price deltas, volume and amount.
 
 
-def _quote_body(capture, request):
+def _quote_body(capture, request, *, index=False):
     sent = frames(b64decode(capture["request_wire"], validate=True))
     responses = frames(b64decode(capture["response_wire"], validate=True), True)
     require(len(sent) == 1, "tdx_daily_wire_single_request")
@@ -48,7 +48,7 @@ def _quote_body(capture, request):
     )
     size = struct.unpack_from("<H", response, 14)[0]
     require(
-        2 <= size <= 2 + request["count"] * _MAX_ROW_BYTES,
+        2 <= size <= 2 + request["count"] * (_MAX_ROW_BYTES + (4 if index else 0)),
         "tdx_daily_wire_payload_budget",
     )
     body = response[16:]
@@ -95,10 +95,10 @@ def _quantity(bits, scale):
     )
 
 
-def decode_daily_receipt(capture):
+def decode_daily_receipt(capture, *, index=False):
     request = capture["request"]
     require(
-        request["operation"] == "GetKline"
+        request["operation"] == ("GetIndex" if index else "GetKline")
         and type(request["market"]) is int
         and request["market"] in (0, 1, 2),
         "tdx_daily_wire_identity",
@@ -112,7 +112,7 @@ def decode_daily_receipt(capture):
         receipt_time(capture["requested_at"]) <= receipt_time(capture["received_at"]),
         "tdx_daily_wire_receipt_time",
     )
-    body = _quote_body(capture, request)
+    body = _quote_body(capture, request, index=index)
     count = struct.unpack_from("<H", body)[0]
     projection = capture["source_projection"]
     projected_rows = projection["List"] or []
@@ -134,17 +134,19 @@ def decode_daily_receipt(capture):
             prices.append(price)
             deltas.append(encoded_delta)
         op, cl, hi, lo = prices
-        require(position + 8 <= len(body), "tdx_daily_wire_truncated_tail")
-        tail = body[position : position + 8]
-        position += 8
-        volume, amount = struct.unpack("<II", tail)
+        width = 12 if index else 8
+        require(position + width <= len(body), "tdx_daily_wire_truncated_tail")
+        tail = body[position : position + width]
+        position += width
+        volume, amount = struct.unpack_from("<II", tail)
+        up, down = struct.unpack_from("<HH", tail, 8) if index else (0, 0)
         row = dict(
             Time=stamp,
             Open=last + op,
             Close=last + op + cl,
             High=last + op + hi,
             Low=last + op + lo,
-            Volume=_quantity(volume, 1),
+            Volume=_quantity(volume, 1) * (100 if index else 1),
             Amount=_quantity(amount, 1000),
         )
         require(
@@ -153,8 +155,8 @@ def decode_daily_receipt(capture):
                 for k, v in row.items()
             )
             and projected["Last"] == last
-            and projected["UpCount"] == 0
-            and projected["DownCount"] == 0,
+            and projected["UpCount"] == up
+            and projected["DownCount"] == down,
             "tdx_daily_wire_projection_drift",
         )
         require(

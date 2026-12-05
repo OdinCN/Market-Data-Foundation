@@ -23,6 +23,26 @@ uv run --locked python -m scripts.mdf_record_lineage \
 
 其他数据族见 [BLS 与 BEA](lineage-macro-agencies.md) 和 [初请、M3 与金融日频](lineage-macro-releases.md)。
 
+## 指数原生日 K 单行
+
+```bash
+uv run --locked python -m scripts.mdf_record_lineage \
+  --as-of "$MDF_INDEX_CUTOFF" --verify-originals \
+  --archive-root "$MDF_INDEX_ARCHIVE_ROOT" \
+  index-bars "$MDF_INDEX_OFFICIAL_ID" 1d "$MDF_INDEX_DAY" \
+  --revision "$MDF_INDEX_SOURCE_VERSION" --release-id "$MDF_INDEX_RELEASE"
+```
+
+此入口仅支持日线。`OFFICIAL_ID` 必须为准确官方身份（如 `series:sse:000001`），不能传裸代码或行情身份。CLI 默认从现有 `mdf_index.versions` 视图解析唯一的指数读侧 schema。未建立该视图的环境可显式传入与 Web 一致的 `--tdx-index-roster-schema`。连接角色须能读取公版目录、原生日线投影、覆盖事件和发布账本。
+
+业务行复用 `IndexKline(conn, Store(schema), head).selection/admitted_identity` 的目录、覆盖与撤销资格，再用 `index_kline_store.VISIBLE` 的发布门和排序选取同一行。不调用查询补采集或上游。`--revision` 精确固定 **source version**，不接受目录快照替代；`--release-id` 精确固定该来源下的观察 release，过滤先于 `DISTINCT ON` 选胜。两项均可省略。`--security-id` 只能缩小同一已准入官方身份的路线，不能绕过资格；共享路线、别名/裸代码歧义或未准入路线明确拒绝。
+
+输出分开返回 `source_version/revision`、`identity.catalog_snapshot_id/coverage_snapshot_id`、`identity.security_id`、`release_id/observation_release` 及真实 `publication_id/publication`。覆盖原件的相对路径只按该 source version、官方身份、路线、period、摘要与接收时钟唯一匹配的不可变事件根解析，不能使用当前目录或用户归档根猜路径。持久化的 `read-through:offset:count` 没有 ingest publication 是正常分支：发布字段以 `kind=retained_release` 标明真实观察 release 身份和可用时间；核验原件请求的 offset/count 仍须一致。
+
+核验读取显式允许根内的普通文件，逐个检查真实路径，拒绝越界软链接、FIFO、设备和超预算文件。支持留存 JSON/JSONL capture、旧 standard 作业目录内有界的 `capture.jsonl`，以及 `wire.jsonl` 连同 `sdk.stdout`、`origin.json`。只解析留存请求与响应，不装配来源、运行 SDK 或访问网络。standard 日线复用公版股票日线的请求、delta 和数量精度机制，并核对指数涨跌家数及 volume 的原生缩放；exHQ 核对独立请求和 float32 原行，保留精确十进制映射，不把 amount/position/trade 解释成已资格成交量或成交额。两者都核对唯一本地原行日期、六值（含未资格活动字段的 `null`）、单位、完成时钟、观测时钟与发布可用时间。保留纳秒原时钟，按指数入库协议用 Python 微秒截断比对数据库时间，同时用全精度检查请求/接收/完成顺序。
+
+原件定位返回 JSON Pointer、JSONL 行号及文件范围（适用时）、原始行序号、响应帧范围和解压后原行半开字节区间。只有协议、路线、日期、六值、时钟和发布摘要全部绑定，才允许 `record_binding=matched`，随后文件字节核验才可能为 `verified`。缺少原件、事件根、元数据权限或任何错配都保留已发布业务行并给出 `evidence_gaps`，核验退出码为 `3`。合成测试不连接 PostgreSQL；真实库、部署接线与实际归档验收须另行执行。
+
 ## A 股日 K 单行
 
 ```bash

@@ -105,6 +105,7 @@ class Selection:
     coverage: str
     upper_at: datetime | None
     routes: list
+    official_catalog: bool = False
 
     def pins(self):
         return dict(
@@ -219,7 +220,12 @@ class IndexKline:
             )
         routes = self.admitted_identity(routes, identity, vid)
         return Selection(
-            cutoff, vid, args["upper"], coverage["coverage_available_at"], routes
+            cutoff,
+            vid,
+            args["upper"],
+            coverage["coverage_available_at"],
+            routes,
+            bool(snapshot and snapshot["has_official_series"]),
         )
 
     def admitted_identity(self, routes, identity, vid):
