@@ -22,7 +22,7 @@ from market_data_foundation.historical.tdx_roster import PREFIX as ROSTER_PREFIX
 from market_data_foundation.historical.tdx_roster import published
 from market_data_foundation.storage.tdx_p0 import PgStore
 from market_data_foundation.web.gdp_api import body
-from market_data_foundation.web.pce_dev_host import admitted
+from market_data_foundation.web.pce_dev_host import FULL_WORKBENCH_READ_ORIGIN, admitted
 from market_data_foundation.web.tdx_daily_query import DailyQuery
 
 
@@ -105,6 +105,32 @@ class DailyRuntime:
             / "strategies"
             / options.origin.rsplit(":", 1)[-1],
         )
+
+
+@dataclass(frozen=True)
+class TdxLocalReadOptions:
+    allow_read: bool = True
+    allow_collect: bool = False
+    allow_source_query: bool = False
+    origin: str = FULL_WORKBENCH_READ_ORIGIN
+
+
+class LocalDailyRuntime:
+    """Read retained stock publications without a source or executor."""
+
+    options = TdxLocalReadOptions()
+    jobs = None
+    strategy = None
+
+    def __init__(self, store):
+        self.store = store
+        self.query = DailyQuery(store, None)
+
+
+def tdx_job_reader(runtime):
+    if runtime.jobs is None:
+        raise TdxError("tdx_stock_job_reader_not_assembled")
+    return runtime.jobs
 
 
 def tdx_failure(error):
@@ -208,11 +234,13 @@ def tdx_job_listing(jobs, *, roster=False):
     )
 
 
-def tdx_router(runtime=None, *, stock_weekly_read_session=None):
+def tdx_router(runtime=None, *, stock_weekly_read_session=None, readonly_profile=False):
     fail = tdx_failure
     router = APIRouter(prefix=PREFIX, tags=["tdx-stock-daily"])
 
     def ready(write=False):
+        if readonly_profile and runtime is None:
+            raise TdxError("tdx_stock_reader_not_assembled")
         if (
             runtime is None
             or not runtime.options.allow_read
@@ -237,6 +265,8 @@ def tdx_router(runtime=None, *, stock_weekly_read_session=None):
     @router.get("/status")
     def status():
         try:
+            if readonly_profile:
+                ready()
             roster = (
                 published(runtime.store, latest_day())[1]
                 if runtime and runtime.options.allow_read
@@ -364,7 +394,9 @@ def tdx_router(runtime=None, *, stock_weekly_read_session=None):
                 runtime.store,
                 date.fromisoformat(q["day"]),
                 as_of=datetime.fromisoformat(q["as_of"]) if "as_of" in q else None,
-                job=runtime.jobs.read(q["request_id"]) if "request_id" in q else None,
+                job=tdx_job_reader(runtime).read(q["request_id"])
+                if "request_id" in q
+                else None,
             )
             offset = int(q.get("offset", "0"))
             limit = int(q.get("limit", "100"))
@@ -380,7 +412,7 @@ def tdx_router(runtime=None, *, stock_weekly_read_session=None):
     def jobs():
         try:
             ready()
-            return tdx_job_listing(runtime.jobs)
+            return tdx_job_listing(tdx_job_reader(runtime))
         except Exception as error:
             return fail(error)
 
@@ -388,7 +420,7 @@ def tdx_router(runtime=None, *, stock_weekly_read_session=None):
     def detail(identity: str, request: Request):
         try:
             ready()
-            return read_tdx_job(runtime.jobs, identity, request)
+            return read_tdx_job(tdx_job_reader(runtime), identity, request)
         except Exception as error:
             return fail(error)
 
@@ -420,6 +452,8 @@ def tdx_router(runtime=None, *, stock_weekly_read_session=None):
     def strategy():
         try:
             ready()
+            if runtime.strategy is None:
+                raise TdxError("tdx_stock_strategy_not_assembled")
             return runtime.strategy.read()
         except Exception as error:
             return fail(error)

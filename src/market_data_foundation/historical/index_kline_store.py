@@ -24,8 +24,10 @@ COVERAGE_PIN = """AND (
     )
 )"""
 
-VISIBLE = (
-    """
+
+def _visibility_sql(coverage_pin):
+    return (
+        """
     WITH admitted AS (
         SELECT * FROM unnest(%(official_ids)s::text[], %(security_ids)s::text[])
         AS a(official_id,security_id)
@@ -43,9 +45,9 @@ VISIBLE = (
         AND (%(source_version)s::text IS NULL OR r.source_version=%(source_version)s)
         AND (%(source_run)s::text IS NULL OR r.source_run=%(source_run)s)
         """
-    + ACTIVE
-    + COVERAGE_PIN
-    + """
+        + ACTIVE
+        + coverage_pin
+        + """
         ORDER BY {identity},b.slot,b.is_complete DESC NULLS LAST,
             coalesce(r.observed_at,r.source_available_at) DESC,
             (b.volume IS NOT NULL)::integer+(b.amount IS NOT NULL)::integer DESC,
@@ -54,7 +56,13 @@ VISIBLE = (
         SELECT * FROM selected WHERE NOT %(latest)s
             OR slot=(SELECT max(slot) FROM selected)
     )
-"""
+        """
+    )
+
+
+VISIBLE = _visibility_sql(COVERAGE_PIN)
+ROSTER_PINNED_VISIBLE = _visibility_sql(
+    COVERAGE_PIN + " AND r.source_version NOT LIKE 'read-through:%%'\n"
 )
 
 
@@ -102,7 +110,8 @@ class Store:
         identity = (
             "b.official_id,b.security_id" if args["exact_sid"] else "b.official_id"
         )
-        visible = VISIBLE.format(identity=identity)
+        source = ROSTER_PINNED_VISIBLE if args.get("exclude_read_through") else VISIBLE
+        visible = source.format(identity=identity)
         summary = self.execute(
             conn,
             visible

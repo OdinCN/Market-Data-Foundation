@@ -8,7 +8,7 @@ import re
 from contextlib import contextmanager
 
 from psycopg import sql
-from psycopg.errors import RaiseException
+from psycopg.errors import RaiseException, UndefinedFunction
 from psycopg.rows import dict_row
 
 from market_data_foundation.canonical.model import ContractError, require
@@ -83,6 +83,20 @@ class PostgresFundStore:
             rows,
             function,
         )
+
+    def etf_daily_ranges(self, cutoff):
+        # The legacy list picker used retained daily bars for its date windows.
+        try:
+            return self.fetch(
+                """SELECT market,instrument,
+                          min(trading_day) AS start,max(trading_day) AS end
+                FROM {s}.etf_daily_at(
+                    %s,NULL::date,NULL::date,NULL::integer,NULL::text,NULL::text)
+                GROUP BY market,instrument ORDER BY market,instrument""",
+                (cutoff,),
+            )
+        except UndefinedFunction:
+            raise FundReadUnavailable("tdx_etf_reader_not_assembled") from None
 
     def indices(self, cutoff, fixed):
         if fixed == "none":

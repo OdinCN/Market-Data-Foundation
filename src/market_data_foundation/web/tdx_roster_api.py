@@ -11,14 +11,19 @@ from market_data_foundation.web.gdp_api import body
 from market_data_foundation.web.tdx_daily_api import (
     admitted_tdx_write,
     present_tdx_job,
+    read_tdx_job,
     tdx_failure,
+    tdx_job_listing,
+    tdx_job_reader,
 )
 
 
-def roster_router(runtime):
+def roster_router(runtime, *, readonly_profile=False):
     router = APIRouter(prefix=tdx_roster.PREFIX, tags=["tdx-stock-roster"])
 
     def ready(write=False):
+        if readonly_profile and runtime is None:
+            raise TdxError("tdx_stock_reader_not_assembled")
         if (
             not runtime
             or not runtime.options.allow_read
@@ -138,9 +143,7 @@ def roster_router(runtime):
     def jobs():
         try:
             ready()
-            from market_data_foundation.web.tdx_daily_api import tdx_job_listing
-
-            return tdx_job_listing(runtime.jobs, roster=True)
+            return tdx_job_listing(tdx_job_reader(runtime), roster=True)
         except Exception as error:
             return fail(error)
 
@@ -154,9 +157,7 @@ def roster_router(runtime):
     def detail(identity: str, request: Request):
         try:
             ready()
-            from market_data_foundation.web.tdx_daily_api import read_tdx_job
-
-            return read_tdx_job(runtime.jobs, identity, request, roster=True)
+            return read_tdx_job(tdx_job_reader(runtime), identity, request, roster=True)
         except Exception as error:
             return fail(error)
 

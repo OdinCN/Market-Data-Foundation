@@ -14,6 +14,12 @@ from market_data_foundation.historical.etf_weekly_readthrough import (
     plan_etf_weekly_readthrough,
 )
 from market_data_foundation.historical.fund_roster import FundReadUnavailable
+from market_data_foundation.historical.tdx_stock_weekly import legacy_weekly_result
+from market_data_foundation.web.fund_roster_api import etf_status
+from market_data_foundation.web.tdx_stock_weekly_api import (
+    WEEKLY_VALIDATION_RESPONSE,
+    validate_legacy_weekly,
+)
 
 QUERY = {
     "period",
@@ -74,8 +80,12 @@ HELP = dict(
         ),
     ),
     boundaries=[
+        "旧 weekly/query 保留 coverage=null、空执行字段和缺口分页；"
+        "有证据的原生上下文、逐日对账、原包哈希与原接收字符串原样返回。"
+        "参数错误沿用400，不改为422。",
         "周线补缺须显式请求及服务准入，只读源响应，临时行不发布。",
-        "仅返回已有关系函数证实的列。原包上下文、逐日对账与执行范围未装配，不推断。",
+        "旧行补充字段仅取同版本同原生值及接收身份的正式留存；缺失或不可读则省略。"
+        "执行范围未装配，不推断。",
         "返回 HTTP 状态、原始响应；页面显示耗时与北京时间完成。",
         "价格及成交额千分之一元、成交量手仅在关系单位证据匹配时转换。",
         "周 K 为原生发布，绝不以日线重算；保留未收周、来源日期、首次可用和发布时点。",
@@ -88,12 +98,21 @@ HELP = dict(
 )
 
 
-def etf_kline_router(*, read_session=None, weekly_readthrough=None):
+def etf_kline_router(*, read_session=None, weekly_readthrough=None, strategy_path=None):
     router = APIRouter(tags=["tdx-etf-native-local"])
 
+    @router.get(PREFIX + "/status")
+    def status():
+        return etf_status(
+            read_session, strategy_path("etf-daily") if strategy_path else None
+        )
+
     def run(method, request, default_period):
+        legacy = default_period == "1w" and method == "query"
         try:
             q = request.query_params
+            if legacy:
+                validate_legacy_weekly(q, "etf", QUERY)
             require(
                 all(
                     k in (PICKER if method == "instruments" else QUERY)
@@ -125,11 +144,15 @@ def etf_kline_router(*, read_session=None, weekly_readthrough=None):
                 raise EtfReadUnavailable("tdx_etf_reader_not_assembled")
             plan = None
             with read_session() as reader:
-                result = getattr(reader, method)(**params)
+                result = getattr(reader, method)(
+                    **params, **({"include_retained_evidence": True} if legacy else {})
+                )
                 if weekly_readthrough is not None and method == "query":
                     plan = plan_etf_weekly_readthrough(reader, result, params)
             if plan is not None:
                 result = weekly_readthrough.fill(result, plan)
+            if legacy:
+                result = legacy_weekly_result(result, params)
             return JSONResponse(
                 jsonable_encoder(result), headers={"Cache-Control": "no-store"}
             )
@@ -138,11 +161,18 @@ def etf_kline_router(*, read_session=None, weekly_readthrough=None):
         except ContractError as error:
             classification, status = error.args[0], 400
         except TypeError, ValueError:
-            classification, status = "tdx_etf_parameters", 400
+            classification, status = (
+                "tdx_invalid_parameter" if legacy else "tdx_etf_parameters",
+                400,
+            )
         except Exception:
             classification, status = "tdx_etf_read_unavailable", 503
         return JSONResponse(
-            dict(classification=classification, provider_requests=0),
+            dict(
+                classification=classification,
+                provider_requests=0,
+                **({"status": "NOT_AVAILABLE"} if legacy else {}),
+            ),
             status,
             headers={"Cache-Control": "no-store"},
         )
@@ -150,15 +180,17 @@ def etf_kline_router(*, read_session=None, weekly_readthrough=None):
     for prefix, period in ((PREFIX, "1d"), (WEEKLY, "1w")):
 
         def register(prefix, period):
-            @router.get(prefix + "/query")
+            responses = {422: WEEKLY_VALIDATION_RESPONSE} if period == "1w" else {}
+
+            @router.get(prefix + "/query", responses=responses)
             def query(request: Request):
                 return run("query", request, period)
 
-            @router.get(prefix + "/instruments")
+            @router.get(prefix + "/instruments", responses=responses)
             def instruments(request: Request):
                 return run("instruments", request, period)
 
-            @router.get(prefix + "/help")
+            @router.get(prefix + "/help", responses=responses)
             def help():
                 return {**HELP, "readthrough_enabled": weekly_readthrough is not None}
 

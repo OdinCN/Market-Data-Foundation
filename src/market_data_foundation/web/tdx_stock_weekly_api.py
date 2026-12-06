@@ -8,7 +8,11 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from market_data_foundation.canonical.model import ContractError, require
-from market_data_foundation.historical.tdx_stock_weekly import INVALID, PERIODS
+from market_data_foundation.historical.tdx_stock_weekly import (
+    INVALID,
+    PERIODS,
+    legacy_weekly_result,
+)
 
 PREFIX = "/api/r5/tdx/stock/weekly"
 MAIN_QUERY = "/api/r5/tdx/daily/query"
@@ -23,6 +27,8 @@ QUERY = COMMON | {
     "local_only",
     "security_type",
     "basis",
+    "missing_offset",
+    "missing_limit",
 }
 INSTRUMENTS = COMMON | {"search"}
 HELP = dict(
@@ -39,15 +45,19 @@ HELP = dict(
         instrument="六位代码；单标的必须同时提供 market。",
         start_end="起止过滤按原生周归属；日期可单侧提供。",
         day="指定周内某天；若同传 start/end，日期必须相同。",
-        latest="true 取单标的最新留存周，须不带日期。",
+        latest="主入口 true 取单标的最新留存周，须不带日期；旧周入口只接受 false。",
         as_of="带时区的发布可见截止；续页固定响应时间。",
         version="周行情发布身份；续页固定响应版本。",
         order="desc 或 asc；同日市场和代码升序。",
         offset_limit="offset 从 0 开始；行情页最多 1000，选择器页最多 100。",
         search="选择器匹配留存代码，可带 sz、sh、bj 前缀。",
         local_only="只读本地留存，false/0 为兼容输入。",
+        missing_offset_limit="独立缺口分页；无执行证据时 assessed=false。",
     ),
     notes=[
+        "旧 weekly/query 返回 coverage=null 及两个空执行字段；"
+        "原始接收字符串和有证据的旧行字段原样带出。"
+        "参数校验失败为400；不将此 GET 合约改为框架422。",
         "按周发布读取原生事实，保留未收周、来源日期、原接收时间和各自可用时点。",
         "选择器与行情共用所选发布；留存身份不表明历史全市场名册。",
         "有依据才换算元、手、股和元成交额。原生字段始终保留。",
@@ -57,15 +67,100 @@ HELP = dict(
 )
 
 
+# The original templated route advertised this shared validation schema.
+WEEKLY_VALIDATION_RESPONSE = {
+    "description": "Validation Error",
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "detail": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["loc", "msg", "type"],
+                            "properties": {
+                                "loc": {
+                                    "type": "array",
+                                    "items": {
+                                        "anyOf": [
+                                            {"type": "string"},
+                                            {"type": "integer"},
+                                        ]
+                                    },
+                                },
+                                "msg": {"type": "string"},
+                                "type": {"type": "string"},
+                            },
+                        },
+                    }
+                },
+            },
+        }
+    },
+}
+
+
 def response(document, status=200):
     return JSONResponse(
         jsonable_encoder(document), status, headers={"Cache-Control": "no-store"}
     )
 
 
-def parameters(request, method):
+def validate_legacy_weekly(q, family, fields):
+    """The old GET parser raises contract errors (HTTP 400), not model 422."""
+    require(
+        all(key in fields and len(q.getlist(key)) == 1 for key in q),
+        "tdx_weekly_parameters",
+    )
+    require(q.get("period", "1w") in PERIODS, "tdx_weekly_period")
+    require(q.get("security_type", family) == family, "tdx_weekly_security_type")
+    require(q.get("basis", "native") == "native", "tdx_weekly_native_basis")
+    require(
+        all(q[k] for k in ("as_of", "version") if k in q),
+        "tdx_weekly_empty_cutoff_or_identity",
+    )
+    require(q.get("market", "0") in {"0", "1", "2"}, "tdx_weekly_market")
+    require(
+        not q.get("instrument") or re.fullmatch(r"[0-9]{6}", q["instrument"]),
+        "tdx_weekly_instrument",
+    )
+    require(
+        q.get("local_only", "false") in {"true", "false", "0", "1"},
+        "tdx_weekly_local_only",
+    )
+    require(q.get("latest", "false") == "false", "tdx_weekly_latest")
+    if "as_of" in q:
+        require(
+            datetime.fromisoformat(q["as_of"]).utcoffset() is not None,
+            "tdx_weekly_as_of_zone",
+        )
+    for key in ("start", "end", "day"):
+        if key in q:
+            date.fromisoformat(q[key])
+    require(
+        not (q.get("start") and q.get("end")) or q["start"] <= q["end"],
+        "tdx_weekly_query_range",
+    )
+    require("instrument" not in q or "market" in q, "tdx_weekly_exchange_required")
+    require(q.get("order", "desc") in {"asc", "desc"}, "tdx_weekly_query")
+    require(
+        int(q.get("offset", "0")) >= 0 and 1 <= int(q.get("limit", "100")) <= 1000,
+        "tdx_weekly_pagination",
+    )
+    require(
+        int(q.get("missing_offset", "0")) >= 0
+        and 1 <= int(q.get("missing_limit", "100")) <= 1000,
+        "tdx_weekly_missing_pagination",
+    )
+
+
+def parameters(request, method, *, legacy=False):
     q = request.query_params
     fields = QUERY if method == "query" else INSTRUMENTS
+    if legacy:
+        validate_legacy_weekly(q, "stock", fields)
     require(
         all(
             key in fields and len(q.getlist(key)) == 1 and (q[key] or key == "search")
@@ -78,13 +173,18 @@ def parameters(request, method):
     if "market" in values:
         require(values["market"] in ("0", "1", "2"), INVALID)
         values["market"] = int(values["market"])
-    for key in ("offset", "limit"):
+    for key in ("offset", "limit", "missing_offset", "missing_limit"):
         if key in values:
             require(re.fullmatch(r"[0-9]{1,10}", values[key]), INVALID)
             values[key] = int(values[key])
     require(
         0 <= values.get("offset", 0) <= 2147483647
         and 1 <= values.get("limit", 100) <= (1000 if method == "query" else 100),
+        INVALID,
+    )
+    require(
+        values.get("missing_offset", 0) <= 2147483647
+        and 1 <= values.get("missing_limit", 100) <= 1000,
         INVALID,
     )
     for key in ("start", "end", "day"):
@@ -101,11 +201,22 @@ def parameters(request, method):
     return values
 
 
-def _read(request, read_session, method):
+def _read(request, read_session, method, *, legacy=False):
     try:
-        values = parameters(request, method)
-    except ContractError, ValueError:
-        return response(dict(classification=INVALID, provider_requests=0), 400)
+        values = parameters(request, method, legacy=legacy)
+    except (ContractError, ValueError) as error:
+        return response(
+            dict(
+                classification=error.args[0]
+                if isinstance(error, ContractError)
+                else "tdx_invalid_parameter"
+                if legacy
+                else INVALID,
+                provider_requests=0,
+                **({"status": "NOT_AVAILABLE"} if legacy else {}),
+            ),
+            400,
+        )
     if read_session is None:
         return response(
             dict(
@@ -116,12 +227,22 @@ def _read(request, read_session, method):
         )
     try:
         with read_session() as reader:
-            return response(getattr(reader, method)(**values))
+            result = getattr(reader, method)(
+                **values, **({"include_retained_evidence": True} if legacy else {})
+            )
+            return response(legacy_weekly_result(result, values) if legacy else result)
     except ContractError as error:
         classification, status = error.args[0], 400
     except Exception:
         classification, status = "tdx_stock_weekly_read_unavailable", 503
-    return response(dict(classification=classification, provider_requests=0), status)
+    return response(
+        dict(
+            classification=classification,
+            provider_requests=0,
+            **({"status": "NOT_AVAILABLE"} if legacy else {}),
+        ),
+        status,
+    )
 
 
 def stock_weekly_query(request, read_session):
@@ -131,15 +252,15 @@ def stock_weekly_query(request, read_session):
 def stock_weekly_router(*, read_session=None):
     router = APIRouter(prefix=PREFIX, tags=["tdx-stock-weekly-local"])
 
-    @router.get("/query")
+    @router.get("/query", responses={422: WEEKLY_VALIDATION_RESPONSE})
     def query(request: Request):
-        return stock_weekly_query(request, read_session)
+        return _read(request, read_session, "query", legacy=True)
 
-    @router.get("/instruments")
+    @router.get("/instruments", responses={422: WEEKLY_VALIDATION_RESPONSE})
     def instruments(request: Request):
         return _read(request, read_session, "instruments")
 
-    @router.get("/help")
+    @router.get("/help", responses={422: WEEKLY_VALIDATION_RESPONSE})
     def help():
         return response(HELP)
 

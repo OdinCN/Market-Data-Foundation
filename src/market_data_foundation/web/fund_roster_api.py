@@ -3,9 +3,10 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
-from market_data_foundation.canonical.model import ContractError, require
+from market_data_foundation.canonical.model import ContractError, instant, require
 from market_data_foundation.historical.fund_roster import FundReadUnavailable
 from market_data_foundation.historical.fund_roster_contract import PREFIX
 
@@ -86,9 +87,27 @@ HELP = {
     ),
     "provider_requests": 0,
 }
+ETF_QUALIFICATION = dict(
+    live="NOT_ADMITTED",
+    market_coverage="BOUNDED_SELECTED_MEMBERS",
+    historical_membership="UNKNOWN",
+    economic_units="NOT_CONVERTED",
+    returns="NOT_QUALIFIED",
+)
 
 
-def fund_roster_router(*, read_session=None):
+def etf_status(read_session, strategy):
+    return dict(
+        enabled=read_session is not None,
+        collect=False,
+        strategy=strategy,
+        qualification=ETF_QUALIFICATION,
+        provider_requests=0,
+        classification="tdx_etf_live_not_assembled",
+    )
+
+
+def fund_roster_router(*, read_session=None, strategy_path=None):
     router = APIRouter(prefix=PREFIX, tags=["exchange-fund-roster"])
 
     def run(method, request):
@@ -141,6 +160,46 @@ def fund_roster_router(*, read_session=None):
     @router.get("/filters")
     def filters(request: Request):
         return run("filters", request)
+
+    @router.get("/instruments")
+    def instruments(request: Request):
+        try:
+            q = request.query_params
+            require(
+                all(
+                    key == "as_of" and len(q.getlist(key)) == 1 and q[key] for key in q
+                ),
+                "tdx_etf_parameters",
+            )
+            cutoff = datetime.fromisoformat(q["as_of"]) if "as_of" in q else None
+            if cutoff is not None:
+                instant(cutoff)
+            if read_session is None:
+                raise FundReadUnavailable("tdx_etf_reader_not_assembled")
+            with read_session() as reader:
+                result = reader.instruments(as_of=cutoff)
+            return JSONResponse(
+                jsonable_encoder(result), headers={"Cache-Control": "no-store"}
+            )
+        except FundReadUnavailable as error:
+            classification, status = error.classification, 503
+        except ContractError as error:
+            classification, status = error.args[0], 400
+        except ValueError:
+            classification, status = "tdx_etf_parameters", 400
+        except Exception:
+            classification, status = "tdx_etf_read_unavailable", 503
+        return JSONResponse(
+            dict(classification=classification, provider_requests=0),
+            status,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/status")
+    def status():
+        return etf_status(
+            read_session, strategy_path("etf-list") if strategy_path else None
+        )
 
     @router.get("/help")
     def help():

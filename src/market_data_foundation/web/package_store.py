@@ -96,7 +96,7 @@ class LocalPackageStore:
     def _lock(self, exclusive=False):
         entered = False
         try:
-            with self.lock_path.open("r+b") as lock:
+            with self.lock_path.open("r+b" if exclusive else "rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
                 try:
                     entered = True

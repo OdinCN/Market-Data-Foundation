@@ -10,6 +10,77 @@ PERIODS = ("1w", "week")
 EXCHANGES = ("SZ", "SH", "BJ")
 PRICE_FIELDS = ("open", "high", "low", "close")
 INVALID = "tdx_stock_weekly_parameters"
+RETAINED_WEEKLY_FIELDS = (
+    "raw_sha256",
+    "sdk",
+    "source_event_time",
+    "source_request_offset",
+    "source_count",
+    "expected_sessions",
+    "native_context",
+    "native_context_reference",
+    "native_context_summary",
+    "native_context_checks",
+    "price_qualification",
+    "bar_state",
+    "daily_reconciliation",
+)
+
+
+def retained_weekly_fields(item):
+    """Project only present retained facts; a release digest is not a receipt hash."""
+    fields = {key: item[key] for key in RETAINED_WEEKLY_FIELDS if key in item}
+    if item.get("native_context_summary"):
+        fields["native_context_checks"] = item["native_context_summary"]
+    return fields
+
+
+def legacy_weekly_result(result, parameters):
+    """Old query envelope over the same selected public facts, without a job store."""
+    result = dict(result)
+    rows = []
+    for item in result["rows"]:
+        row = dict(item)
+        if row.get("received_at_raw") is not None:
+            row["received_at"] = row["received_at_raw"]
+        # These are newer read-model columns, not fields of the retained old row.
+        for key in (
+            "code",
+            "content_digest",
+            "received_at_raw",
+            "source_native_day",
+            "publication_id",
+            "name",
+            "source",
+            "volume_shares",
+            "native_price_unit",
+            "native_volume_unit",
+            "native_amount_unit",
+        ):
+            row.pop(key, None)
+        rows.append(row)
+    result.update(
+        rows=rows,
+        coverage=None,
+        execution_scope=None,
+        execution_request_id=None,
+        missing=dict(
+            assessed=False,
+            rows=[],
+            total=0,
+            offset=parameters.get("missing_offset", 0),
+            limit=parameters.get("missing_limit", 100),
+            next_offset=None,
+        ),
+        read_mode="temporary_readthrough"
+        if result.get("read_mode") == "temporary_readthrough"
+        else "restricted_local"
+        if {"as_of", "version", "request_id"}.intersection(parameters)
+        else "local_only",
+    )
+    result.pop("calendar", None)
+    result.pop("catalog_version", None)
+    return result
 
 
 def stock_code(market, instrument):
@@ -20,7 +91,7 @@ def _scaled(value):
     return str(Decimal(value) / 1000) if value is not None else None
 
 
-def public_bar(item):
+def public_bar(item, *, legacy=False):
     market, instrument = item["market"], item["instrument"]
     code = stock_code(market, instrument)
     row = {
@@ -57,6 +128,9 @@ def public_bar(item):
         is_complete=item["is_final"],
         bar_state="closed" if item["is_final"] else "partial",
     )
+    row.update(retained_weekly_fields(item))
+    if legacy and "raw_sha256" not in item:
+        row.pop("raw_sha256", None)
     for field in (*PRICE_FIELDS, "volume", "amount"):
         row[field] = item.get(field + "_native")
     units = (
@@ -138,6 +212,9 @@ class StockWeekly:
         local_only="true",
         security_type="stock",
         basis="native",
+        missing_offset=0,
+        missing_limit=100,
+        include_retained_evidence=False,
     ):
         require(
             local_only in ("true", "false", "0", "1")
@@ -150,6 +227,13 @@ class StockWeekly:
                 or market is not None
                 and re.fullmatch(r"[0-9]{6}", instrument)
             ),
+            INVALID,
+        )
+        require(
+            type(missing_offset) is int
+            and 0 <= missing_offset <= 2147483647
+            and type(missing_limit) is int
+            and 1 <= missing_limit <= 1000,
             INVALID,
         )
         if day is not None:
@@ -185,7 +269,11 @@ class StockWeekly:
             if selected
             else {"rows": [], "total": 0}
         )
-        data["rows"] = [public_bar(row) for row in data["rows"]]
+        if include_retained_evidence and data["rows"]:
+            data["rows"] = self.store.weekly_evidence(data["rows"])
+        data["rows"] = [
+            public_bar(row, legacy=include_retained_evidence) for row in data["rows"]
+        ]
         return self.page(
             dict(
                 data,
@@ -193,7 +281,14 @@ class StockWeekly:
                     "state": "LOCAL_OBSERVATIONS_ONLY",
                     "historical_membership": "UNKNOWN",
                 },
-                missing={"assessed": False, "rows": [], "total": 0},
+                missing=dict(
+                    assessed=False,
+                    rows=[],
+                    total=0,
+                    offset=missing_offset,
+                    limit=missing_limit,
+                    next_offset=None,
+                ),
                 read_mode="restricted_local",
             ),
             cutoff,

@@ -1,13 +1,96 @@
 """Stock week facts through the already installed public reader."""
 
 import re
+from collections import defaultdict
 from contextlib import contextmanager
+from datetime import date, datetime
 
+import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
-from market_data_foundation.canonical.model import require
-from market_data_foundation.historical.tdx_stock_weekly import StockWeekly
+from market_data_foundation.canonical.model import ContractError, require
+from market_data_foundation.historical.tdx_stock_weekly import (
+    StockWeekly,
+    retained_weekly_fields,
+)
+
+
+def supplement_weekly_rows(connection, schema, family, rows):
+    """Bind optional retained extras to the exact public page, in its transaction.
+
+    A savepoint contains unavailable metadata. The public function alone selects
+    publications; neither current jobs nor equal prices select another version.
+    Only the allowlisted old row fields leave this adapter.
+    """
+    keys = ("version_identity", "market", "instrument", "trading_day")
+
+    def identity(row):
+        return tuple(str(row[k]) for k in keys)
+
+    def same_day(left, right):
+        return date.fromisoformat(str(left)) == date.fromisoformat(str(right))
+
+    def same_clock(left, right):
+        return datetime.fromisoformat(str(left)) == datetime.fromisoformat(str(right))
+
+    try:
+        with (
+            connection.transaction(),
+            connection.cursor(row_factory=dict_row) as cursor,
+        ):
+            details = cursor.execute(
+                sql.SQL("""
+                    WITH wanted AS (
+                        SELECT * FROM jsonb_to_recordset(%s) AS w(
+                            version_identity text,market integer,
+                            instrument text,trading_day date)
+                    )
+                    SELECT b.*,v.content_digest FROM {s}.weekly_bar b
+                    JOIN {s}.weekly_release v USING(family,version_identity)
+                    JOIN wanted w USING(version_identity,market,instrument,trading_day)
+                    WHERE b.family=%s
+                """).format(s=schema),
+                (Jsonb([{k: str(row[k]) for k in keys} for row in rows]), family),
+            ).fetchall()
+        by_key = defaultdict(list)
+        for detail in details:
+            by_key[identity(detail)].append(detail)
+        result = []
+        for row in rows:
+            matches = by_key[identity(row)]
+            fields = {}
+            if len(matches) == 1:
+                detail = matches[0]
+                extra = detail["extra"]
+                source_day = row.get("source_trading_day", row.get("source_native_day"))
+                if (
+                    detail["family"] == family
+                    and detail["content_digest"] == row["content_digest"]
+                    and all(
+                        same_day(detail[k], row[k]) for k in ("week_start", "week_end")
+                    )
+                    and same_day(detail["source_native_day"], source_day)
+                    and same_clock(detail["received_at"], row["received_at"])
+                    and detail["is_final"] is row["is_final"]
+                    and row.get("received_at_raw") is not None
+                    and extra.get("received_at") == row["received_at_raw"]
+                    and all(
+                        detail[k] == row[k + "_native"]
+                        for k in ("open", "high", "low", "close", "volume", "amount")
+                    )
+                    and (
+                        "raw_sha256" not in row
+                        or row["raw_sha256"] == extra.get("raw_sha256")
+                    )
+                ):
+                    fields = retained_weekly_fields(extra)
+            result.append(dict(row, **fields))
+        return result
+    except psycopg.Error, ContractError, KeyError, ValueError, TypeError:
+        return rows
+
 
 BATCH = """
     SELECT count(*)::integer AS size, jsonb_agg(to_jsonb(w)) AS items
@@ -57,6 +140,30 @@ class PostgresStockWeekly:
             (cutoff, fixed),
         )
         return row[0]["version_identity"] if row else None
+
+    def weekly_evidence(self, rows):
+        # Discover the installed public binding, as the existing lineage reader
+        # does. Never embed a host-specific canonical schema or archive path.
+        try:
+            with self.connection.transaction():
+                signature = self.schema.as_string() + (
+                    ".weekly_at(timestamptz,integer,text,date,date,text,integer,integer)"
+                )
+                definition = self.fetch(
+                    "SELECT pg_get_functiondef(%s::regprocedure) AS definition",
+                    (signature,),
+                )[0]["definition"]
+                bindings = re.findall(
+                    r'\bFROM\s+"?([a-z_][a-z0-9_]{0,62})"?\."?weekly_facts_at"?\s*\(',
+                    definition,
+                    flags=re.IGNORECASE,
+                )
+                require(len(bindings) == 1, "stock_weekly_binding_not_unique")
+                return supplement_weekly_rows(
+                    self.connection, sql.Identifier(bindings[0]), "stock", rows
+                )
+        except psycopg.Error, ContractError, KeyError, ValueError, TypeError:
+            return rows
 
     def bars(
         self,

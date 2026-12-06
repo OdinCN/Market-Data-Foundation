@@ -269,6 +269,20 @@ class FundRosterReader:
     def __init__(self, store, *, clock=lambda: datetime.now(UTC)):
         self.store, self.clock = store, clock
 
+    def instruments(self, *, as_of=None):
+        cutoff = as_of if as_of is not None else self.clock()
+        instant(cutoff)
+        rows = self.store.etf_daily_ranges(cutoff)
+        return dict(
+            rows=rows,
+            as_of=cutoff,
+            provider_requests=0,
+            query_defaults=dict(
+                start=min((row["start"] for row in rows), default=None),
+                end=max((row["end"] for row in rows), default=None),
+            ),
+        )
+
     def query(
         self,
         *,

@@ -11,9 +11,13 @@ from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.historical.index_relational_reader import (
     IndexRelationalUnavailable,
 )
-from market_data_foundation.historical.index_roster_contract import PREFIX
+from market_data_foundation.historical.index_roster_contract import (
+    PREFIX,
+    QUALIFICATION,
+)
 
 _PIN = {"as_of", "snapshot_id", "coverage_snapshot_id"}
+_LEGACY_QUERY_PARAMETERS = _PIN | {"search", "offset", "limit"}
 _FILTERS = {
     "view",
     "series",
@@ -73,7 +77,7 @@ def _read_filters(q, fields):
     return params
 
 
-def catalog_router(reader=None, *, read_session=None):
+def catalog_router(reader=None, *, read_session=None, strategy_path=None):
     router = APIRouter(prefix=PREFIX, tags=["tdx-index-roster"])
     if read_session is None and reader is not None:
         read_session = partial(nullcontext, reader)
@@ -81,6 +85,8 @@ def catalog_router(reader=None, *, read_session=None):
     def run(method, request, fields):
         try:
             params = _read_filters(request.query_params, fields)
+            if method == "query" and _LEGACY_QUERY_PARAMETERS.issuperset(params):
+                params["legacy_wire"] = True
             if read_session is None:
                 raise IndexRelationalUnavailable(
                     "tdx_index_directory_runtime_not_assembled"
@@ -113,6 +119,16 @@ def catalog_router(reader=None, *, read_session=None):
             "picker",
             request,
             _PIN | {"search", "official_id", "security_id", "offset", "limit"},
+        )
+
+    @router.get("/status")
+    def status():
+        return dict(
+            assembled=read_session is not None,
+            collect=False,
+            strategy=strategy_path("index-list") if strategy_path else None,
+            provider_requests=0,
+            qualification=QUALIFICATION,
         )
 
     @router.get("/help")

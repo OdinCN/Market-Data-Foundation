@@ -5,9 +5,13 @@ from contextlib import contextmanager
 
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from market_data_foundation.canonical.model import require
-from market_data_foundation.historical.tdx_board_kline import BoardKline
+from market_data_foundation.historical.tdx_board_kline import (
+    BoardKline,
+    weekly_row_key,
+)
 
 # Only the source's classified views are used for names and ordinary board identity.
 # Their union includes research identities missing from the default combined view.
@@ -76,8 +80,9 @@ WEEKLY = """
 
 
 class PostgresBoardKlineStore:
-    def __init__(self, connection, schema):
+    def __init__(self, connection, schema, *, canonical_schema=None):
         self.connection, self.schema = connection, sql.Identifier(schema)
+        self.canonical = sql.Identifier(canonical_schema) if canonical_schema else None
 
     def fetch(self, statement, params):
         with self.connection.cursor(row_factory=dict_row) as cursor:
@@ -201,6 +206,89 @@ class PostgresBoardKlineStore:
             statement, dict(params, start=start, end=end, offset=offset, limit=limit)
         )[0]
 
+    def legacy_weekly_evidence(self, rows):
+        if not rows or self.canonical is None:
+            return {}
+        fields = (
+            "version_identity",
+            "ordinal",
+            "trading_day",
+            "quote_code",
+            "raw_sha256",
+            "snapshot_available_at",
+            "first_available_at",
+        )
+        selected = [{key: row[key] for key in fields} for row in rows]
+        retained = self.fetch(
+            sql.SQL(
+                """SELECT b.version_identity,b.ordinal,q.quote_code,b.extra,
+                       published.usable_iso AS snapshot_available_at,
+                       CASE WHEN q.first_available_at=q.snapshot_available_at
+                            THEN published.usable_iso ELSE first.usable_iso
+                       END AS first_available_at
+                   FROM jsonb_to_recordset(%s) AS q(
+                       version_identity text,ordinal bigint,trading_day date,
+                       quote_code text,raw_sha256 text,
+                       snapshot_available_at timestamptz,first_available_at timestamptz
+                   )
+                   JOIN {schema}.weekly_bar b ON b.family='sector' AND b.market=1
+                       AND b.version_identity=q.version_identity AND b.ordinal=q.ordinal
+                       AND b.trading_day=q.trading_day
+                       AND 'sh' || b.instrument=q.quote_code
+                       AND b.extra->>'raw_sha256' IS NOT DISTINCT FROM q.raw_sha256
+                   LEFT JOIN LATERAL (
+                       SELECT p.usable_iso FROM {schema}.weekly_publication p
+                       WHERE p.family=b.family AND p.version_identity=b.version_identity
+                           AND p.usable_at=q.snapshot_available_at
+                       ORDER BY p.decision_at,p.publication_id LIMIT 1
+                   ) published ON true
+                   LEFT JOIN LATERAL (
+                       SELECT p.usable_iso
+                       FROM {schema}.weekly_bar earlier
+                       JOIN {schema}.weekly_publication p USING(family,version_identity)
+                       WHERE q.first_available_at<q.snapshot_available_at
+                           AND p.usable_at=q.first_available_at
+                           AND (earlier.family,earlier.market,
+                                earlier.instrument,earlier.trading_day)
+                               =(b.family,b.market,b.instrument,b.trading_day)
+                           AND (earlier.open,earlier.high,earlier.low,
+                                earlier.close,earlier.volume,earlier.amount)
+                               =(b.open,b.high,b.low,b.close,b.volume,b.amount)
+                           AND earlier.extra::jsonb=b.extra::jsonb
+                       ORDER BY p.version_identity COLLATE "C",
+                                p.decision_at,p.publication_id
+                       LIMIT 1
+                   ) first ON true"""
+            ).format(schema=self.canonical),
+            (Jsonb(selected),),
+        )
+        fallback = [
+            row
+            for row in retained
+            if not (
+                row["extra"].get("native_context_summary")
+                or row["extra"].get("native_context_checks")
+            )
+        ]
+        if fallback:
+            release_context = {
+                row["version_identity"]: row["context"] or {}
+                for row in self.fetch(
+                    sql.SQL(
+                        """SELECT version_identity,
+                                  provenance->'native_context' AS context
+                           FROM {schema}.weekly_release
+                           WHERE family='sector' AND version_identity=ANY(%s)"""
+                    ).format(schema=self.canonical),
+                    (sorted({row["version_identity"] for row in fallback}),),
+                )
+            }
+            for row in fallback:
+                row["native_context_checks"] = release_context.get(
+                    row["version_identity"], {}
+                ).get(row["quote_code"], [])
+        return {weekly_row_key(row): row for row in retained}
+
     def instruments(self, params, *, search, offset, limit):
         statement = self.common(params["period"]) + sql.SQL(
             """, held AS (
@@ -213,6 +301,10 @@ class PostgresBoardKlineStore:
                        coalesce(h.quote_code,'sh' || m.code) AS code,
                        coalesce(h.quote_code,'sh' || m.code) AS quote_code,
                        coalesce(m.category,h.category) AS category,
+                       CASE WHEN m.sector_id IS NULL THEN '[]'::jsonb
+                            ELSE jsonb_build_array(jsonb_build_object(
+                                'sector_id',m.sector_id,'category',m.category,
+                                'name',m.name)) END AS memberships,
                        h.start,h."end",
                        CASE WHEN m.sector_id IS NULL THEN 'retained_identity'
                             ELSE 'published_directory' END AS identity_evidence
@@ -243,12 +335,21 @@ class PostgresBoardKlineStore:
         )[0]
 
 
-def board_kline_session(public_schema, *, connector=None):
+def board_kline_session(public_schema, *, canonical_schema=None, connector=None):
     require(
         isinstance(public_schema, str)
         and len(public_schema) <= 63
         and re.fullmatch(r"mdf_sector(?:_[a-z0-9_]+)?", public_schema),
         "unsafe_board_kline_public_namespace",
+    )
+    require(
+        canonical_schema is None
+        or (
+            isinstance(canonical_schema, str)
+            and len(canonical_schema) <= 63
+            and re.fullmatch(r"mdf_[a-z0-9_]+", canonical_schema)
+        ),
+        "unsafe_board_kline_canonical_namespace",
     )
     if connector is None:
         from market_data_foundation.storage.tdx_p0 import connect
@@ -264,7 +365,10 @@ def board_kline_session(public_schema, *, connector=None):
             connection.execute("SET LOCAL statement_timeout = '15s'")
             now = connection.execute("SELECT transaction_timestamp()").fetchone()[0]
             yield BoardKline(
-                PostgresBoardKlineStore(connection, public_schema), lambda: now
+                PostgresBoardKlineStore(
+                    connection, public_schema, canonical_schema=canonical_schema
+                ),
+                lambda: now,
             )
 
     return read

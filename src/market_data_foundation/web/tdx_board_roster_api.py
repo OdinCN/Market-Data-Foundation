@@ -29,6 +29,7 @@ QUERY = {
     "limit",
 }
 DETAIL = {"sector_id", "snapshot_id", "as_of", "day"}
+LIMITATION = "retained_replay_only; live_sector_executor_not_qualified"
 HELP = dict(
     title=TITLE,
     dataset_id=DEFINITION.identity,
@@ -161,5 +162,13 @@ def board_roster_router(*, read_session=None):
     @router.get("/status")
     def status(request: Request):
         return read(request, "status")
+
+    @router.get("/jobs")
+    def jobs():
+        return dict(jobs=[], collect=False, limitation=LIMITATION)
+
+    @router.get("/strategy")
+    def strategy():
+        return dict(exists=False, enabled=False, strategy=None, limitation=LIMITATION)
 
     return router

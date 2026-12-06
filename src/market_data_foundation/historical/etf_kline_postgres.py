@@ -3,11 +3,16 @@
 from contextlib import contextmanager
 from datetime import date, timedelta
 
+import psycopg
 from psycopg import sql
 
-from market_data_foundation.canonical.model import require
+from market_data_foundation.canonical.model import ContractError, require
+from market_data_foundation.canonical.postgres import validate_schema
 from market_data_foundation.historical.etf_kline import EtfKline
 from market_data_foundation.historical.fund_roster_postgres import PostgresFundStore
+from market_data_foundation.historical.tdx_stock_weekly_postgres import (
+    supplement_weekly_rows,
+)
 
 MEMBERS = """
     SELECT market,instrument,name FROM {s}.members_at(%(cutoff)s,%(catalog)s)
@@ -24,6 +29,18 @@ NATIVE = """
 
 
 class PostgresEtfKlineStore(PostgresFundStore):
+    def weekly_evidence(self, rows):
+        try:
+            with self.connection.transaction():
+                bindings = self.fetch("SELECT canonical_schema FROM {s}.binding")
+                require(len(bindings) == 1, "fund_lineage_binding_not_unique")
+                schema = validate_schema(bindings[0]["canonical_schema"])
+                return supplement_weekly_rows(
+                    self.connection, sql.Identifier(schema), "etf", rows
+                )
+        except psycopg.Error, ContractError, KeyError, ValueError, TypeError:
+            return rows
+
     def catalog(self, cutoff, fixed):
         if fixed == "none":
             return "none"

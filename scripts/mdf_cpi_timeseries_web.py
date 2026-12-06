@@ -29,7 +29,12 @@ from market_data_foundation.web.financial_daily_api import (
 from market_data_foundation.web.gdp_runtime import GdpOptions
 from market_data_foundation.web.jolts_runtime import JoltsOptions
 from market_data_foundation.web.m3_runtime import M3Options
-from market_data_foundation.web.pce_dev_host import CANDIDATE_LISTENER
+from market_data_foundation.web.pce_dev_host import (
+    CANDIDATE_LISTENER,
+    CANDIDATE_ORIGIN,
+    FULL_WORKBENCH_READ_LISTENER,
+    FULL_WORKBENCH_READ_ORIGIN,
+)
 from market_data_foundation.web.readonly_host import (
     ReadonlySettings,
     admitted_package_save,
@@ -81,6 +86,8 @@ class TimeSeriesHandler(CandidateHandler):
         app = getattr(getattr(self, "server", None), "app", None)
         if app is not None:
             request = Request(dict(request.scope, app=app))
+        if self.origin == FULL_WORKBENCH_READ_ORIGIN:
+            return admitted(request, origin=self.origin)
         if self.origin in {TDX_ORIGIN, "http://192.168.10.20:18767"}:
             if admitted_tdx_write(request, origin=self.origin) or (
                 request.method in {"GET", "HEAD"}
@@ -145,10 +152,32 @@ class TimeSeriesHandler(CandidateHandler):
     do_PUT = PreviewHandler.dispatch
 
 
+class FullWorkbenchReadHandler(TimeSeriesHandler):
+    origin = FULL_WORKBENCH_READ_ORIGIN
+    listener = FULL_WORKBENCH_READ_LISTENER
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opt-in-timeseries-web", action="store_true", required=True)
     parser.add_argument("--tdx-state-directory", type=Path)
+    parser.add_argument(
+        "--calendar-read-factory",
+        help="Trusted module:factory returning independent CalendarReadHost bindings",
+    )
+    parser.add_argument(
+        "--tdx-stock-local-read",
+        action="store_true",
+        help="Read local stock daily bars and roster on read-only 18768",
+    )
+    parser.add_argument(
+        "--tdx-execution-schema",
+        help="Existing canonical ETF/index replay publications; GET only",
+    )
+    parser.add_argument(
+        "--tdx-workbench-schema",
+        help="Existing live_jobs/live_strategies archive; GET only, no executor",
+    )
     parser.add_argument(
         "--tdx-fund-public-schema",
         help="Existing fund public read schema; installs nothing and starts no worker",
@@ -202,8 +231,14 @@ def main():
         action="store_true",
         help="Opt in to existing capability-gated Macro operations on TDX DEV 18766",
     )
-    parser.add_argument(
+    listener_mode = parser.add_mutually_exclusive_group()
+    listener_mode.add_argument(
         "--tdx-dev-port", type=int, choices=(18766, 18767), default=18766
+    )
+    listener_mode.add_argument(
+        "--full-workbench-read-only",
+        action="store_true",
+        help="Use the fixed LAN 18768 listener with retained reads only",
     )
     parser.add_argument("--tdx-workers", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--worker-window-state", type=Path)
@@ -297,6 +332,29 @@ def main():
     parser.add_argument("--financial-state-directory", type=Path)
     parser.add_argument("--allow-financial-strategy", action="store_true")
     args = parser.parse_args()
+    if args.tdx_stock_local_read and not args.full_workbench_read_only:
+        parser.error("--tdx-stock-local-read requires --full-workbench-read-only")
+    if args.full_workbench_read_only and (
+        any(
+            value
+            and name.startswith("allow_")
+            and not (name.endswith("_local_read") or name == "allow_financial_read")
+            for name, value in vars(args).items()
+        )
+        or any(
+            (
+                args.worker_window_state,
+                args.tdx_state_directory,
+                args.tdx_driver,
+                args.tdx_endpoint,
+                args.tdx_etf_weekly_driver,
+                args.tdx_etf_weekly_driver_sha256,
+            )
+        )
+    ):
+        parser.error(
+            "18768 read-only profile prohibits collection, source and worker bindings"
+        )
     if args.allow_unified_dev_macro_operations and (
         args.tdx_state_directory is None or args.tdx_dev_port != 18766
     ):
@@ -454,7 +512,8 @@ def main():
         )
 
         board_kline_read_session = board_kline_session(
-            args.tdx_board_kline_public_schema
+            args.tdx_board_kline_public_schema,
+            canonical_schema=args.tdx_board_roster_schema,
         )
     board_statistics_read_session = None
     if args.tdx_board_statistics_public_schema:
@@ -483,9 +542,20 @@ def main():
         fund_roster_read_session = fund_roster_session(
             args.tdx_fund_public_schema, index_schema=args.tdx_index_roster_schema
         )
+    calendar_read_host = None
+    if args.calendar_read_factory:
+        from market_data_foundation.web.ashare_calendar_read import (
+            load_calendar_read_host,
+        )
+
+        calendar_read_host = load_calendar_read_host(args.calendar_read_factory)
     app = create_timeseries_preview(
         settings,
+        calendar_read_host=calendar_read_host,
         tdx_runtime=tdx_runtime,
+        tdx_stock_local_read=args.tdx_stock_local_read,
+        tdx_execution_schema=args.tdx_execution_schema,
+        tdx_workbench_schema=args.tdx_workbench_schema,
         index_roster_read_session=index_roster_read_session,
         index_kline_read_session=index_kline_read_session,
         fund_roster_read_session=fund_roster_read_session,
@@ -496,9 +566,13 @@ def main():
         board_statistics_read_session=board_statistics_read_session,
         stock_weekly_read_session=stock_weekly_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
-        dev_origin=tdx_runtime.options.origin
-        if tdx_runtime
-        else "http://192.168.10.20:18761",
+        dev_origin=(
+            FULL_WORKBENCH_READ_ORIGIN
+            if args.full_workbench_read_only
+            else tdx_runtime.options.origin
+            if tdx_runtime
+            else CANDIDATE_ORIGIN
+        ),
         worker_control=DevWorkerControl(args.worker_window_state)
         if args.worker_window_state
         else None,
@@ -582,7 +656,9 @@ def main():
     # can inspect the durable running record while one POST waits on a provider.
     listener = CANDIDATE_LISTENER
     handler = TimeSeriesHandler
-    if tdx_runtime:
+    if args.full_workbench_read_only:
+        listener, handler = FULL_WORKBENCH_READ_LISTENER, FullWorkbenchReadHandler
+    elif tdx_runtime:
 
         class TdxHandler(TimeSeriesHandler):
             body_limit = 160000

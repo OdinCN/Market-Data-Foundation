@@ -109,6 +109,10 @@ class Store:
     def schedule(self, start, end, cutoff, period):
         return dict(open_sessions=0, unknown_days=0, unclosed_sessions=0)
 
+    def weekly_evidence(self, rows):
+        # This source-access fixture has no supplemental retained metadata.
+        return rows
+
     def weekly_readthrough_context(
         self, cutoff, catalog_version, market, instrument, start, end
     ):
@@ -239,7 +243,7 @@ def test_week_compatibility_fills_only_missing_week_and_keeps_partial_live_row(o
     assert len(store.page_calls) == len(store.context_calls) == 1
     assert filled["provider_requests"] == 1
     assert filled["version"] == VERSION
-    assert filled["catalog_version"] == CATALOG
+    assert "catalog_version" not in filled
     assert filled["next_offset"] is None
     assert filled["total"] == 2
     assert filled["readthrough"]["state"] == "FILLED"
@@ -260,13 +264,13 @@ def test_week_compatibility_fills_only_missing_week_and_keeps_partial_live_row(o
     assert transient["is_final"] is False and transient["is_complete"] is False
     assert transient["bar_state"] == "partial"
     assert transient["open"] == 1020
-    assert transient["received_at_raw"] == SOURCE_RECEIVED
+    assert transient["received_at"] == SOURCE_RECEIVED
+    assert "received_at_raw" not in transient and "publication_id" not in transient
     for key in (
         "version",
         "available_at",
         "first_available_at",
         "snapshot_available_at",
-        "publication_id",
     ):
         assert transient[key] is None
 

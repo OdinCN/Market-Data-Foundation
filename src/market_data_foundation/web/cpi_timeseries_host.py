@@ -1,5 +1,6 @@
 """Opt-in DEV composition of capability-specific monthly time-series Hosts."""
 
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -116,7 +117,9 @@ class TimeSeriesPackages(PackageHost):
                                 ),
                                 "plan": Eligibility(
                                     allowed=bool(
-                                        tdx and tdx.strategy.read()["worker_online"]
+                                        tdx
+                                        and tdx.strategy is not None
+                                        and tdx.strategy.read()["worker_online"]
                                     ),
                                     reasons=["tdx_resident_executor_observed"],
                                 ),
@@ -1448,6 +1451,7 @@ def create_timeseries_preview(
     worker_control=None,
     financial_options=None,
     tdx_runtime=None,
+    tdx_stock_local_read=False,
     index_roster_read_session=None,
     index_kline_read_session=None,
     fund_roster_read_session=None,
@@ -1457,20 +1461,82 @@ def create_timeseries_preview(
     board_kline_read_session=None,
     board_statistics_read_session=None,
     stock_weekly_read_session=None,
+    calendar_read_host=None,
+    tdx_execution_read_session=None,
+    tdx_workbench_read_session=None,
+    tdx_execution_schema=None,
+    tdx_workbench_schema=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
 ):
     if enabled is not True:
         raise ValueError("cpi_timeseries_web_opt_in_required")
-    from market_data_foundation.web.pce_dev_host import UNIFIED_DEV_ORIGIN
+    from market_data_foundation.web.pce_dev_host import (
+        FULL_WORKBENCH_READ_ORIGIN,
+        UNIFIED_DEV_ORIGIN,
+    )
+
+    full_workbench_read_only = dev_origin == FULL_WORKBENCH_READ_ORIGIN
+    if type(tdx_stock_local_read) is not bool or (
+        tdx_stock_local_read and not full_workbench_read_only
+    ):
+        raise ValueError("tdx_stock_local_read_requires_18768")
+    if full_workbench_read_only and (
+        settings.package_config_save
+        or tdx_runtime is not None
+        or etf_weekly_readthrough is not None
+        or worker_control is not None
+        or any(
+            options.get(name)
+            for name in (
+                "allow_collect",
+                "ppi_allow_collect",
+                "pce_allow_collect",
+                "employment_allow_collect",
+                "consumption_allow_collect",
+                "retail_allow_collect",
+                "retail_allow_source",
+                "m3_query_host",
+            )
+        )
+        or any(
+            getattr(spec, permission, False)
+            for spec in (
+                financial_options,
+                options.get("gdp_options"),
+                options.get("claims_options"),
+                options.get("jolts_options"),
+                options.get("m3_options"),
+            )
+            for permission in ("allow_collect", "allow_source", "allow_strategy")
+        )
+    ):
+        raise ValueError("full_workbench_read_only_options")
 
     if type(allow_unified_dev_macro_operations) is not bool or (
         allow_unified_dev_macro_operations and dev_origin != UNIFIED_DEV_ORIGIN
     ):
         raise ValueError("unified_dev_macro_operations_require_18766")
     runtime = TimeSeriesRuntime(settings, **options)
-    if tdx_runtime is not None and dev_origin == UNIFIED_DEV_ORIGIN:
+    if tdx_stock_local_read:
+        from market_data_foundation.storage.tdx_p0 import PgStore
+        from market_data_foundation.web.tdx_daily_api import LocalDailyRuntime
+
+        tdx_runtime = LocalDailyRuntime(
+            PgStore(
+                partial(
+                    runtime.connect,
+                    **runtime.profile.connection_kwargs(),
+                    autocommit=True,
+                    connect_timeout=5,
+                    options="-c statement_timeout=3000",
+                )
+            )
+        )
+    if full_workbench_read_only or (
+        tdx_runtime is not None and dev_origin == UNIFIED_DEV_ORIGIN
+    ):
         from market_data_foundation.web.native_package_store import NativePackageStore
 
         runtime.packages.store = NativePackageStore(
@@ -1564,7 +1630,11 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_daily_api import admitted_tdx_write, tdx_router
 
     app.include_router(
-        tdx_router(tdx_runtime, stock_weekly_read_session=stock_weekly_read_session)
+        tdx_router(
+            tdx_runtime,
+            stock_weekly_read_session=stock_weekly_read_session,
+            readonly_profile=full_workbench_read_only,
+        )
     )
     from market_data_foundation.web.tdx_stock_weekly_api import (
         PREFIX as STOCK_WEEKLY_PREFIX,
@@ -1574,14 +1644,35 @@ def create_timeseries_preview(
     app.include_router(stock_weekly_router(read_session=stock_weekly_read_session))
     from market_data_foundation.web.tdx_roster_api import roster_router
 
-    app.include_router(roster_router(tdx_runtime))
+    app.include_router(
+        roster_router(tdx_runtime, readonly_profile=full_workbench_read_only)
+    )
     from market_data_foundation.web.tdx_index_catalog_api import catalog_router
+    from market_data_foundation.web.tdx_workbench_reads import register_workbench_reads
 
-    app.include_router(catalog_router(read_session=index_roster_read_session))
+    strategy_path = register_workbench_reads(
+        app,
+        runtime=runtime,
+        execution_schema=tdx_execution_schema,
+        workbench_schema=tdx_workbench_schema,
+        execution_session=tdx_execution_read_session,
+        index_roster_read_session=index_roster_read_session,
+        workbench_session=tdx_workbench_read_session,
+        calendar_host=calendar_read_host,
+    )
+    app.include_router(
+        catalog_router(
+            read_session=index_roster_read_session, strategy_path=strategy_path
+        )
+    )
 
     from market_data_foundation.web.fund_roster_api import fund_roster_router
 
-    app.include_router(fund_roster_router(read_session=fund_roster_read_session))
+    app.include_router(
+        fund_roster_router(
+            read_session=fund_roster_read_session, strategy_path=strategy_path
+        )
+    )
     from market_data_foundation.web.tdx_index_kline_api import kline_router
 
     app.include_router(kline_router(read_session=index_kline_read_session))
@@ -1591,6 +1682,7 @@ def create_timeseries_preview(
         etf_kline_router(
             read_session=etf_kline_read_session,
             weekly_readthrough=etf_weekly_readthrough,
+            strategy_path=strategy_path,
         )
     )
     from market_data_foundation.web.tdx_board_roster_api import board_roster_router
@@ -1606,11 +1698,36 @@ def create_timeseries_preview(
     app.include_router(
         board_statistics_router(read_session=board_statistics_read_session)
     )
+    from market_data_foundation.web.ashare_calendar_api import calendar_router
+
+    app.include_router(calendar_router(calendar_read_host))
     app.state.tdx_runtime = tdx_runtime
     app.state.timeseries_runtime = runtime
+    if full_workbench_read_only:
+        app.router.routes[:] = [
+            route
+            for route in app.router.routes
+            if getattr(route, "methods", None) is None
+            or route.methods <= {"GET", "HEAD"}
+        ]
 
     @app.middleware("http")
     async def boundary(request, call_next):
+        if full_workbench_read_only and not admitted(request, origin=dev_origin):
+            read_method = request.method in {"GET", "HEAD"}
+            return JSONResponse(
+                {
+                    "status": "NOT_AVAILABLE",
+                    "classification": "operator_not_authorized"
+                    if read_method
+                    else "method_not_allowed",
+                },
+                403 if read_method else 405,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         config_put = settings.package_config_save and (
             admitted_package_save(request) or admitted_package_verify(request)
         )
@@ -1701,6 +1818,8 @@ def create_timeseries_preview(
                 (
                     *prefixes,
                     INDEX_ROSTER_PREFIX,
+                    "/api/r5/tdx/live-workbench/",
+                    "/api/r5/tdx/index/daily/",
                     fund_roster_contract.PREFIX,
                     index_kline_contract.PREFIX,
                     index_kline_contract.INSTRUMENTS,
