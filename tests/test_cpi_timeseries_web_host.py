@@ -316,7 +316,12 @@ def test_normal_host_exposes_index_directory_only_as_a_local_reader(
             "total": 1,
             "provider_requests": 0,
         }
-        assert http.get(prefix + "/quote").status_code == 404
+        quote = http.get(prefix + "/quote")
+        assert quote.status_code == 503
+        assert (
+            quote.json()["classification"]
+            == "tdx_index_directory_runtime_not_assembled"
+        )
         assert http.post(prefix + "/query", json={}).status_code == 405
         assert http.request("GET", prefix + "/query", content="x").status_code == 400
         denied = http.get(

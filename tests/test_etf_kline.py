@@ -58,8 +58,13 @@ def test_route_defaults_aliases_and_zero_upstream_even_with_legacy_false(router)
     assert day["provider_requests"] == 0 and day["version"] is None
     status, week = invoke(router, "/api/r5/tdx/etf/weekly/query")
     alias, primary = invoke(router, "/api/r5/tdx/etf/daily/query", "period=week")
-    assert status == alias == 200 and primary == week
-    assert week["coverage"]["historical_membership"] == "UNKNOWN"
+    assert status == alias == 200
+    assert primary["coverage"]["historical_membership"] == "UNKNOWN"
+    assert week["coverage"] is None
+    assert week["execution_scope"] is week["execution_request_id"] is None
+    assert "execution_scope" not in primary and "execution_request_id" not in primary
+    assert primary["period"] == week["period"] == "1w"
+    assert primary["version"] == week["version"]
     assert week["missing"]["assessed"] is False
 
 
@@ -215,5 +220,5 @@ def test_week_compatibility_accepts_one_sided_bound_and_false_latest(router):
         "start=2026-05-04&latest=false&local_only=false",
     )
     assert status == 200 and body["period"] == "1w"
-    assert body["calendar"] is None and body["provider_requests"] == 0
+    assert "calendar" not in body and body["provider_requests"] == 0
     assert invoke(router, "/api/r5/tdx/etf/weekly/query", "latest=true")[0] == 400

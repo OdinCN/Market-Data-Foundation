@@ -390,6 +390,19 @@ class PgStore:
             ).fetchone()
             return row[0], True
 
+    def published_calendar_years(self, *, as_of):
+        with self.connector() as conn:
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT year FROM mdf_tdx_daily.p0_trading_calendar "
+                    "WHERE available_at <= %s AND evidence->>'source' IN "
+                    "('state_council_holiday_notice','sse_annual_notice') "
+                    "ORDER BY year",
+                    (as_of,),
+                )
+            ]
+
     def trading_calendar_publication(self, year, *, as_of):
         with self.connector() as conn:
             row = conn.execute(

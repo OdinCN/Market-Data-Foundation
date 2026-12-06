@@ -201,22 +201,25 @@ def test_direct_and_compatibility_queries_with_no_daily_runtime_preserve_pins(
 
 
 @pytest.mark.parametrize(
-    "parameters",
+    ("parameters", "classification"),
     [
-        [("market", "0"), ("market", "1")],
-        {"period": "1d"},
-        {"market": "3"},
-        {"start": "2026-02-30"},
-        {"as_of": "2026-12-05T09:30:00"},
-        {"offset": "1.5"},
-        {"limit": "0"},
-        {"unknown": "value"},
+        ([("market", "0"), ("market", "1")], "tdx_weekly_parameters"),
+        ({"period": "1d"}, "tdx_weekly_period"),
+        ({"market": "3"}, "tdx_weekly_market"),
+        ({"start": "2026-02-30"}, "tdx_invalid_parameter"),
+        ({"as_of": "2026-12-05T09:30:00"}, "tdx_weekly_as_of_zone"),
+        ({"offset": "1.5"}, "tdx_invalid_parameter"),
+        ({"limit": "0"}, "tdx_weekly_pagination"),
+        ({"unknown": "value"}, "tdx_weekly_parameters"),
     ],
 )
-def test_bad_parameters_do_not_enter_weekly_reader(read_client, parameters):
+def test_bad_parameters_do_not_enter_weekly_reader(
+    read_client, parameters, classification
+):
     client, reader = read_client
     body = checked_json(client.get(WEEKLY + "/query", params=parameters), 400)
-    assert body["classification"] == "tdx_stock_weekly_parameters"
+    assert body["classification"] == classification
+    assert body["status"] == "NOT_AVAILABLE"
     assert not reader.calls
 
 
@@ -287,6 +290,7 @@ def test_unavailable_weekly_reader_hides_private_error_text():
     assert body == {
         "classification": "tdx_stock_weekly_read_unavailable",
         "provider_requests": 0,
+        "status": "NOT_AVAILABLE",
     }
 
 
@@ -417,7 +421,14 @@ def test_real_host_shares_week_session_and_enforces_read_boundary(
         results = [
             checked_json(http.get(path), 200 if assembled else 503) for path in paths
         ]
-        assert results[0] == results[1]
+        if assembled:
+            assert results[0]["rows"] == results[1]["rows"]
+            assert results[0]["version"] == results[1]["version"]
+            assert results[1]["coverage"] is None
+            assert results[1]["execution_scope"] is None
+            assert "execution_scope" not in results[0]
+        else:
+            assert results[0] == results[1]
         if assembled:
             assert results[0]["version"] == VERSION
         else:

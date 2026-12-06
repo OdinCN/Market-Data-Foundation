@@ -9,7 +9,20 @@ from fastapi.responses import JSONResponse
 
 from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.historical.tdx_board_kline import CATEGORIES, PERIODS
-from market_data_foundation.historical.tdx_board_kline_contract import PREFIX, TITLE
+from market_data_foundation.historical.tdx_board_kline_contract import (
+    PREFIX,
+    TITLE,
+    WEEKLY,
+)
+from market_data_foundation.web.tdx_board_kline_compat import (
+    HELP as WEEKLY_HELP,
+)
+from market_data_foundation.web.tdx_board_kline_compat import (
+    weekly_openapi,
+    weekly_parameters,
+    weekly_read,
+)
+from market_data_foundation.web.tdx_stock_weekly_api import WEEKLY_VALIDATION_RESPONSE
 
 COMMON = {
     "period",
@@ -56,6 +69,7 @@ HELP = dict(
     ],
     provider_requests=0,
 )
+HELP["endpoints"]["weekly_compatibility"] = WEEKLY + "/query"
 
 
 def response(document, status=200):
@@ -111,42 +125,85 @@ def parameters(request, method):
 
 
 def board_kline_router(*, read_session=None):
-    router = APIRouter(prefix=PREFIX, tags=["tdx-board-native-kline-local"])
+    router = APIRouter(tags=["tdx-board-native-kline-local"])
 
-    def read(request, method):
+    def read(request, method, *, legacy=False):
         try:
-            values = parameters(request, method)
+            values = (
+                weekly_parameters(request, method)
+                if legacy
+                else parameters(request, method)
+            )
             if read_session is None:
                 return response(
                     dict(
                         classification="tdx_board_kline_reader_not_assembled",
                         provider_requests=0,
+                        **({"status": "NOT_AVAILABLE"} if legacy else {}),
                     ),
                     503,
                 )
             with read_session() as reader:
-                document = getattr(reader, method)(**values)
+                document = (
+                    weekly_read(reader, method, values)
+                    if legacy
+                    else getattr(reader, method)(**values)
+                )
             return response(document)
         except ContractError as error:
             classification, status = error.args[0], 400
         except ValueError:
-            classification, status = "tdx_board_kline_parameters", 400
+            classification, status = (
+                ("tdx_invalid_parameter" if legacy else "tdx_board_kline_parameters"),
+                400,
+            )
         except Exception:
             classification, status = "tdx_board_kline_read_unavailable", 503
+        if legacy:
+            classification = {
+                "tdx_board_kline_identity": "tdx_weekly_sector_identity",
+                "tdx_board_kline_range": "tdx_weekly_query_range",
+                "tdx_board_kline_search": "tdx_weekly_search",
+            }.get(classification, classification)
         return response(
-            dict(classification=classification, provider_requests=0), status
+            dict(
+                classification=classification,
+                provider_requests=0,
+                **({"status": "NOT_AVAILABLE"} if legacy else {}),
+            ),
+            status,
         )
 
-    @router.get("/query")
+    @router.get(PREFIX + "/query")
     def query(request: Request):
         return read(request, "query")
 
-    @router.get("/instruments")
+    @router.get(PREFIX + "/instruments")
     def instruments(request: Request):
         return read(request, "instruments")
 
-    @router.get("/help")
+    @router.get(PREFIX + "/help")
     def help():
         return response(HELP)
+
+    @router.get(
+        WEEKLY + "/query",
+        responses={422: WEEKLY_VALIDATION_RESPONSE},
+        openapi_extra=weekly_openapi("query"),
+    )
+    def weekly_query(request: Request):
+        return read(request, "query", legacy=True)
+
+    @router.get(
+        WEEKLY + "/instruments",
+        responses={422: WEEKLY_VALIDATION_RESPONSE},
+        openapi_extra=weekly_openapi("instruments"),
+    )
+    def weekly_instruments(request: Request):
+        return read(request, "instruments", legacy=True)
+
+    @router.get(WEEKLY + "/help", responses={422: WEEKLY_VALIDATION_RESPONSE})
+    def weekly_help():
+        return response(WEEKLY_HELP)
 
     return router

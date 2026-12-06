@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 
 from market_data_foundation.canonical.model import instant, require
+from market_data_foundation.historical.tdx_stock_weekly import retained_weekly_fields
 
 PERIODS = {"1d": "1d", "day": "1d", "1w": "1w", "week": "1w"}
 
@@ -15,7 +16,7 @@ class EtfReadUnavailable(RuntimeError):
         super().__init__(classification)
 
 
-def public_bar(item, period):
+def public_bar(item, period, *, legacy=False):
     """Only the inspected public SQL columns are response inputs."""
     row = {
         key: item.get(key)
@@ -72,6 +73,12 @@ def public_bar(item, period):
             else None,
         )
     if period == "1w":
+        # Day-function columns need not exist in a native weekly record. Preserve
+        # absence here so the old endpoint does not manufacture null facts.
+        if legacy:
+            for key in ("source_event_time", "sdk"):
+                if key not in item:
+                    row.pop(key, None)
         for key in (
             "week_start",
             "week_end",
@@ -90,6 +97,7 @@ def public_bar(item, period):
             is_complete=item["is_final"],
             bar_state="closed" if item["is_final"] else "partial",
         )
+        row.update(retained_weekly_fields(item))
     return row
 
 
@@ -131,6 +139,7 @@ class EtfKline:
         latest="false",
         missing_offset=0,
         missing_limit=100,
+        include_retained_evidence=False,
     ):
         require(period in PERIODS, "tdx_etf_period")
         period = PERIODS[period]
@@ -199,7 +208,12 @@ class EtfKline:
             search=search,
             order=order,
         )
-        rows = [public_bar(row, period) for row in result.pop("rows")]
+        items = result.pop("rows")
+        if period == "1w" and include_retained_evidence and items:
+            items = self.store.weekly_evidence(items)
+        rows = [
+            public_bar(row, period, legacy=include_retained_evidence) for row in items
+        ]
         selected_version = result.pop("version")
         schedule = (
             self.store.schedule(start, end, cutoff, period) if start and end else None

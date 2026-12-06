@@ -27,6 +27,73 @@ class IndexRelationalUnavailable(RuntimeError):
         self.classification = classification
 
 
+def matches_directory_search(row, term):
+    return term in f"{row['instrument']} {row.get('name') or ''}".casefold()
+
+
+def legacy_directory_facets(rows, q):
+    """Preserve old facet scope and ordering, including a zero unclassified bin."""
+    decorated = [contract.decorate(row) for row in rows]
+    publishers = sorted(
+        {
+            identity["publisher"]
+            for row in decorated
+            for identity in row["official_identities"]
+            if identity.get("publisher") is not None
+        }
+    )
+    markets = sorted(
+        {row["quote_market"] for row in decorated if row["quote_market"] is not None}
+    )
+    term = q["search"].casefold()
+    grouped = q["metadata_only"]
+    indices_only = grouped or q["index_category"] != "all"
+    matching = []
+    for row in decorated:
+        if indices_only and row["identity_status"] == "TDX_LOCAL_SERIES":
+            continue
+        if not matches_directory_search(row, term) and not (
+            grouped
+            and any(
+                term in (route.get("name") or "").casefold()
+                for route in row.get("candidate_routes") or []
+            )
+        ):
+            continue
+        matching.append(row)
+    if indices_only:
+        products = {}
+        for row in sorted(
+            matching,
+            key=lambda r: (
+                -len(r.get("tested_periods") or []),
+                r["quote_channel"] != "standard",
+                r["security_id"],
+            ),
+        ):
+            ids = tuple(sorted({m["official_id"] for m in row["official_identities"]}))
+            key = (ids, row["instrument"]) if ids else row["security_id"]
+            products.setdefault(key, row)
+        matching = list(products.values())
+    categories = Counter(row["index_category"] for row in matching)
+    categories.setdefault("unclassified", 0)
+    return dict(
+        index_categories=[
+            dict(value="all", label="全部指数", count=sum(categories.values())),
+            *[
+                dict(
+                    value=key,
+                    label="未分类" if key == "unclassified" else key,
+                    count=count,
+                )
+                for key, count in sorted(categories.items())
+            ],
+        ],
+        publishers=publishers,
+        quote_markets=markets,
+    )
+
+
 class RelationalIndexCatalogReader:
     def __init__(
         self, ledger, *, clock=lambda: datetime.now(UTC), daily_inventory=None
@@ -129,6 +196,33 @@ class RelationalIndexCatalogReader:
         require(not snapshot_id or rows, "tdx_index_directory_snapshot_unavailable")
         return rows[0] if rows else None
 
+    def executions(self, *, as_of=None):
+        """Summarize eligible directory segments without loading original bytes."""
+        from market_data_foundation.canonical.model import instant
+
+        cutoff = self.clock() if as_of is None else as_of
+        instant(cutoff)
+        self.ensure_ready()
+        return self.fetch(
+            """
+            SELECT s.run_identity request_id, s.version_identity version,
+            s.frozen_at created_at,
+            (SELECT count(*) FROM __SCHEMA__.index_directory_row d WHERE
+                d.version_identity=s.version_identity) rows,
+            (SELECT array_agg(DISTINCT d.sdk ORDER BY d.sdk) FROM
+                __SCHEMA__.index_directory_row d WHERE
+                d.version_identity=s.version_identity) sdks,
+            'COMPLETE' state, 'offline_retained_replay' origin,
+            0 provider_requests
+            FROM __SCHEMA__.index_eligible_snapshots(%s) e
+            JOIN __SCHEMA__.index_snapshot s USING(version_identity)
+            WHERE s.definition_identity='mdf.market.tdx.index.roster'
+                AND s.header#>>'{provenance,mode}' IS DISTINCT FROM 'live'
+            ORDER BY s.definition_revision, s.version_identity
+            """,
+            (cutoff,),
+        )
+
     def coverage_context(self, cutoff, upper):
         rows = self.fetch(
             """
@@ -219,6 +313,7 @@ class RelationalIndexCatalogReader:
         limit=100,
         projection="full",
         official_id=None,
+        legacy_wire=False,
     ):
         q = dict(locals())
         q.pop("self")
@@ -237,6 +332,8 @@ class RelationalIndexCatalogReader:
         # publication arrives between individual SQL reads.
         q["upper"] = context["coverage_snapshot_id"]
         q["upper_at"] = context["coverage_available_at"]
+        if legacy_wire:
+            return self.legacy_query(q, snapshot)
         q["search_route"] = search_route(search)
         q["search_ids"] = (
             None if q["search_route"] else self._picker.roster_ids(snapshot, search)
@@ -270,6 +367,7 @@ class RelationalIndexCatalogReader:
         result["official_coverage"] = (
             (snapshot["official_header"] or {}).get("coverage") if snapshot else None
         )
+        result.update(self.legacy_facets(q))
         for label in ("catalog", "filtered"):
             result["coverage_summary"][label] = self.coverage_summary(
                 data[label + "_coverage"]
@@ -314,6 +412,147 @@ class RelationalIndexCatalogReader:
 
     def metadata(self, **filters):
         return self.query(**filters, metadata_only=True)
+
+    def legacy_query(self, q, snapshot):
+        """Page retained quote routes before reading their full source evidence."""
+        directory = self.legacy_directory_rows(q)
+        term = q["search"].casefold()
+        matching = sorted(
+            (r for r in directory if matches_directory_search(r, term)),
+            key=lambda r: (
+                r["market"] if r["market"] is not None else 256,
+                r["instrument"],
+                r["security_id"],
+            ),
+        )
+        offset, limit = q["offset"], q["limit"]
+        page = matching[offset : offset + limit]
+        daily = self.legacy_daily_routes(q, page)
+        routes = [
+            dict(
+                security_id=row["security_id"],
+                tested_periods=(
+                    row["tested_periods"]
+                    if contract.decorate(row)["identity_status"]
+                    == "OFFICIAL_CATALOG_MATCH"
+                    else []
+                ),
+                daily_available=row["security_id"] in daily,
+            )
+            for row in page
+        ]
+        self.prepare_routes(q, routes)
+        return dict(
+            title="指数列表",
+            rows=[self.route_page_row(q, route["security_id"]) for route in routes],
+            total=len(matching),
+            offset=offset,
+            limit=limit,
+            next_offset=offset + limit if offset + limit < len(matching) else None,
+            snapshot_id=q["vid"],
+            available_at=snapshot["available_at"] if snapshot else None,
+            as_of=q["cutoff"],
+            qualification=(
+                snapshot["header"].get("qualification", contract.QUALIFICATION)
+                if snapshot
+                else contract.QUALIFICATION
+            ),
+            provider_requests=0,
+            local_only=True,
+            definition_revision=snapshot["definition_revision"] if snapshot else None,
+            **legacy_directory_facets(directory, q),
+        )
+
+    def legacy_daily_routes(self, q, page):
+        if self.daily_inventory is None or not page:
+            return set()
+        blocked = self.revoked_periods(q)
+        routes = [
+            dict(security_id=row["security_id"], official_id=official_id)
+            for row in page
+            if row["quote_channel"] == "standard"
+            and (row["security_id"], "1d") not in blocked
+            for official_id in row["resolved_official_ids"]
+        ]
+        if not routes:
+            return set()
+        holdings = self.daily_inventory(
+            routes, cutoff=q["cutoff"], upper=q["upper"], upper_at=q["upper_at"]
+        )
+        return {security_id for _, security_id in holdings or ()}
+
+    def legacy_facets(self, q):
+        return legacy_directory_facets(self.legacy_directory_rows(q), q)
+
+    def legacy_directory_rows(self, q):
+        return self.fetch(
+            """
+            WITH events AS MATERIALIZED (
+                SELECT e.*,c.event_summary->'route' route
+                FROM __SCHEMA__.index_effective_event_ids(
+                    %(vid)s,%(cutoff)s,%(upper)s) e
+                JOIN __SCHEMA__.index_coverage_event c
+                    ON c.version_identity=e.version_identity AND c.event_id=e.event_id
+                WHERE e.status='bars'
+            ), incoming AS MATERIALIZED (
+                SELECT DISTINCT ON (security_id) security_id,route
+                FROM events ORDER BY security_id,checked_at,available_at,event_id
+            ), identity_rows AS (
+                SELECT e.security_id,e.official_id,e.record
+                FROM __SCHEMA__.index_route_evidence e
+                WHERE e.version_identity=%(vid)s
+                    AND e.evidence_kind='official_identities'
+                UNION
+                SELECT e.security_id,r->>'official_id',r
+                FROM events e CROSS JOIN LATERAL jsonb_array_elements(
+                    coalesce(e.route->'official_identities','[]')) r
+                WHERE NOT EXISTS(SELECT FROM __SCHEMA__.index_route_evidence old
+                    WHERE old.version_identity=%(vid)s AND old.security_id=e.security_id
+                    AND old.evidence_kind='official_identities'
+                    AND old.official_id=e.official_id)
+            ), identities AS MATERIALIZED (
+                SELECT security_id,jsonb_agg(record ORDER BY official_id) records
+                FROM identity_rows GROUP BY security_id
+            ), directory AS MATERIALIZED (
+                SELECT d.security_id,d.instrument,d.name,d.market,
+                    d.quote_channel,d.quote_market,d.category_hints,
+                    d.record->'candidate_routes' candidate_routes
+                FROM __SCHEMA__.index_directory_row d
+                WHERE d.version_identity=%(vid)s
+                UNION ALL
+                SELECT i.security_id,i.route->>'instrument',i.route->>'name',
+                    (i.route->>'market')::integer,i.route->>'quote_channel',
+                    (i.route->>'quote_market')::integer,
+                    ARRAY(SELECT jsonb_array_elements_text(
+                        coalesce(i.route->'category_hints','[]'))),
+                    i.route->'candidate_routes'
+                FROM incoming i WHERE NOT EXISTS(
+                    SELECT FROM __SCHEMA__.index_directory_row d
+                    WHERE d.version_identity=%(vid)s AND d.security_id=i.security_id)
+            ), resolved AS MATERIALIZED (
+                SELECT official_id,security_id,tested_periods
+                FROM __SCHEMA__.index_resolved_routes(
+                    %(vid)s,%(cutoff)s,%(upper)s)
+            ), members AS MATERIALIZED (
+                SELECT security_id,array_agg(DISTINCT official_id ORDER BY official_id)
+                    official_ids
+                FROM resolved GROUP BY security_id
+            ), periods AS MATERIALIZED (
+                SELECT security_id,array_agg(DISTINCT period ORDER BY period)
+                    tested_periods
+                FROM resolved CROSS JOIN LATERAL unnest(tested_periods) period
+                GROUP BY security_id
+            )
+            SELECT d.*,coalesce(i.records,'[]') official_identities,
+                coalesce(p.tested_periods,'{}'::text[]) tested_periods,
+                coalesce(m.official_ids,'{}'::text[]) resolved_official_ids
+            FROM directory d
+            LEFT JOIN identities i USING(security_id)
+            LEFT JOIN periods p USING(security_id)
+            LEFT JOIN members m USING(security_id)
+            """,
+            q,
+        )
 
     @staticmethod
     def coverage_summary(groups):

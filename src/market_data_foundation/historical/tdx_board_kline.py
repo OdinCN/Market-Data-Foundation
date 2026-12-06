@@ -10,6 +10,69 @@ PERIODS = {"1d": "1d", "day": "1d", "1w": "1w", "week": "1w"}
 CATEGORIES = ("industry", "concept", "style", "region")
 PRICE_FIELDS = ("open", "high", "low", "close")
 NATIVE_UNITS = ("0.001 index point", "lot", "0.001 CNY")
+# Copy only public evidence fields, never an opaque provenance/extra payload.
+WEEKLY_EVIDENCE = (
+    "memberships",
+    "observed_at",
+    "batch_observed_at",
+    "observation_day",
+    "phase",
+    "source",
+    "source_event_time",
+    "source_request_offset",
+    "source_count",
+    "native_context_checks",
+    "native_context_summary",
+    "daily_reconciliation",
+)
+
+
+# The old published row was its retained acquisition fields plus this native
+# and clock projection. Keep the current public row and directory identifiers
+# on the modern endpoint, and never copy an opaque retained JSON object.
+LEGACY_RETAINED_FIELDS = (
+    "security_id",
+    "security_type",
+    "expected_sessions",
+    "daily_reconciliation",
+    "source_event_time",
+    "price_qualification",
+    "native_context",
+    "native_context_reference",
+    "native_context_summary",
+    "source_request_offset",
+    "source_count",
+    "sdk",
+    "memberships",
+)
+LEGACY_PROJECTED_FIELDS = (
+    "market",
+    "instrument",
+    "exchange",
+    "period",
+    "trading_day",
+    "week_start",
+    "week_end",
+    "source_trading_day",
+    "available_at",
+    "first_available_at",
+    "snapshot_available_at",
+    "version",
+    "storage",
+    "is_final",
+    "is_complete",
+    "bar_state",
+    "price_basis",
+    "raw_sha256",
+    *PRICE_FIELDS,
+    "volume",
+    "amount",
+    "price_unit",
+    "prices",
+    "volume_lots",
+    "amount_yuan",
+    "economic_units",
+)
 
 
 def board_identity(value):
@@ -87,6 +150,8 @@ def public_bar(item, period, category):
             version=item["snapshot_id"],
         )
     else:
+        extra = item.get("extra")
+        extra = extra if isinstance(extra, dict) else {}
         row.update(
             {
                 key: item.get(key)
@@ -105,14 +170,58 @@ def public_bar(item, period, category):
                 )
             },
             category=category or next(iter(item["categories"]), None),
+            instrument=item["sector_id"][-6:],
             snapshot_id=item["version_identity"],
             version=item["version_identity"],
             available_at=item["first_available_at"],
             source_trading_day=item["source_native_day"],
-            is_complete=item["is_final"],
-            bar_state="closed" if item["is_final"] else "partial",
+            is_complete=item.get("is_final"),
+            bar_state=(
+                None
+                if item.get("is_final") is None
+                else "closed"
+                if item["is_final"]
+                else "partial"
+            ),
         )
+        row.update({key: item.get(key, extra.get(key)) for key in WEEKLY_EVIDENCE})
+        for key in ("is_complete", "bar_state"):
+            row[key] = item.get(key, extra.get(key, row[key]))
+        if row["native_context_checks"] is None:
+            row["native_context_checks"] = row["native_context_summary"]
     return row
+
+
+def legacy_weekly_bar(item, category, evidence):
+    modern = public_bar(item, "1w", category)
+    row = {key: modern[key] for key in LEGACY_PROJECTED_FIELDS if key in modern}
+    retained = evidence.get("extra", item.get("extra"))
+    retained = retained if isinstance(retained, dict) else {}
+    row.update(
+        {key: retained[key] for key in LEGACY_RETAINED_FIELDS if key in retained}
+    )
+    for key in ("is_complete", "bar_state"):
+        if key in retained:
+            row[key] = retained[key]
+    row["received_at"] = retained.get("received_at", modern["received_at_raw"])
+    if row["received_at"] is None:
+        row["received_at"] = modern["received_at"]
+    if row.get("economic_units") == "go-v1.0.0-native-board-r1":
+        row["economic_units"] = "go-v1.0.0-native-weekly-r1"
+    for key in ("first_available_at", "snapshot_available_at"):
+        if evidence.get(key) is not None:
+            row[key] = evidence[key]
+    row["available_at"] = row["first_available_at"]
+    row["native_context_checks"] = (
+        retained.get("native_context_summary")
+        or retained.get("native_context_checks")
+        or evidence.get("native_context_checks")
+    )
+    return row
+
+
+def weekly_row_key(row):
+    return row["version_identity"], row["ordinal"]
 
 
 def _scaled(value):
@@ -194,6 +303,7 @@ class BoardKline:
         limit=100,
         order="desc",
         local_only="true",
+        legacy_weekly=False,
     ):
         require(local_only in ("true", "false", "0", "1"), "tdx_board_kline_local_only")
         if day is not None and PERIODS.get(period) == "1w":
@@ -228,10 +338,22 @@ class BoardKline:
         response = self.store.bars(
             params, start=start, end=end, offset=offset, limit=limit, order=order
         )
-        response["rows"] = [
-            public_bar(row, params["period"], params["category"])
-            for row in response["rows"]
-        ]
+        if legacy_weekly:
+            require(params["period"] == "1w", "tdx_board_kline_period")
+            evidence = self.store.legacy_weekly_evidence(response["rows"])
+            response["rows"] = [
+                legacy_weekly_bar(
+                    row,
+                    params["category"],
+                    evidence.get(weekly_row_key(row), {}) if evidence else {},
+                )
+                for row in response["rows"]
+            ]
+        else:
+            response["rows"] = [
+                public_bar(row, params["period"], params["category"])
+                for row in response["rows"]
+            ]
         return self.page(params, response, offset, limit)
 
     def instruments(

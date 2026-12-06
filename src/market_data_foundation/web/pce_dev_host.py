@@ -45,6 +45,8 @@ ORIGIN = "http://192.168.10.20:18760"
 LISTENER = ("192.168.10.20", 18760)
 CANDIDATE_ORIGIN = "http://192.168.10.20:18761"
 CANDIDATE_LISTENER = ("192.168.10.20", 18761)
+FULL_WORKBENCH_READ_LISTENER = (CANDIDATE_LISTENER[0], 18768)
+FULL_WORKBENCH_READ_ORIGIN = "http://{}:{}".format(*FULL_WORKBENCH_READ_LISTENER)
 LAN = ipaddress.ip_network("192.168.10.0/24")
 
 
@@ -94,9 +96,23 @@ def admitted(request: Request, *, origin=ORIGIN):
         state = getattr(request.scope.get("app"), "state", None)
         if origin == CANDIDATE_ORIGIN and request.method in {"GET", "HEAD"}:
             origin = getattr(state, "mdf_dev_read_origin", origin)
+        if origin == FULL_WORKBENCH_READ_ORIGIN and (
+            getattr(state, "mdf_dev_read_origin", None) != origin
+            or request.method not in {"GET", "HEAD"}
+            or request.headers.getlist("content-length") not in ([], ["0"])
+            or "transfer-encoding" in request.headers
+            or any(
+                name.startswith("x-forwarded-")
+                or name in {"x-real-ip", "proxy-authorization"}
+                for name in request.headers
+            )
+            or len(request.headers.getlist("sec-fetch-site")) > 1
+        ):
+            return False
         if origin not in {
             ORIGIN,
             CANDIDATE_ORIGIN,
+            FULL_WORKBENCH_READ_ORIGIN,
             "http://192.168.10.20:18766",
             "http://192.168.10.20:18767",
         }:

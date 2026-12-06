@@ -5,6 +5,7 @@ from dataclasses import replace
 from market_data_foundation.historical import tdx_board_roster_contract
 
 PREFIX = "/api/r5/tdx/sector/daily"
+WEEKLY = "/api/r5/tdx/sector/weekly"
 TITLE = "TDX 板块原生 K 线"
 CAPABILITY_ID = "sector_daily_native"
 
