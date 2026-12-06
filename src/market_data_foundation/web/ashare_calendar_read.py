@@ -72,14 +72,17 @@ class CalendarJsonJobs:
         if not self.directory.is_dir():
             raise CalendarReadUnavailable("calendar_jobs_read_unavailable")
 
-    def read(self, identity):
+    def path(self, identity):
         try:
             valid = str(UUID(identity)) == identity
         except ValueError, TypeError, AttributeError:
             valid = False
         require(valid, "calendar_request_identity")
+        return self.directory / (identity + ".json")
+
+    def read(self, identity):
+        path = self.path(identity)
         self._directory()
-        path = self.directory / (identity + ".json")
         try:
             if path.is_symlink():
                 raise ValueError

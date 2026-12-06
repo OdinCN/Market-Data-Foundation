@@ -1,11 +1,13 @@
-"""GET compatibility for the unified A-share calendar; no write executor."""
+"""Unified A-share calendar routes with an explicit isolated write binding."""
 
+import re
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.historical.ashare_calendar import (
@@ -21,10 +23,46 @@ from market_data_foundation.web.ashare_calendar_read import (
     CalendarReadUnavailable,
     ScopedTradeHistory,
 )
+from market_data_foundation.web.gdp_api import body
+from market_data_foundation.web.pce_dev_host import admitted_local_operator
+from market_data_foundation.web.tdx_daily_api import tdx_failure
+
+_WRITE_PATHS = {PREFIX + "/jobs", PREFIX + "/strategy"}
 
 
-def calendar_router(host=None):
+def admitted_calendar(request, *, origin):
+    if not admitted_local_operator(request, origin=origin):
+        return False
+    headers = request.headers
+    length = headers.getlist("content-length")
+    if (
+        "transfer-encoding" in headers
+        or len(headers.getlist("sec-fetch-site")) > 1
+        or any(
+            name.startswith("x-forwarded-")
+            or name in {"x-real-ip", "proxy-authorization"}
+            for name in headers
+        )
+    ):
+        return False
+    if request.method in {"GET", "HEAD"}:
+        return length in ([], ["0"])
+    path = request.scope["path"]
+    return (
+        request.method == "POST"
+        and path in _WRITE_PATHS
+        and request.scope.get("raw_path") in (None, path.encode("ascii"))
+        and not request.scope["query_string"]
+        and headers.getlist("origin") == [origin]
+        and headers.getlist("content-type") == ["application/json"]
+        and (not length or (len(length) == 1 and re.fullmatch(r"[0-9]+", length[0])))
+    )
+
+
+def calendar_router(host=None, *, write_binding=None):
     router = APIRouter(prefix=PREFIX, tags=["ashare-calendar"])
+    if write_binding is not None:
+        host = write_binding
 
     def failure(error):
         if isinstance(error, CalendarReadUnavailable):
@@ -119,9 +157,13 @@ def calendar_router(host=None):
             semantics=(
                 "国务院公告用于提前排程，交易所年度及追加公告用于确认、更正。"
                 "缺少已发布年度时保留未知。历史正成交量可用于核验开市。"
-                "本装配只读；年度、成交、任务与策略分别绑定，不提供采集提交。"
+                + (
+                    "手动刷新读取选定区间涉及的完整年度。"
+                    if write_binding is not None
+                    else "本装配只读；年度、成交、任务与策略分别绑定，不提供采集提交。"
+                )
             ),
-            write_eligible=False,
+            **({"write_eligible": False} if write_binding is None else {}),
         )
 
     @router.get("/status")
@@ -132,7 +174,11 @@ def calendar_router(host=None):
                 year = now.astimezone(ZoneInfo("Asia/Shanghai")).year
                 years = published_calendar_facts(store, as_of=now)
             try:
-                strategy = host.strategy()
+                strategy = (
+                    write_binding.strategy(years=years)
+                    if write_binding is not None
+                    else host.strategy()
+                )
             except CalendarReadUnavailable as error:
                 strategy = dict(
                     status="NOT_AVAILABLE", classification=error.classification
@@ -140,7 +186,11 @@ def calendar_router(host=None):
             return dict(
                 asset=ASSET,
                 capability_enabled=strategy.get("capability_enabled"),
-                write_eligible=False,
+                write_eligible=bool(
+                    write_binding is not None
+                    and strategy.get("worker_online")
+                    and strategy.get("capability_enabled")
+                ),
                 maintenance_error=strategy.get("maintenance_error"),
                 defaults=dict(start=f"{year}-01-01", end=f"{year + 1}-12-31"),
                 years=years,
@@ -176,5 +226,27 @@ def calendar_router(host=None):
             return host.strategy()
         except Exception as error:
             return failure(error)
+
+    if write_binding is not None:
+
+        async def execute(request, operation):
+            try:
+                require(
+                    admitted_calendar(request, origin=write_binding.origin)
+                    and await run_in_threadpool(write_binding.worker_online) is True,
+                    "calendar_not_authorized",
+                )
+                command = await body(request)
+                return await run_in_threadpool(operation, command)
+            except Exception as error:
+                return tdx_failure(error)
+
+        @router.post("/jobs", status_code=202)
+        async def submit(request: Request):
+            return await execute(request, write_binding.jobs.submit)
+
+        @router.post("/strategy")
+        async def update_strategy(request: Request):
+            return await execute(request, write_binding.update_strategy)
 
     return router

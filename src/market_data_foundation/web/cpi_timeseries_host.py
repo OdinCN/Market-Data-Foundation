@@ -1462,6 +1462,7 @@ def create_timeseries_preview(
     board_statistics_read_session=None,
     stock_weekly_read_session=None,
     calendar_read_host=None,
+    calendar_write_binding=None,
     tdx_execution_read_session=None,
     tdx_workbench_read_session=None,
     tdx_execution_schema=None,
@@ -1485,6 +1486,7 @@ def create_timeseries_preview(
     if full_workbench_read_only and (
         settings.package_config_save
         or tdx_runtime is not None
+        or calendar_write_binding is not None
         or etf_weekly_readthrough is not None
         or worker_control is not None
         or any(
@@ -1513,6 +1515,16 @@ def create_timeseries_preview(
         )
     ):
         raise ValueError("full_workbench_read_only_options")
+
+    if calendar_write_binding is not None:
+        from market_data_foundation.web.ashare_calendar_write import (
+            CalendarWriteBinding,
+        )
+
+        if not isinstance(calendar_write_binding, CalendarWriteBinding):
+            raise ValueError("calendar_write_binding_required")
+        if calendar_read_host is not None:
+            raise ValueError("calendar_bindings_conflict")
 
     if type(allow_unified_dev_macro_operations) is not bool or (
         allow_unified_dev_macro_operations and dev_origin != UNIFIED_DEV_ORIGIN
@@ -1698,9 +1710,17 @@ def create_timeseries_preview(
     app.include_router(
         board_statistics_router(read_session=board_statistics_read_session)
     )
-    from market_data_foundation.web.ashare_calendar_api import calendar_router
+    from market_data_foundation.historical.ashare_calendar import (
+        PREFIX as CALENDAR_PREFIX,
+    )
+    from market_data_foundation.web.ashare_calendar_api import (
+        admitted_calendar,
+        calendar_router,
+    )
 
-    app.include_router(calendar_router(calendar_read_host))
+    app.include_router(
+        calendar_router(calendar_read_host, write_binding=calendar_write_binding)
+    )
     app.state.tdx_runtime = tdx_runtime
     app.state.timeseries_runtime = runtime
     if full_workbench_read_only:
@@ -1728,6 +1748,13 @@ def create_timeseries_preview(
                     "X-Content-Type-Options": "nosniff",
                 },
             )
+        path = request.scope["path"]
+        calendar_request = calendar_write_binding is not None and (
+            path == CALENDAR_PREFIX or path.startswith(CALENDAR_PREFIX + "/")
+        )
+        calendar_authorized = calendar_request and admitted_calendar(
+            request, origin=calendar_write_binding.origin
+        )
         config_put = settings.package_config_save and (
             admitted_package_save(request) or admitted_package_verify(request)
         )
@@ -1751,6 +1778,7 @@ def create_timeseries_preview(
 
         job_post = (
             job_post
+            or (request.method == "POST" and calendar_authorized)
             or admitted_financial_job(request)
             or (
                 tdx_runtime is not None
@@ -1777,8 +1805,10 @@ def create_timeseries_preview(
             config_put or job_post or strategy_put
         ):
             error = (405, "method_not_allowed")
-        elif not (config_put or job_post or strategy_put) and not admitted(
-            request, origin=dev_origin
+        elif not (config_put or job_post or strategy_put) and not (
+            calendar_authorized
+            if calendar_request
+            else admitted(request, origin=dev_origin)
         ):
             error = (403, "operator_not_authorized")
         else:

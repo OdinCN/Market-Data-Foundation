@@ -88,6 +88,42 @@ def macro_write_origin(request: Request):
     return CANDIDATE_ORIGIN
 
 
+def _local_peer(peer):
+    return peer.is_loopback or peer in LAN
+
+
+def _operator_headers_match(request, origin):
+    return (
+        request.headers.getlist("host") == [urlsplit(origin).netloc]
+        and not any(
+            key in request.headers
+            for key in (
+                "forwarded",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-operator",
+                "x-operator-identity",
+                "x-user",
+                "x-role",
+                "authorization",
+            )
+        )
+        and request.headers.getlist("origin") in ([], [origin])
+        and request.headers.get("sec-fetch-site") in {None, "same-origin", "none"}
+    )
+
+
+def admitted_local_operator(request, *, origin):
+    """Check a server-declared origin without the DEV read-review exception."""
+    try:
+        return _local_peer(ipaddress.ip_address(request.client.host)) and (
+            _operator_headers_match(request, origin)
+        )
+    except ValueError, AttributeError:
+        return False
+
+
 def admitted(request: Request, *, origin=ORIGIN):
     try:
         # The isolated TDX composition declares its read origin on the same app.
@@ -129,29 +165,9 @@ def admitted(request: Request, *, origin=ORIGIN):
             if request.method not in {"GET", "HEAD"}:
                 return False
             origin = review_origin
-        elif not (peer.is_loopback or peer in LAN):
+        elif not _local_peer(peer):
             return False
-        if request.headers.getlist("host") != [origin.removeprefix("http://")]:
-            return False
-        if any(
-            key in request.headers
-            for key in (
-                "forwarded",
-                "x-forwarded-for",
-                "x-forwarded-host",
-                "x-forwarded-proto",
-                "x-operator",
-                "x-operator-identity",
-                "x-user",
-                "x-role",
-                "authorization",
-            )
-        ):
-            return False
-        origins = request.headers.getlist("origin")
-        if origins and origins != [origin]:
-            return False
-        if request.headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
+        if not _operator_headers_match(request, origin):
             return False
         if request.method not in {"GET", "HEAD"}:
             return (
@@ -163,7 +179,7 @@ def admitted(request: Request, *, origin=ORIGIN):
                     "/api/r5/cpi/jobs/backfill",
                 }
                 and not request.url.query
-                and origins == [origin]
+                and request.headers.getlist("origin") == [origin]
                 and request.headers.getlist("content-type") == ["application/json"]
             )
         return True
