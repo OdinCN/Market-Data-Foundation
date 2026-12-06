@@ -35,6 +35,7 @@ import {
 import { InterfacesPage, LocalReader } from "./WorkflowCatalog";
 import { PackageSources } from "./PackageSources";
 import { RuntimeAssets } from "./RuntimeAssets";
+import { TRADING_CALENDAR } from "./TradingCalendarFamily";
 import { CpiOrdinaryQuery } from "./CpiOrdinaryQuery";
 import { CpiTimeSeries } from "./CpiTimeSeries";
 import { useCpiAvailability } from "./cpiTimeSeriesApi";
@@ -615,6 +616,18 @@ export default function App({
   );
   const readerOnly =
     !!family && !runtimeFamilies.some((f) => sameKey(f.asset, family.asset));
+  const calendarCollectionEntry =
+    !sameKey(family?.asset, TRADING_CALENDAR) ||
+    packages.data?.packages.some((p) =>
+      p.assets.some((a) =>
+        a.revisions.some(
+          (r) =>
+            sameKey(r.definition_ref, TRADING_CALENDAR) &&
+            r.collect != null &&
+            r.collect.allowed !== false,
+        ),
+      ),
+    );
   const registeredFamilies = runtimeFamilies.filter((f) =>
     packages.data?.packages.some((p) =>
       p.assets.some((a) =>
@@ -954,7 +967,8 @@ export default function App({
                         ) : undefined
                       }
                       cpiAction={
-                        !readerOnly && (
+                        !readerOnly &&
+                        calendarCollectionEntry && (
                           <button
                             onClick={() =>
                               navigate("collection", {

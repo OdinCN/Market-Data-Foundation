@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 from market_data_foundation.canonical.model import require
 
@@ -19,6 +20,17 @@ CALENDAR_AUTHORITIES = {
     "state_council_holiday_notice": 2,
     "sse_annual_notice": 3,
 }
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def scheduled_year(at):
+    local = at.astimezone(SHANGHAI)
+    return local.year + (local.month in (11, 12))
+
+
+def scheduled_years(at):
+    current = at.astimezone(SHANGHAI).year
+    return sorted({current, scheduled_year(at)})
 
 
 def government_url_valid(url):

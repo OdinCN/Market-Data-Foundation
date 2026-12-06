@@ -43,7 +43,7 @@ def client(app, origin=CANDIDATE_ORIGIN):
 
 
 def assert_financial_inventory(entries):
-    assert len(entries) == 35
+    assert len(entries) == 36
     assert [
         e["identity"]
         for e in entries

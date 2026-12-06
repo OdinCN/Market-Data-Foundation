@@ -50,7 +50,16 @@ def test_code_inventory_is_stable_bounded_and_never_opens_host_scope(monkeypatch
         assert body["evidence_mode"] == "CODE_CONTRACTS_ONLY"
         assert body["scope"] == "NAMED_R5_I2_ALLOWLIST"
         entries = body["entries"]
-        assert len(entries) == 35 <= source_catalog.MAX_ENTRIES
+        assert len(entries) == 36 <= source_catalog.MAX_ENTRIES
+        calendar = next(
+            row
+            for row in entries
+            if row["capability_identity"] == "mdf.market.ashare.trading-calendar"
+        )
+        assert calendar["asset"]["revision"] == "r1"
+        assert calendar["binding_contract"]["identity"] == (
+            "mdf.binding.ashare.official-calendar"
+        )
         for identity in (
             "mdf.market.tdx.index.roster",
             "mdf.market.tdx.index.daily.native",

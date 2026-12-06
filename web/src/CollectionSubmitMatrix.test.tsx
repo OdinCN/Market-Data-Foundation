@@ -47,6 +47,7 @@ const drivers: Record<CollectionRegistration["protocol"], Driver> = {
   },
   tdx: { bridge: () => asgi("tdx", "collection_submit_fixture.py") },
   roster: { bridge: () => asgi("roster", "collection_submit_fixture.py") },
+  calendar: { bridge: () => asgi("calendar", "collection_submit_fixture.py") },
   "legacy-cpi": {
     bridge: () => asgi("bound", "r5_jobs_ui_exchange.py"),
     legacy: true,
@@ -176,6 +177,8 @@ async function setup(
     row.protocol === "macro"
       ? asgi(row.profile!.id, "collection_submit_fixture.py")
       : drivers[row.protocol].bridge();
+  if (row.protocol === "calendar" && denied)
+    backend = asgi("calendar-readonly", "collection_submit_fixture.py");
   if (row.protocol === "legacy-cpi" && row.variant === "legacy-backfill")
     backend = asgi("ready", "cpi_r8_ui_exchange.py");
   if (row.protocol === "legacy-pce" && row.variant === "legacy-backfill")
@@ -304,6 +307,7 @@ async function setup(
     }
     if (
       denied &&
+      row.protocol !== "calendar" &&
       method === "GET" &&
       /\/(status|jobs|plans|assets|catalog)(?:\?|$)/.test(url)
     ) {
@@ -377,19 +381,24 @@ function fillForm(reference: string, alternate = false) {
         .map((l) => l.textContent)
         .join(" ");
     if (!/开始|结束/.test(label)) continue;
-    const value = label.includes("季度")
-      ? alternate
-        ? "2026-Q2"
-        : "2026-Q3"
-      : input.type === "date" || input.placeholder.includes("DD")
+    const value =
+      form.getAttribute("aria-label") === "官方日历采集"
         ? alternate
-          ? "2026-10-24"
-          : "2026-10-31"
-        : label.includes("参考月")
-          ? reference
-          : alternate
-            ? "2026-08"
-            : "2026-09";
+          ? "2027-01-05"
+          : "2027-01-04"
+        : label.includes("季度")
+          ? alternate
+            ? "2026-Q2"
+            : "2026-Q3"
+          : input.type === "date" || input.placeholder.includes("DD")
+            ? alternate
+              ? "2026-10-24"
+              : "2026-10-31"
+            : label.includes("参考月")
+              ? reference
+              : alternate
+                ? "2026-08"
+                : "2026-09";
     fireEvent.change(input, { target: { value } });
   }
 }

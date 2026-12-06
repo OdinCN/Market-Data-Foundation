@@ -2519,7 +2519,7 @@
               "$ref": "#/components/schemas/DirectoryEntryDTO-Output"
             },
             "type": "array",
-            "maxItems": 35,
+            "maxItems": 36,
             "title": "Entries"
           }
         },

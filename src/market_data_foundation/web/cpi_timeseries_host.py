@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 
 from market_data_foundation.historical import (
+    ashare_calendar,
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
@@ -105,6 +106,27 @@ class TimeSeriesPackages(PackageHost):
             for asset in view.assets:
                 revisions = []
                 for revision in asset.revisions:
+                    if revision.definition_ref.identity == ashare_calendar.ASSET:
+                        write_bound = getattr(self, "calendar_write_bound", False)
+                        revision = revision.model_copy(
+                            update={
+                                "collect": Eligibility(
+                                    allowed=None if write_bound else False,
+                                    reasons=[
+                                        "calendar_status_checks_worker_and_capability"
+                                        if write_bound
+                                        else "calendar_write_not_bound"
+                                    ],
+                                ),
+                                "upstream_read": Eligibility(
+                                    allowed=False, reasons=["calendar_query_local_only"]
+                                ),
+                                "plan": Eligibility(
+                                    allowed=None,
+                                    reasons=["calendar_strategy_read_required"],
+                                ),
+                            }
+                        )
                     if revision.definition_ref.identity in {
                         "mdf.market.tdx.stock.daily.native",
                         "mdf.market.tdx.stock.roster",
@@ -146,7 +168,22 @@ class TimeSeriesPackages(PackageHost):
                         )
                     revisions.append(revision)
                 assets.append(asset.model_copy(update={"revisions": revisions}))
-            return view.model_copy(update={"assets": assets})
+            calendar_visible = any(a.identity == ashare_calendar.ASSET for a in assets)
+            return view.model_copy(
+                update={
+                    "assets": assets,
+                    "capabilities": [
+                        cap
+                        for cap in view.capabilities
+                        if cap.capability_id != ashare_calendar.CAPABILITY_ID
+                        or calendar_visible
+                    ],
+                    "configuration_readonly_capability_ids": [
+                        *view.configuration_readonly_capability_ids,
+                        *([ashare_calendar.CAPABILITY_ID] if calendar_visible else []),
+                    ],
+                }
+            )
         if package_id != "macro":
             return view
         hosts = self.timeseries_hosts
@@ -1339,6 +1376,17 @@ class TimeSeriesRuntime(ReadonlyRuntime):
             board_kline = getattr(self, "board_kline_read_session", None)
             tdx_runtime = getattr(self, "tdx_runtime", None)
             for cap in self.packages.catalog.package("tdx").capabilities:
+                if cap.capability_id == ashare_calendar.CAPABILITY_ID and getattr(
+                    self, "calendar_read_bound", False
+                ):
+                    evidence[cap.definition_ref.identity] = HistoryEvidence(
+                        manual_registered=True,
+                        definition_ref=cap.definition_ref,
+                        holding="unknown",
+                        metadata_view_permission="allowed",
+                        read_permission="allowed",
+                    )
+                    continue
                 session = {
                     INDEX_ROSTER_CAPABILITY: index_roster,
                     index_kline_contract.CAPABILITY_ID: index_kline,
@@ -1462,6 +1510,7 @@ def create_timeseries_preview(
     board_statistics_read_session=None,
     stock_weekly_read_session=None,
     calendar_read_host=None,
+    calendar_write_binding=None,
     tdx_execution_read_session=None,
     tdx_workbench_read_session=None,
     tdx_execution_schema=None,
@@ -1485,6 +1534,7 @@ def create_timeseries_preview(
     if full_workbench_read_only and (
         settings.package_config_save
         or tdx_runtime is not None
+        or calendar_write_binding is not None
         or etf_weekly_readthrough is not None
         or worker_control is not None
         or any(
@@ -1513,6 +1563,16 @@ def create_timeseries_preview(
         )
     ):
         raise ValueError("full_workbench_read_only_options")
+
+    if calendar_write_binding is not None:
+        from market_data_foundation.web.ashare_calendar_write import (
+            CalendarWriteBinding,
+        )
+
+        if not isinstance(calendar_write_binding, CalendarWriteBinding):
+            raise ValueError("calendar_write_binding_required")
+        if calendar_read_host is not None:
+            raise ValueError("calendar_bindings_conflict")
 
     if type(allow_unified_dev_macro_operations) is not bool or (
         allow_unified_dev_macro_operations and dev_origin != UNIFIED_DEV_ORIGIN
@@ -1550,6 +1610,10 @@ def create_timeseries_preview(
     runtime.board_roster_read_session = board_roster_read_session
     runtime.board_kline_read_session = board_kline_read_session
     runtime.packages.tdx_runtime = tdx_runtime
+    runtime.calendar_read_bound = calendar_write_binding is not None or (
+        calendar_read_host is not None and calendar_read_host.calendar_scope is not None
+    )
+    runtime.packages.calendar_write_bound = calendar_write_binding is not None
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
     # No legacy CPI scope is installed. Its old endpoint remains unconfigured;
@@ -1698,10 +1762,19 @@ def create_timeseries_preview(
     app.include_router(
         board_statistics_router(read_session=board_statistics_read_session)
     )
-    from market_data_foundation.web.ashare_calendar_api import calendar_router
+    from market_data_foundation.historical.ashare_calendar import (
+        PREFIX as CALENDAR_PREFIX,
+    )
+    from market_data_foundation.web.ashare_calendar_api import (
+        admitted_calendar,
+        calendar_router,
+    )
 
-    app.include_router(calendar_router(calendar_read_host))
+    app.include_router(
+        calendar_router(calendar_read_host, write_binding=calendar_write_binding)
+    )
     app.state.tdx_runtime = tdx_runtime
+    app.state.calendar_write_binding = calendar_write_binding
     app.state.timeseries_runtime = runtime
     if full_workbench_read_only:
         app.router.routes[:] = [
@@ -1728,6 +1801,13 @@ def create_timeseries_preview(
                     "X-Content-Type-Options": "nosniff",
                 },
             )
+        path = request.scope["path"]
+        calendar_request = calendar_write_binding is not None and (
+            path == CALENDAR_PREFIX or path.startswith(CALENDAR_PREFIX + "/")
+        )
+        calendar_authorized = calendar_request and admitted_calendar(
+            request, origin=calendar_write_binding.origin
+        )
         config_put = settings.package_config_save and (
             admitted_package_save(request) or admitted_package_verify(request)
         )
@@ -1751,6 +1831,7 @@ def create_timeseries_preview(
 
         job_post = (
             job_post
+            or (request.method == "POST" and calendar_authorized)
             or admitted_financial_job(request)
             or (
                 tdx_runtime is not None
@@ -1777,8 +1858,10 @@ def create_timeseries_preview(
             config_put or job_post or strategy_put
         ):
             error = (405, "method_not_allowed")
-        elif not (config_put or job_post or strategy_put) and not admitted(
-            request, origin=dev_origin
+        elif not (config_put or job_post or strategy_put) and not (
+            calendar_authorized
+            if calendar_request
+            else admitted(request, origin=dev_origin)
         ):
             error = (403, "operator_not_authorized")
         else:

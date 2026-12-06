@@ -24,6 +24,7 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_PPI_FINAL_DEMAND,
 )
 from market_data_foundation.historical import (
+    ashare_calendar,
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
@@ -117,7 +118,7 @@ from market_data_foundation.historical.tdx_recent_daily import (
 )
 from market_data_foundation.web.dto import DTO
 
-MAX_ENTRIES = 35
+MAX_ENTRIES = 36
 Domain = Literal["Macro", "TDX", "KD"]
 
 
@@ -421,6 +422,17 @@ def directory(query: DirectoryQuery) -> DirectoryDTO:
         ),
     )
     entries = [_entry(*spec) for spec in specs]
+    entries.append(
+        _entry(
+            "TDX",
+            ashare_calendar.SOURCE_NAME,
+            "ashare_calendar",
+            "BINDING_CONTRACT",
+            ashare_calendar.SOURCE,
+            ashare_calendar.BINDING_CONTRACT,
+            ashare_calendar.DEFINITION,
+        )
+    )
     entries.append(
         _entry(
             "TDX",

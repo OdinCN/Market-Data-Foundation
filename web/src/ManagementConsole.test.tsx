@@ -116,7 +116,7 @@ it.each([320, 390, 960, 1440])(
     expect(screen.queryByRole("group", { name: "Macro 九族" })).toBeNull();
     expect(screen.getAllByRole("tab")).toHaveLength(3);
     expect(api.management?.instances).toEqual([]);
-    expect(api.management?.entries).toHaveLength(35);
+    expect(api.management?.entries).toHaveLength(36);
     for (const identity of [
       "mdf.market.tdx.index.roster",
       "mdf.market.tdx.index.daily.native",
