@@ -201,10 +201,18 @@ function CalendarFacts({ value }: { value: CalendarResult }) {
 }
 function Query(props: FamilyProps) {
   const year = Number(beijingToday().slice(0, 4));
-  const [start, setStart] = useState(
-      props.route.fields.get("start") ?? `${year}-01-01`,
-    ),
-    [end, setEnd] = useState(props.route.fields.get("end") ?? `${year}-12-31`);
+  const id = props.route.fields.get("job");
+  const original = useVisiblePolling(
+    (signal) => readJob(props, id!, signal),
+    [props.transport, props.generation, id],
+    uuidValid(id),
+    undefined,
+    false,
+  );
+  const [startDraft, setStart] = useState<string | null>(null);
+  const [endDraft, setEnd] = useState<string | null>(null);
+  const start = startDraft ?? original.data?.start ?? `${year}-01-01`;
+  const end = endDraft ?? original.data?.end ?? `${year}-12-31`;
   const [history, setHistory] = useState(false),
     [cutoff, setCutoff] = useState("");
   const [view, setView] = useState("table"),
@@ -218,7 +226,10 @@ function Query(props: FamilyProps) {
   if (history && beijingInputToIso(cutoff))
     q.set("as_of", beijingInputToIso(cutoff)!);
   const path = prefix + "/query?" + q;
-  const ready = valid(start, end) && (!history || !!beijingInputToIso(cutoff));
+  const ready =
+    !original.busy &&
+    valid(start, end) &&
+    (!history || !!beijingInputToIso(cutoff));
   useEffect(() => {
     active.current?.abort();
     setData(null);
@@ -737,8 +748,7 @@ function Detail(props: FamilyProps) {
           operation: null,
           tab: "local",
           job: job.request_id,
-          start: job.start,
-          end: job.end,
+          package: null,
         })
       }
     >

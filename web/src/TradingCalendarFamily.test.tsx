@@ -219,6 +219,14 @@ it("locks the exact catalog submission through completion and reopens only after
   fireEvent.click(within(detail).getByRole("button", { name: "查看资产数据" }));
   const context = await screen.findByLabelText("关联执行");
   expect(context.getAttribute("data-execution-id")).toBe(id);
+  await waitFor(() => {
+    expect((screen.getByLabelText("开始日期") as HTMLInputElement).value).toBe(
+      "2027-01-04",
+    );
+    expect((screen.getByLabelText("结束日期") as HTMLInputElement).value).toBe(
+      "2027-01-04",
+    );
+  });
   fireEvent.click(
     within(context).getByRole("button", { name: "返回此执行记录" }),
   );
