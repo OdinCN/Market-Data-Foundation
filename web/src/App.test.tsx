@@ -399,7 +399,14 @@ it("D: projection keeps components/interfaces/assets/materials/services separate
   ).body as Catalog;
   const model = project(d, c, null);
   expect(model.components.map((c) => c.id)).toEqual(["Macro", "TDX", "KD"]);
-  expect(model.interfaces).toHaveLength(35);
+  expect(model.interfaces).toHaveLength(36);
+  const calendar = model.interfaces.find(
+    (i) => i.dto.capability_identity === "mdf.market.ashare.trading-calendar",
+  );
+  expect(calendar).toMatchObject({
+    component: "TDX",
+    asset: { identity: "mdf.market.ashare.trading-calendar", revision: "r1" },
+  });
   for (const identity of [
     "mdf.market.tdx.index.roster",
     "mdf.market.tdx.index.daily.native",
