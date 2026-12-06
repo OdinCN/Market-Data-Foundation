@@ -3,14 +3,17 @@
 import fcntl
 import json
 import re
+import shlex
+import subprocess
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
 
-from market_data_foundation.canonical.model import require
+from market_data_foundation.canonical.model import instant, require
 from market_data_foundation.historical.ashare_calendar import (
     ASSET,
     STRATEGY,
@@ -18,6 +21,10 @@ from market_data_foundation.historical.ashare_calendar import (
     published_calendar_facts,
 )
 from market_data_foundation.historical.tdx_p0_jobs import atomic
+from market_data_foundation.historical.tdx_trading_calendar import (
+    SHANGHAI,
+    scheduled_years,
+)
 from market_data_foundation.web.ashare_calendar_read import (
     CalendarJsonJobs,
     CalendarReadUnavailable,
@@ -33,6 +40,19 @@ def _lock(path):
     with path.open("a") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         yield
+
+
+def _read_periodic_intent(directory):
+    try:
+        enabled = json.loads((directory / "periodic" / "intent.json").read_bytes())[
+            "enabled"
+        ]
+        require(type(enabled) is bool, "calendar_strategy_intent")
+    except FileNotFoundError:
+        return True
+    except OSError, KeyError, TypeError, ValueError:
+        raise CalendarReadUnavailable("calendar_strategy_read_unavailable") from None
+    return enabled
 
 
 class CalendarJobs(CalendarJsonJobs):
@@ -55,6 +75,9 @@ class CalendarJobs(CalendarJsonJobs):
             and set(command) == {"request_id", "start", "end"},
             "calendar_request_fields",
         )
+        return self._submit(command)
+
+    def _submit(self, command, *, slot=None):
         identity = command["request_id"]
         path = self.path(identity)
         start, end = (
@@ -75,6 +98,13 @@ class CalendarJobs(CalendarJsonJobs):
                     raise
             else:
                 require(job["command"] == command, "calendar_request_intent_conflict")
+                if slot is not None:
+                    require(
+                        job.get("origin") == "periodic"
+                        and job.get("strategy_id") == STRATEGY
+                        and job.get("scheduled_for") == slot,
+                        "calendar_request_intent_conflict",
+                    )
                 return job
             require(self.capability_enabled() is True, "calendar_capability_disabled")
             job = dict(
@@ -84,15 +114,34 @@ class CalendarJobs(CalendarJsonJobs):
                 start=command["start"],
                 end=command["end"],
                 state="QUEUED",
-                origin="manual",
-                strategy_id=None,
-                scheduled_for=None,
+                origin="periodic" if slot is not None else "manual",
+                strategy_id=STRATEGY if slot is not None else None,
+                scheduled_for=slot,
                 created_at=self.clock().isoformat(),
                 provider_requests=0,
                 results=[],
             )
             atomic(path, job)
             return job
+
+    def run_periodic(self):
+        """Run or recover the official refresh for the current Shanghai date."""
+        if self.capability_enabled() is not True or not _read_periodic_intent(
+            self.directory
+        ):
+            return {"state": "PAUSED", "provider_requests": 0}
+        now = self.clock()
+        instant(now)
+        slot = now.astimezone(SHANGHAI).date().isoformat()
+        years = scheduled_years(now)
+        identity = str(uuid5(NAMESPACE_URL, "mdf-calendar-official:" + slot))
+        self._submit(
+            dict(
+                request_id=identity, start=f"{years[0]}-01-01", end=f"{years[-1]}-12-31"
+            ),
+            slot=slot,
+        )
+        return self.run(identity)
 
     def run(self, identity):
         from scripts.mdf_tdx_trading_calendar import prepare_calendar, publish_calendar
@@ -185,6 +234,166 @@ class CalendarTimerObservation:
     timer_substate: str | None = None
     next_trigger: str | None = None
     last_trigger: str | None = None
+    timer_unit: str | None = None
+
+
+_TIMER_PROPERTIES = (
+    "Id",
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "Unit",
+    "TimersCalendar",
+    "NextElapseUSecRealtime",
+    "LastTriggerUSec",
+)
+_SERVICE_PROPERTIES = (
+    "Id",
+    "LoadState",
+    "Environment",
+    "EnvironmentFiles",
+    "UnsetEnvironment",
+)
+_TIMER_STATES = {
+    "dead": "inactive",
+    "waiting": "active",
+    "running": "active",
+    "elapsed": "active",
+    "failed": "failed",
+    "cleaning": "maintenance",
+}
+_DAILY_SCHEDULE = "*-*-* 08:00:00 Asia/Shanghai"
+_CALENDAR_ENTRY = re.compile(
+    r"\s*\{\s*OnCalendar=([^;{}]+?)\s*;\s*next_elapse=[^{}]+\}\s*"
+)
+_JOURNAL_ENV = "MDF_CALENDAR_JOURNAL"
+
+
+def _valid_unit(name, suffix):
+    if not isinstance(name, str) or len(name) > 255 or not name.endswith(suffix):
+        return False
+    stem = name.removesuffix(suffix)
+    base, marker, instance = stem.partition("@")
+    return bool(
+        base
+        and (not marker or instance)
+        and re.fullmatch(r"(?:[A-Za-z0-9:_.@-]|\\x[0-9a-fA-F]{2})+", stem)
+    )
+
+
+def _unit_properties(unit, properties):
+    output = subprocess.run(
+        [
+            "systemctl",
+            "show",
+            "--no-pager",
+            "--all",
+            "--property=" + ",".join(properties),
+            "--",
+            unit,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=2,
+        env={"LC_ALL": "C", "TZ": "Asia/Shanghai"},
+    ).stdout
+    facts = {}
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key not in properties:
+            raise ValueError("calendar_timer_properties")
+        if key in facts:
+            # systemctl prints a separate property line for each calendar entry.
+            if key != "TimersCalendar":
+                raise ValueError("calendar_timer_properties")
+            facts[key] += " " + value
+        else:
+            facts[key] = value
+    # systemctl omits the EnvironmentFiles array when it has no entries.
+    if set(properties) - facts.keys() - {"EnvironmentFiles"}:
+        raise ValueError("calendar_timer_properties")
+    return facts
+
+
+def _includes_daily_schedule(value):
+    entries = list(_CALENDAR_ENTRY.finditer(value))
+    return "".join(entry[0] for entry in entries) == value and any(
+        entry[1] == _DAILY_SCHEDULE for entry in entries
+    )
+
+
+def _timer_time(value):
+    if value in {"", "n/a"}:
+        return None
+    weekday, day, time, zone = value.split()
+    stamp = datetime.strptime(f"{day} {time}", "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=SHANGHAI
+    )
+    if (
+        weekday != ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[stamp.weekday()]
+        or zone != stamp.tzname()
+    ):
+        raise ValueError("calendar_timer_timestamp")
+    return stamp.isoformat()
+
+
+class SystemdCalendarTimerObserver:
+    """Verify an explicitly bound system timer and service on each journal lookup."""
+
+    def __init__(self, *, timer_unit: str, service_unit: str, journal: Path | str):
+        require(_valid_unit(timer_unit, ".timer"), "calendar_timer_unit_invalid")
+        require(_valid_unit(service_unit, ".service"), "calendar_service_unit_invalid")
+        journal = Path(journal)
+        require(journal.is_absolute(), "calendar_timer_journal_invalid")
+        self.timer_unit = timer_unit
+        self.service_unit = service_unit
+        self.journal = journal.resolve()
+
+    def __call__(self, journal: Path) -> CalendarTimerObservation | None:
+        if journal != self.journal:
+            return None
+        try:
+            timer = _unit_properties(self.timer_unit, _TIMER_PROPERTIES)
+            state, substate = timer["ActiveState"], timer["SubState"]
+            if (
+                timer["Id"] != self.timer_unit
+                or timer["LoadState"] != "loaded"
+                or _TIMER_STATES.get(substate) != state
+                or timer["Unit"] != self.service_unit
+                or not _includes_daily_schedule(timer["TimersCalendar"])
+            ):
+                return None
+            service = _unit_properties(self.service_unit, _SERVICE_PROPERTIES)
+            assignment = f"{_JOURNAL_ENV}={self.journal}"
+            if (
+                service["Id"] != self.service_unit
+                or service["LoadState"] != "loaded"
+                # EnvironmentFile may override Environment at process start.
+                or service.get("EnvironmentFiles")
+                or {_JOURNAL_ENV, assignment}.intersection(
+                    shlex.split(service["UnsetEnvironment"])
+                )
+            ):
+                return None
+            assignments = [
+                item
+                for item in shlex.split(service["Environment"])
+                if item.partition("=")[0] == _JOURNAL_ENV
+            ]
+            if assignments != [assignment]:
+                return None
+            return CalendarTimerObservation(
+                journal=journal,
+                timer_state=state,
+                verified=True,
+                timer_substate=substate,
+                next_trigger=_timer_time(timer["NextElapseUSecRealtime"]),
+                last_trigger=_timer_time(timer["LastTriggerUSec"]),
+                timer_unit=self.timer_unit,
+            )
+        except OSError, ValueError, subprocess.SubprocessError:
+            return None
 
 
 @dataclass(frozen=True)
@@ -236,13 +445,8 @@ class CalendarWriteBinding:
         return None
 
     def strategy(self, *, years=None):
-        path = self.jobs.directory / "periodic" / "intent.json"
         try:
-            try:
-                configured = json.loads(path.read_bytes())["enabled"]
-            except FileNotFoundError:
-                configured = True
-            require(type(configured) is bool, "calendar_strategy_intent")
+            configured = _read_periodic_intent(self.jobs.directory)
             return self._strategy(configured, self.timer(), years=years)
         except Exception:
             raise CalendarReadUnavailable(
@@ -309,7 +513,7 @@ class CalendarWriteBinding:
             worker_online=online,
             write_eligible=online and observation is not None,
             schedule="每日 08:00（北京时间）",
-            source=TIMER,
+            source=(observation.timer_unit or TIMER) if observation else TIMER,
             latest_execution=periodic,
             latest_any_execution=records[0] if records else None,
             latest_periodic_execution=_execution_brief(verified_periodic),

@@ -6,7 +6,6 @@ from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import mkdtemp
-from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -14,6 +13,7 @@ from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.historical.tdx_p0_jobs import atomic
 from market_data_foundation.historical.tdx_trading_calendar import (
     EXCHANGE_INDEX,
+    SHANGHAI,
     calendar_with_supplements,
     exchange_notice_url,
     exchange_supplement,
@@ -24,11 +24,12 @@ from market_data_foundation.historical.tdx_trading_calendar import (
     government_url_valid,
     holiday_dates,
     notice_windows,
+    scheduled_year,
+    scheduled_years,
     year_sessions,
 )
 from market_data_foundation.storage.tdx_p0 import PgStore, connect, migrate
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 SOURCE_ERRORS = (httpx.HTTPError, ContractError, ValueError, TypeError)
 
 
@@ -220,16 +221,6 @@ def publish_calendar(store, holidays, result):
             year_sessions(result["year"], set(publication["holidays"])).values()
         ),
     )
-
-
-def scheduled_year(at):
-    local = at.astimezone(SHANGHAI)
-    return local.year + (local.month in (11, 12))
-
-
-def scheduled_years(at):
-    current = at.astimezone(SHANGHAI).year
-    return sorted({current, scheduled_year(at)})
 
 
 def verify_history(store, *, start, end, as_of):

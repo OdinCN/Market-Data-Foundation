@@ -1,30 +1,37 @@
 """Test the actual ASGI composition with disposable calendar bindings."""
 
 import json
+import shlex
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from threading import Event
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical.ashare_calendar import ASSET, PREFIX, STRATEGY
 from market_data_foundation.historical.tdx_trading_calendar import (
     EXCHANGE_INDEX,
     GOVERNMENT_TITLE,
     government_search_url,
 )
-from market_data_foundation.web.ashare_calendar_read import CalendarReadHost
+from market_data_foundation.web.ashare_calendar_read import (
+    CalendarReadHost,
+    CalendarReadUnavailable,
+)
 from market_data_foundation.web.ashare_calendar_write import (
     CalendarJobs,
     CalendarTimerObservation,
     CalendarWriteBinding,
+    SystemdCalendarTimerObserver,
 )
 from market_data_foundation.web.pce_dev_host import (
     CANDIDATE_ORIGIN,
@@ -97,9 +104,13 @@ def isolated(tmp_path, monkeypatch):
         timer_checks.append(journal)
         return controls.timer
 
-    def binding(getter=get):
+    def binding(getter=get, *, clock=None):
         jobs = CalendarJobs(
-            directory, store, get=getter, capability_enabled=lambda: controls.enabled
+            directory,
+            store,
+            get=getter,
+            capability_enabled=lambda: controls.enabled,
+            clock=clock,
         )
         return CalendarWriteBinding(ORIGIN, jobs, lambda: controls.online, observe)
 
@@ -244,6 +255,10 @@ def test_jobs_validate_contract_and_gate_only_first_acceptance_on_capability(iso
             ({}, "calendar_request_fields"),
             ([], "calendar_request_fields"),
             (dict(COMMAND, market="sh"), "calendar_request_fields"),
+            (dict(COMMAND, origin="periodic"), "calendar_request_fields"),
+            (dict(COMMAND, strategy_id=STRATEGY), "calendar_request_fields"),
+            (dict(COMMAND, slot="2027-01-04"), "calendar_request_fields"),
+            (dict(COMMAND, scheduled_for="2027-01-04"), "calendar_request_fields"),
             (dict(COMMAND, request_id=JOB_ID.upper()), "calendar_request_identity"),
             (dict(COMMAND, request_id="../receipt"), "calendar_request_identity"),
             (dict(COMMAND, start=None), "tdx_invalid_parameter"),
@@ -555,3 +570,334 @@ def test_strategy_requires_current_same_journal_observation_and_persists_intent(
         assert json.loads(path.read_bytes()) == {"enabled": True}
         assert not path.with_suffix(".tmp").exists()
     assert isolated.timer_checks and set(isolated.timer_checks) == {isolated.directory}
+
+
+def periodic_identity(slot):
+    return str(uuid5(NAMESPACE_URL, "mdf-calendar-official:" + slot))
+
+
+def test_periodic_catch_up_restarts_and_reuses_the_same_receipt(isolated):
+    class WorkerStopped(BaseException):
+        pass
+
+    def interrupted(_):
+        raise WorkerStopped
+
+    slot = "2027-01-04"
+    identity = periodic_identity(slot)
+    first = isolated.binding(
+        interrupted, clock=lambda: datetime(2027, 1, 3, 23, 59, tzinfo=UTC)
+    ).jobs
+    with pytest.raises(WorkerStopped):
+        first.run_periodic()
+    running = first.read(identity)
+    assert running["state"] == "RUNNING" and running["provider_requests"] == 1
+    assert running["command"] == {
+        "request_id": identity,
+        "start": "2027-01-01",
+        "end": "2027-12-31",
+    }
+    assert running["origin"] == "periodic" and running["strategy_id"] == STRATEGY
+    assert running["scheduled_for"] == slot and "clock_controlled" not in running
+
+    binding = isolated.binding(clock=lambda: datetime(2027, 1, 4, 7, tzinfo=UTC))
+    assert binding.jobs is not first and binding.jobs.directory == first.directory
+    completed = binding.jobs.run_periodic()
+    assert completed["state"] == "COMPLETE" and completed["restart_count"] == 1
+    assert completed["request_id"] == identity
+    assert completed["created_at"] == running["created_at"]
+    assert completed["started_at"] == running["started_at"]
+    assert completed["provider_requests"] == 1 + len(isolated.calls) == 5
+    assert binding.jobs.run_periodic() == completed
+    assert isolated.binding().jobs.list() == [completed]
+    assert len(isolated.store.sql.rows) == 1 and len(isolated.calls) == 4
+    with client(isolated.app(calendar_write_binding=binding)) as http:
+        assert checked(http.get(PREFIX + "/jobs/" + identity)) == completed
+        strategy = checked(http.get(PREFIX + "/strategy"))
+        assert strategy["latest_execution"] == completed
+        assert strategy["latest_periodic_execution"]["request_id"] == identity
+        assert strategy["last_successful_execution"]["request_id"] == identity
+
+
+def test_periodic_respects_same_journal_intent_and_capability(isolated):
+    binding = isolated.binding(clock=lambda: datetime(2027, 1, 4, 7, tzinfo=UTC))
+    isolated.controls.timer = CalendarTimerObservation(
+        isolated.directory, "active", verified=True
+    )
+    paused = {"state": "PAUSED", "provider_requests": 0}
+    isolated.controls.enabled = False
+    assert binding.jobs.run_periodic() == paused
+    assert list(isolated.directory.iterdir()) == []
+    isolated.controls.enabled = True
+    with client(isolated.app(calendar_write_binding=binding)) as http:
+        for enabled in (False, True):
+            result = checked(
+                http.post(
+                    PREFIX + "/strategy", json={"enabled": enabled}, headers=HEADERS
+                )
+            )
+            assert result["configured_enabled"] is enabled
+            if not enabled:
+                assert binding.jobs.run_periodic() == paused
+                assert binding.jobs.list() == isolated.calls == []
+    assert binding.jobs.run_periodic()["state"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("intent", [b"{", b'{"enabled":1}', b"{}", b"[]", None])
+def test_bad_periodic_intent_rejects_reads_and_execution(isolated, intent):
+    binding = isolated.binding()
+    path = isolated.directory / "periodic" / "intent.json"
+    path.parent.mkdir()
+    if intent is None:
+        path.mkdir()
+    else:
+        path.write_bytes(intent)
+    with pytest.raises(
+        CalendarReadUnavailable, match="calendar_strategy_read_unavailable"
+    ):
+        binding.jobs.run_periodic()
+    with client(isolated.app(calendar_write_binding=binding)) as http:
+        checked(
+            http.get(PREFIX + "/strategy"), 503, "calendar_strategy_read_unavailable"
+        )
+    assert binding.jobs.list() == isolated.calls == []
+
+
+def test_periodic_slots_and_year_plans_follow_shanghai_midnight(isolated):
+    def unavailable(_):
+        raise httpx.ConnectError("synthetic source outage")
+
+    now = datetime(2026, 10, 31, 15, 59, tzinfo=UTC)
+    jobs = isolated.binding(unavailable, clock=lambda: now).jobs
+    for utc, slot, years in (
+        (now, "2026-10-31", [2026]),
+        (datetime(2026, 10, 31, 16, tzinfo=UTC), "2026-11-01", [2026, 2027]),
+        (datetime(2026, 12, 31, 15, 59, tzinfo=UTC), "2026-12-31", [2026, 2027]),
+        (datetime(2026, 12, 31, 16, tzinfo=UTC), "2027-01-01", [2027]),
+    ):
+        now = utc
+        job = jobs.run_periodic()
+        assert job["request_id"] == periodic_identity(slot)
+        assert job["scheduled_for"] == slot
+        assert (job["start"], job["end"]) == (f"{years[0]}-01-01", f"{years[-1]}-12-31")
+        assert [result["year"] for result in job["results"]] == years
+
+
+def test_periodic_rejects_a_manual_receipt_at_the_same_identity(isolated):
+    jobs = isolated.binding(clock=lambda: datetime(2027, 1, 4, 7, tzinfo=UTC)).jobs
+    identity = periodic_identity("2027-01-04")
+    manual = jobs.submit(
+        {"request_id": identity, "start": "2027-01-01", "end": "2027-12-31"}
+    )
+    with pytest.raises(ContractError, match="calendar_request_intent_conflict"):
+        jobs.run_periodic()
+    assert jobs.list() == [manual] and manual["origin"] == "manual"
+    assert isolated.calls == []
+
+
+@pytest.fixture
+def systemd_facts(isolated, monkeypatch):
+    timer, service = "candidate-calendar.timer", "candidate-collector.service"
+    assignment = f"MDF_CALENDAR_JOURNAL={isolated.directory}"
+    calendar = (
+        "{ OnCalendar=*-*-* 08:00:00 Asia/Shanghai ; "
+        "next_elapse=Mon 2026-12-07 08:00:00 CST }"
+    )
+    facts = {
+        timer: {
+            "Id": timer,
+            "LoadState": "loaded",
+            "ActiveState": "active",
+            "SubState": "waiting",
+            "Unit": service,
+            "TimersCalendar": calendar,
+            "TimersMonotonic": "{ OnActiveSec=5s ; next_elapse=1min }",
+            "NextElapseUSecRealtime": "Mon 2026-12-07 08:00:00 CST",
+            "LastTriggerUSec": "Sun 2026-12-06 10:26:15 CST",
+        },
+        service: {
+            "Id": service,
+            "LoadState": "loaded",
+            "Environment": "OTHER=value " + shlex.quote(assignment),
+            "UnsetEnvironment": "",
+        },
+    }
+    calls, failures = [], {}
+
+    def read(argv, *, capture_output, text, check, timeout, env):
+        assert argv[:4] == ["systemctl", "show", "--no-pager", "--all"]
+        assert argv[5] == "--" and len(argv) == 7
+        assert capture_output and text and check and timeout == 2
+        assert env == {"LC_ALL": "C", "TZ": "Asia/Shanghai"}
+        unit = argv[-1]
+        calls.append(unit)
+        if unit in failures:
+            raise failures[unit]
+        prefix, _, names = argv[4].partition("=")
+        assert prefix == "--property"
+        output = "".join(
+            f"{name}={facts[unit][name]}\n"
+            for name in names.split(",")
+            if name in facts[unit]
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", read)
+    return SimpleNamespace(
+        timer=timer,
+        service=service,
+        facts=facts,
+        calendar=calendar,
+        assignment=assignment,
+        calls=calls,
+        failures=failures,
+        observe=SystemdCalendarTimerObserver(
+            timer_unit=timer, service_unit=service, journal=isolated.directory
+        ),
+    )
+
+
+def test_systemd_observer_refreshes_real_facts_for_the_strategy_gate(
+    isolated, systemd_facts
+):
+    systemd = systemd_facts
+    systemd.facts[systemd.timer]["TimersCalendar"] = (
+        "{ OnCalendar=Mon *-*-* 09:30:00 Asia/Shanghai ; next_elapse=n/a }\n"
+        "TimersCalendar=" + systemd.calendar
+    )
+    assert systemd.observe(isolated.directory.parent / "unbound") is None
+    assert systemd.calls == []
+    binding = replace(isolated.binding(), observe_timer=systemd.observe)
+    assert binding.timer() == CalendarTimerObservation(
+        journal=isolated.directory,
+        timer_state="active",
+        verified=True,
+        timer_substate="waiting",
+        next_trigger="2026-12-07T08:00:00+08:00",
+        last_trigger="2026-12-06T10:26:15+08:00",
+        timer_unit=systemd.timer,
+    )
+    with client(isolated.app(calendar_write_binding=binding)) as http:
+        disabled = checked(
+            http.post(PREFIX + "/strategy", json={"enabled": False}, headers=HEADERS)
+        )
+        assert disabled["source"] == systemd.timer
+        assert disabled["write_eligible"] is True and disabled["enabled"] is False
+        systemd.facts[systemd.service]["Environment"] = "MDF_CALENDAR_JOURNAL=/other"
+        checked(
+            http.post(PREFIX + "/strategy", json={"enabled": True}, headers=HEADERS),
+            400,
+            "calendar_not_authorized",
+        )
+        strategy = checked(http.get(PREFIX + "/strategy"))
+        assert strategy["timer_state"] == "UNVERIFIED"
+        assert strategy["configured_enabled"] is strategy["write_eligible"] is False
+    assert systemd.calls == [systemd.timer, systemd.service] * 4
+
+
+def test_systemd_observer_accepts_known_inactive_timer_without_trigger_times(
+    isolated, systemd_facts
+):
+    systemd = systemd_facts
+    systemd.facts[systemd.timer].update(
+        ActiveState="inactive",
+        SubState="dead",
+        NextElapseUSecRealtime="",
+        LastTriggerUSec="n/a",
+    )
+    result = systemd.observe(isolated.directory)
+    assert result.verified is True and result.timer_state == "inactive"
+    assert result.next_trigger is result.last_trigger is None
+
+
+@pytest.mark.parametrize(
+    ("unit_kind", "property_name", "bad_value"),
+    [
+        ("timer", "Id", "other.timer"),
+        ("timer", "LoadState", "not-found"),
+        ("timer", "Unit", "other.service"),
+        ("timer", "ActiveState", "unknown"),
+        ("timer", "SubState", "dead"),
+        ("timer", "TimersCalendar", ""),
+        (
+            "timer",
+            "TimersCalendar",
+            "{ OnCalendar=*-*-* 09:00:00 Asia/Shanghai ; next_elapse=n/a }",
+        ),
+        ("timer", "TimersCalendar", "{ OnCalendar=*-*-* 08:00:00 ; next_elapse=n/a }"),
+        (
+            "timer",
+            "TimersCalendar",
+            "{ OnCalendar=*-*-* 08:00:00 Asia/ShanghaiX ; next_elapse=n/a }",
+        ),
+        ("timer", "NextElapseUSecRealtime", "Mon 2026-12-07 08:00:00 UTC"),
+        ("timer", "LastTriggerUSec", "not a timestamp"),
+        ("timer", "LastTriggerUSec", None),
+        ("service", "Id", "other.service"),
+        ("service", "LoadState", "masked"),
+        ("service", "Environment", ""),
+        ("service", "Environment", "MDF_CALENDAR_JOURNAL=relative"),
+        ("service", "Environment", "MDF_CALENDAR_JOURNAL='/broken"),
+        ("service", "EnvironmentFiles", "/tmp/override (ignore_errors=no)"),
+        ("service", "UnsetEnvironment", "MDF_CALENDAR_JOURNAL"),
+    ],
+)
+def test_systemd_observer_rejects_missing_or_wrong_facts(
+    isolated, systemd_facts, unit_kind, property_name, bad_value
+):
+    facts = systemd_facts.facts[getattr(systemd_facts, unit_kind)]
+    if bad_value is None:
+        del facts[property_name]
+    else:
+        facts[property_name] = bad_value
+    assert systemd_facts.observe(isolated.directory) is None
+
+
+def test_systemd_observer_rejects_ambiguous_environment_and_output(
+    isolated, systemd_facts
+):
+    systemd = systemd_facts
+    service = systemd.facts[systemd.service]
+    service["Environment"] = f"{systemd.assignment} {systemd.assignment}"
+    assert systemd.observe(isolated.directory) is None
+    service["Environment"] = systemd.assignment + "\nLoadState=loaded"
+    assert systemd.observe(isolated.directory) is None
+
+
+@pytest.mark.parametrize(
+    ("unit_kind", "error"),
+    [
+        ("timer", FileNotFoundError("systemctl missing")),
+        ("timer", subprocess.TimeoutExpired("systemctl", 2)),
+        ("service", subprocess.CalledProcessError(1, "systemctl")),
+        ("service", subprocess.TimeoutExpired("systemctl", 2)),
+    ],
+)
+def test_systemd_observer_rejects_reader_errors(
+    isolated, systemd_facts, unit_kind, error
+):
+    systemd_facts.failures[getattr(systemd_facts, unit_kind)] = error
+    assert systemd_facts.observe(isolated.directory) is None
+
+
+@pytest.mark.parametrize(
+    ("key", "invalid", "classification"),
+    [
+        ("timer_unit", "*.timer", "calendar_timer_unit_invalid"),
+        ("timer_unit", "candidate@.timer", "calendar_timer_unit_invalid"),
+        ("timer_unit", "/path/candidate.timer", "calendar_timer_unit_invalid"),
+        ("service_unit", "candidate.timer", "calendar_service_unit_invalid"),
+        ("journal", "relative/calendar-jobs", "calendar_timer_journal_invalid"),
+    ],
+)
+def test_systemd_observer_requires_explicit_valid_binding(
+    isolated, key, invalid, classification
+):
+    options = dict(
+        timer_unit="candidate.timer",
+        service_unit="candidate.service",
+        journal=isolated.directory,
+    )
+    options[key] = invalid
+    with pytest.raises(ContractError, match=classification):
+        SystemdCalendarTimerObserver(**options)
