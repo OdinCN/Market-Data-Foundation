@@ -77,6 +77,19 @@ def _readonly_review_origin():
 UNIFIED_DEV_ORIGIN = "http://192.168.10.20:18766"
 
 
+def isolated_etf_list_origin(origin):
+    try:
+        url = urlsplit(origin)
+        return (
+            url.port is not None
+            and url.port > 0
+            and url.port != FULL_WORKBENCH_READ_LISTENER[1]
+            and origin == f"http://127.0.0.1:{url.port}"
+        )
+    except ValueError:
+        return False
+
+
 def macro_write_origin(request: Request):
     """Use the declared DEV composition, never a client-supplied authority."""
     state = getattr(request.scope.get("app"), "state", None)
@@ -132,6 +145,17 @@ def admitted(request: Request, *, origin=ORIGIN):
         state = getattr(request.scope.get("app"), "state", None)
         if origin == CANDIDATE_ORIGIN and request.method in {"GET", "HEAD"}:
             origin = getattr(state, "mdf_dev_read_origin", origin)
+        if (
+            getattr(state, "mdf_etf_list_isolated", False) is True
+            and getattr(state, "mdf_dev_read_origin", None) == origin
+        ):
+            return (
+                request.method in {"GET", "HEAD"}
+                and request.client.host == "127.0.0.1"
+                and request.headers.getlist("content-length") in ([], ["0"])
+                and "transfer-encoding" not in request.headers
+                and _operator_headers_match(request, origin)
+            )
         if origin == FULL_WORKBENCH_READ_ORIGIN and (
             getattr(state, "mdf_dev_read_origin", None) != origin
             or request.method not in {"GET", "HEAD"}

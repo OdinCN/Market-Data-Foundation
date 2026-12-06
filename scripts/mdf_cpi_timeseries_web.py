@@ -34,6 +34,7 @@ from market_data_foundation.web.pce_dev_host import (
     CANDIDATE_ORIGIN,
     FULL_WORKBENCH_READ_LISTENER,
     FULL_WORKBENCH_READ_ORIGIN,
+    isolated_etf_list_origin,
 )
 from market_data_foundation.web.readonly_host import (
     ReadonlySettings,
@@ -86,6 +87,16 @@ class TimeSeriesHandler(CandidateHandler):
         app = getattr(getattr(self, "server", None), "app", None)
         if app is not None:
             request = Request(dict(request.scope, app=app))
+            if getattr(app.state, "mdf_etf_list_isolated", False):
+                if request.method in {"GET", "HEAD"}:
+                    return admitted(request, origin=self.origin)
+                if app.state.tdx_etf_list_writer is None:
+                    return False
+                from market_data_foundation.web.tdx_etf_list_api import (
+                    admitted_etf_list_write,
+                )
+
+                return admitted_etf_list_write(request, origin=self.origin)
         if self.origin == FULL_WORKBENCH_READ_ORIGIN:
             return admitted(request, origin=self.origin)
         if app is not None and request.method == "POST":
@@ -255,6 +266,14 @@ def main():
         action="store_true",
         help="Use the fixed LAN 18768 listener with retained reads only",
     )
+    listener_mode.add_argument(
+        "--tdx-etf-list-port", type=int, help="Isolated loopback workbench"
+    )
+    parser.add_argument("--allow-tdx-etf-list-write", action="store_true")
+    parser.add_argument(
+        "--tdx-etf-list-write-factory",
+        help="Trusted module:factory returning an isolated ETF list writer",
+    )
     parser.add_argument("--tdx-workers", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--worker-window-state", type=Path)
     parser.add_argument("--config-directory", type=Path, required=True)
@@ -347,13 +366,29 @@ def main():
     parser.add_argument("--financial-state-directory", type=Path)
     parser.add_argument("--allow-financial-strategy", action="store_true")
     args = parser.parse_args()
+    etf_origin = None
+    if args.tdx_etf_list_port is not None:
+        etf_origin = f"http://127.0.0.1:{args.tdx_etf_list_port}"
+        if not isolated_etf_list_origin(etf_origin):
+            parser.error("ETF list requires a separate loopback port")
+    if args.allow_tdx_etf_list_write != bool(args.tdx_etf_list_write_factory) or (
+        args.allow_tdx_etf_list_write
+        and (etf_origin is None or args.tdx_fund_public_schema)
+    ):
+        parser.error(
+            "ETF list write requires the isolated port, opt-in and write factory"
+        )
     if args.tdx_stock_local_read and not args.full_workbench_read_only:
         parser.error("--tdx-stock-local-read requires --full-workbench-read-only")
-    if args.full_workbench_read_only and (
+    if (args.full_workbench_read_only or etf_origin) and (
         any(
             value
             and name.startswith("allow_")
-            and not (name.endswith("_local_read") or name == "allow_financial_read")
+            and not (
+                name.endswith("_local_read")
+                or name == "allow_financial_read"
+                or (etf_origin and name == "allow_tdx_etf_list_write")
+            )
             for name, value in vars(args).items()
         )
         or any(
@@ -369,6 +404,8 @@ def main():
     ):
         parser.error(
             "18768 read-only profile prohibits collection, source and worker bindings"
+            if args.full_workbench_read_only
+            else "ETF list profile prohibits other collectors, sources and workers"
         )
     if args.allow_unified_dev_macro_operations and (
         args.tdx_state_directory is None or args.tdx_dev_port != 18766
@@ -564,6 +601,15 @@ def main():
         )
 
         calendar_read_host = load_calendar_read_host(args.calendar_read_factory)
+    etf_writer = None
+    if args.allow_tdx_etf_list_write:
+        from importlib import import_module
+
+        module, separator, factory = args.tdx_etf_list_write_factory.partition(":")
+        require(
+            separator and factory.isidentifier(), "tdx_etf_list_write_factory_invalid"
+        )
+        etf_writer = getattr(import_module(module), factory)()
     app = create_timeseries_preview(
         settings,
         calendar_read_host=calendar_read_host,
@@ -571,6 +617,8 @@ def main():
         tdx_stock_local_read=args.tdx_stock_local_read,
         tdx_execution_schema=args.tdx_execution_schema,
         tdx_workbench_schema=args.tdx_workbench_schema,
+        tdx_etf_list_isolated=etf_origin is not None,
+        tdx_etf_list_writer=etf_writer,
         index_roster_read_session=index_roster_read_session,
         index_kline_read_session=index_kline_read_session,
         fund_roster_read_session=fund_roster_read_session,
@@ -582,11 +630,14 @@ def main():
         stock_weekly_read_session=stock_weekly_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
         dev_origin=(
-            FULL_WORKBENCH_READ_ORIGIN
-            if args.full_workbench_read_only
-            else tdx_runtime.options.origin
-            if tdx_runtime
-            else CANDIDATE_ORIGIN
+            etf_origin
+            or (
+                FULL_WORKBENCH_READ_ORIGIN
+                if args.full_workbench_read_only
+                else tdx_runtime.options.origin
+                if tdx_runtime
+                else CANDIDATE_ORIGIN
+            )
         ),
         worker_control=DevWorkerControl(args.worker_window_state)
         if args.worker_window_state
@@ -673,6 +724,13 @@ def main():
     handler = TimeSeriesHandler
     if args.full_workbench_read_only:
         listener, handler = FULL_WORKBENCH_READ_LISTENER, FullWorkbenchReadHandler
+    elif etf_origin:
+
+        class EtfListHandler(TimeSeriesHandler):
+            origin = etf_origin
+            listener = ("127.0.0.1", args.tdx_etf_list_port)
+
+        listener, handler = EtfListHandler.listener, EtfListHandler
     elif tdx_runtime:
 
         class TdxHandler(TimeSeriesHandler):
@@ -685,7 +743,13 @@ def main():
             tdx_runtime.strategy.start()
     with ThreadingHTTPServer(listener, handler) as server:
         server.app = app
-        server.serve_forever()
+        if etf_writer is not None:
+            etf_writer.start()
+        try:
+            server.serve_forever()
+        finally:
+            if etf_writer is not None:
+                etf_writer.close()
 
 
 if __name__ == "__main__":

@@ -197,7 +197,7 @@ def execution_router(*, read_session=None, index_roster_read_session=None):
     return router
 
 
-def live_workbench_read_router(*, read_session=None, calendar_host=None):
+def live_workbench_read_router(*, read_session=None, calendar_host=None, etf_list=None):
     router = APIRouter(prefix=PREFIX, tags=["tdx-live-workbench-reads"])
 
     def run(method, kind, *args):
@@ -210,6 +210,8 @@ def live_workbench_read_router(*, read_session=None, calendar_host=None):
                 if method == "status":
                     return workbench_status(kind)
             ArchivedWorkbench.validate(kind)
+            if kind == "etf-list" and etf_list is not None and method != "plan":
+                return getattr(etf_list, method)(kind, *args)
             if read_session is None:
                 raise WorkbenchReadUnavailable("tdx_live_read_not_assembled")
             with read_session() as reader:
@@ -297,6 +299,7 @@ def register_workbench_reads(
     index_roster_read_session=None,
     workbench_session=None,
     calendar_host=None,
+    etf_list=None,
 ):
     """The enclosing FastAPI host keeps its real read and mutation admission."""
     if execution_schema is not None or workbench_schema is not None:
@@ -320,13 +323,17 @@ def register_workbench_reads(
     )
     app.include_router(
         live_workbench_read_router(
-            read_session=workbench_session, calendar_host=calendar_host
+            read_session=workbench_session,
+            calendar_host=calendar_host,
+            etf_list=etf_list,
         )
     )
     app.openapi_schema = None
 
     def strategy_path(kind):
-        # The mounted workbench is read-only. Only advertise a readable record.
+        if kind == "etf-list" and etf_list is not None:
+            return f"{PREFIX}/{kind}/strategy"
+        # Only advertise a readable record.
         if workbench_session is None:
             return None
         try:

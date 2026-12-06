@@ -21,7 +21,7 @@ export function protocolExecutionOrigins(row: Row) {
   }
   if (row.protocol === "financial")
     return { automatic: "automatic", unknown: true };
-  if (["tdx", "roster", "calendar"].includes(row.protocol))
+  if (["tdx", "roster", "calendar", "etf-list"].includes(row.protocol))
     return { automatic: "periodic", unknown: true };
   throw Error("missing execution evidence adapter: " + row.protocol);
 }
@@ -50,6 +50,19 @@ const adapters: Record<string, Adapter> = {
   },
   tdx: async (_row, exchange) => tdxPolicy("daily", exchange),
   roster: async (_row, exchange) => tdxPolicy("roster", exchange),
+  "etf-list": async (_row, exchange) => {
+    const path = "/api/r5/tdx/live-workbench/etf-list/strategy";
+    const value = await exchange({ path });
+    if (value.status !== 200) return null;
+    if (
+      value.body.id !== "tdx-live-etf-list" ||
+      value.body.exists !== true ||
+      typeof value.body.configured_enabled !== "boolean" ||
+      value.body.schedule !== "Asia/Shanghai trading day 09:00"
+    )
+      throw Error("invalid ETF list policy evidence");
+    return { id: value.body.id, path };
+  },
   calendar: async (_row, exchange) => {
     const path = "/api/r5/tdx/calendar/strategy";
     const value = await exchange({ path });

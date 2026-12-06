@@ -1,7 +1,7 @@
 # 沪深场内基金名录读侧
 
 此切片复用 `mdf.market.tdx.etf.directory@r1`、`etf_list` 和
-`/api/r5/tdx/etf/list`。在资产目录登记只读 reader，不登记采集、周期或执行能力。
+`/api/r5/tdx/etf/list`。普通装配沿用只读查询。ETF 名录的候选采集入口需要显式隔离装配，见下文。
 查询采用工作台已有历史截止、请求预览、curl、响应状态栏和分页组件。
 公开仓库只含合成夹具，不附业务名录、原件或运行配置。
 
@@ -98,3 +98,51 @@ HTTPS 地址中携带用户身份的来源不会成为关联依据。
 它验证现有 SQL 边界、旧字段兼容与只读权限，不含共享库迁移。
 部署构建和实值验收沿用 `web/scripts/check-live-workbench.mjs` 的可配置用例。
 实际执行结果、留存样本重放及未完成路径记录于交付事务回执，不能用合成用例代替实页验收。
+
+## ETF 名录隔离写候选
+
+在已有产品启动命令上选择 `--tdx-etf-list-port <独立端口>`。只有同时提供
+`--allow-tdx-etf-list-write` 与 `--tdx-etf-list-write-factory <module:factory>`
+才装配写入。factory 返回显式 `enabled=True` 的 `EtfListWriter`，绑定独立
+journal、canonical ledger、TDX 基金名录来源和已有日历读能力。隔离监听地址为
+127.0.0.1。两个同源 POST 分别是 `/api/r5/tdx/live-workbench/etf-list/jobs`
+和 `/api/r5/tdx/live-workbench/etf-list/strategy`。其余资产继续使用原装配。
+
+适配后的来源提供 `scope(kind)`、`for_scope(kind, adopted_scope)` 和
+`collect(kind, artifact, ledger)`。最后一项返回已归一值、请求证据和请求计数。
+归档的采集驱动和关系投影在公版缺少依赖，隔离候选从已归一的合成输入开始。
+`postgres_etf_list_ledger(connector, schema)` 使用独立、已预建的 canonical
+schema。入口不安装 schema。名录查询仍由 `FundRosterReader` 处理，候选的存储
+适配器从 canonical 发布回读，保留版本和截至时间。此绑定只提供基金名录，
+指数快照与 ETF 日线范围仍由各自读能力提供。
+
+journal 在独立目录内持久化原意图、策略开关及审计。归档的作业字段、发布
+occurrence、基金业务值比较和周期 UUIDv5 规则沿用。策略默认暂停，独立执行器
+每分钟回读意图，仅在已知交易日北京时间 09:00 起建立当日槽。暂停跳过新槽，
+已受理任务按原号继续。相同意图重试只回读，手动请求占用周期号返回冲突。
+重启读取 queued 作业。目录作业在 stage 留存前中断，按已受理范围和原号续跑。
+其他未暂存的中断保留原号失败，已经暂存的不确知发布按原 occurrence 核实。
+业务值相同的新号引用既有版本，每次有变化的发布只有一个 occurrence。结果按钮固定
+作业回执中的发布版本，再由用户查询。
+
+确定性复验包括 `tests/test_tdx_etf_list_write.py`、
+`web/src/TdxEtfListFlow.test.tsx`、全登记提交矩阵和执行导航测试。
+`check-collection-submit.mjs` 的 ETF 协议适配校验独立策略身份与
+1440/1180 宽度布局。现有冻结 OpenAPI 对应基础 API 与独立 Macro/管理 API，
+隔离装配的路由以实际 `/openapi.json` 检查，并验证普通装配不暴露这两个 POST。
+
+在可用的隔离测试主机上，可使用同一构建分别启动合成写和只读 HTTP 样本。
+以下端口可替换为本任务另行分配的独立端口，状态目录需要全新。
+
+```sh
+PYTHONPATH=.:scripts uv run --offline --locked python tests/serve_tdx_etf_list_fixture.py \
+  --port 28865 --state-directory artifacts/etf-http-write
+PYTHONPATH=.:scripts uv run --offline --locked python tests/serve_tdx_etf_list_fixture.py \
+  --port 28866 --state-directory artifacts/etf-http-read --read-only
+node web/scripts/check-etf-list-write.mjs \
+  http://127.0.0.1:28865 http://127.0.0.1:28866 artifacts/etf-http-evidence.json
+```
+
+浏览器脚本从目录进入，核对单次作业 POST、简报原号、执行选中行、发布版本、
+七行合成值、策略开关的独立 GET 回读及只读页面的提交边界。Unix socket
+PostgreSQL 可用同一 writer 接入控制者预建的隔离库，另行核实真实提交与缓存恢复。

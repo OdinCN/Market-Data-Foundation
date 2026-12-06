@@ -35,7 +35,6 @@ import {
 import { InterfacesPage, LocalReader } from "./WorkflowCatalog";
 import { PackageSources } from "./PackageSources";
 import { RuntimeAssets } from "./RuntimeAssets";
-import { TRADING_CALENDAR } from "./TradingCalendarFamily";
 import { CpiOrdinaryQuery } from "./CpiOrdinaryQuery";
 import { CpiTimeSeries } from "./CpiTimeSeries";
 import { useCpiAvailability } from "./cpiTimeSeriesApi";
@@ -614,15 +613,18 @@ export default function App({
       (!revision || revision === f.asset.revision) &&
       (!operation || sameKey(source?.asset, f.asset)),
   );
-  const readerOnly =
-    !!family && !runtimeFamilies.some((f) => sameKey(f.asset, family.asset));
-  const calendarCollectionEntry =
-    !sameKey(family?.asset, TRADING_CALENDAR) ||
+  const registeredFamily = runtimeFamilies.find((f) =>
+    sameKey(f.asset, family?.asset),
+  );
+  const registeredCollection = registeredFamily?.collection;
+  const readerOnly = !!family && !registeredFamily;
+  const familyCollectionEntry =
+    !registeredCollection?.requireCatalogBinding ||
     packages.data?.packages.some((p) =>
       p.assets.some((a) =>
         a.revisions.some(
           (r) =>
-            sameKey(r.definition_ref, TRADING_CALENDAR) &&
+            sameKey(r.definition_ref, family?.asset) &&
             r.collect != null &&
             r.collect.allowed !== false,
         ),
@@ -968,7 +970,7 @@ export default function App({
                       }
                       cpiAction={
                         !readerOnly &&
-                        calendarCollectionEntry && (
+                        familyCollectionEntry && (
                           <button
                             onClick={() =>
                               navigate("collection", {

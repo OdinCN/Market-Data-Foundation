@@ -73,7 +73,7 @@ const browser = await chromium.launch({
 function currentRoute(page) {
   return new URLSearchParams(new URL(page.url()).hash.slice(1));
 }
-async function selectedDetail(page, asset, id) {
+async function selectedDetail(page, asset, id, expectResult = true) {
   const key = asset.identity + "@" + asset.revision;
   await page.waitForFunction(
     ({ key, id }) => {
@@ -104,7 +104,7 @@ async function selectedDetail(page, asset, id) {
   assert.equal(await redundant.count(), 0);
   assert.equal(
     await detail.getByRole("button", { name: "查看资产数据" }).count(),
-    1,
+    expectResult ? 1 : 0,
   );
   return detail;
 }
@@ -492,7 +492,12 @@ async function exerciseLifecycle({
   await secondCard.waitFor();
   await backend.exchange({ control: "phase", id: secondId, phase: "failed" });
   await secondCard.click();
-  const failed = await selectedDetail(page, row.asset, secondId);
+  const failed = await selectedDetail(
+    page,
+    row.asset,
+    secondId,
+    row.protocol !== "etf-list",
+  );
   const resume = failed.getByRole("button", { name: /续跑|按原请求恢复/ });
   const apiContract = await backend.exchange({ path: "/openapi.json" });
   assert.equal(apiContract.status, 200);
@@ -787,16 +792,18 @@ try {
             c.asset.revision === row.asset.revision,
         );
         assert(cap);
-        const saved = await directory.exchange({
-          method: "PUT",
-          path: `/api/r5/packages/${cap.package}`,
-          body: {
-            expected_revision: null,
-            enabled_capability_ids: [cap.capability],
-            source_changes: [],
-          },
-        });
-        assert.equal(saved.status, 200);
+        const saved =
+          row.protocol !== "etf-list" &&
+          (await directory.exchange({
+            method: "PUT",
+            path: `/api/r5/packages/${cap.package}`,
+            body: {
+              expected_revision: null,
+              enabled_capability_ids: [cap.capability],
+              source_changes: [],
+            },
+          }));
+        if (saved) assert.equal(saved.status, 200);
         if (other) {
           const peerCap = inventory.capabilities.find(
             (c) =>
@@ -868,7 +875,9 @@ try {
           if (/^\/api\/r5\/(sources|packages)/.test(url.pathname)) {
             assert.equal(method, "GET");
             out = await (
-              row.protocol === "calendar" ? backend : directory
+              ["calendar", "etf-list"].includes(row.protocol)
+                ? backend
+                : directory
             ).exchange(call);
           } else if (
             url.pathname.startsWith(row.path.replace(/\/jobs$/, "")) ||
@@ -1093,7 +1102,12 @@ try {
               )
             : null;
           await card.click();
-          await selectedDetail(page, row.asset, id);
+          await selectedDetail(
+            page,
+            row.asset,
+            id,
+            row.protocol !== "etf-list",
+          );
           if (original) assert((await original).ok());
           assert.equal(currentRoute(page).get("tab"), "executions");
           assert.equal(calls.filter((c) => c.method === "POST").length, 1);

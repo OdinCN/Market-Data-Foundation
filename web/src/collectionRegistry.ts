@@ -10,6 +10,7 @@ export type CollectionContract = {
     | "tdx"
     | "roster"
     | "calendar"
+    | "etf-list"
     | "legacy-cpi"
     | "legacy-pce"
     | "legacy-plan";
@@ -18,6 +19,7 @@ export type CollectionContract = {
   strategy: { id: string; path: string } | null;
   resumePath?: string;
   intent?: "client-request" | "server-offer";
+  requireCatalogBinding?: boolean;
 };
 export type CollectionRegistration = CollectionContract & {
   asset: Key;
