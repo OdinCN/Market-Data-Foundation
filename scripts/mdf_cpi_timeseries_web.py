@@ -88,6 +88,21 @@ class TimeSeriesHandler(CandidateHandler):
             request = Request(dict(request.scope, app=app))
         if self.origin == FULL_WORKBENCH_READ_ORIGIN:
             return admitted(request, origin=self.origin)
+        if app is not None and request.method == "POST":
+            from market_data_foundation.historical.ashare_calendar import (
+                PREFIX as CALENDAR_PREFIX,
+            )
+            from market_data_foundation.web.ashare_calendar_api import (
+                admitted_calendar,
+            )
+
+            if request.scope["path"].startswith(CALENDAR_PREFIX + "/"):
+                binding = app.state.calendar_write_binding
+                return (
+                    binding is not None
+                    and binding.origin == self.origin
+                    and admitted_calendar(request, origin=binding.origin)
+                )
         if self.origin in {TDX_ORIGIN, "http://192.168.10.20:18767"}:
             if admitted_tdx_write(request, origin=self.origin) or (
                 request.method in {"GET", "HEAD"}

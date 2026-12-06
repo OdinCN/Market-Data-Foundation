@@ -385,3 +385,49 @@ def test_opt_in_does_not_grant_capabilities_package_admin_or_public_writes(
         )
     assert not runtime.timeseries.journal.directory.exists()
     assert not (tmp_path / "financial").exists()
+
+
+def test_calendar_socket_posts_follow_only_the_explicit_binding(tmp_path, monkeypatch):
+    from market_data_foundation.historical.ashare_calendar import PREFIX as CALENDAR
+    from market_data_foundation.web.ashare_calendar_write import (
+        CalendarJobs,
+        CalendarWriteBinding,
+    )
+    from market_data_foundation.web.pce_dev_host import FULL_WORKBENCH_READ_ORIGIN
+
+    origin = "http://127.0.0.1:18840"
+    jobs = CalendarJobs(
+        tmp_path / "journal",
+        object(),
+        get=lambda url: None,
+        capability_enabled=lambda: True,
+    )
+    binding = CalendarWriteBinding(origin, jobs, lambda: True, lambda journal: None)
+    app, *_ = setup(tmp_path, monkeypatch, calendar_write_binding=binding)
+    handler = handler_for(monkeypatch, app, origin=origin)
+
+    for route in ("/jobs", "/strategy"):
+        path = CALENDAR + route
+        same_origin = request(path, origin=origin, peer="127.0.0.1")
+        assert handler.request_admitted(same_origin)
+        assert not handler.request_admitted(
+            request(path, origin=origin, peer="203.0.113.25")
+        )
+        assert not handler.request_admitted(
+            request(
+                path,
+                origin=origin,
+                peer="127.0.0.1",
+                extra=((b"origin", b"http://example.invalid"),),
+            )
+        )
+        read_only = handler_for(monkeypatch, app, origin=FULL_WORKBENCH_READ_ORIGIN)
+        assert not read_only.request_admitted(
+            request(path, origin=FULL_WORKBENCH_READ_ORIGIN, peer="127.0.0.1")
+        )
+        monkeypatch.setattr(app.state, "calendar_write_binding", None)
+        assert not handler.request_admitted(same_origin)
+        monkeypatch.setattr(app.state, "calendar_write_binding", binding)
+    assert not handler.request_admitted(
+        request(CALENDAR + "/jobs/other", origin=origin, peer="127.0.0.1")
+    )

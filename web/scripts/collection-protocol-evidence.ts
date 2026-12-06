@@ -21,7 +21,7 @@ export function protocolExecutionOrigins(row: Row) {
   }
   if (row.protocol === "financial")
     return { automatic: "automatic", unknown: true };
-  if (["tdx", "roster"].includes(row.protocol))
+  if (["tdx", "roster", "calendar"].includes(row.protocol))
     return { automatic: "periodic", unknown: true };
   throw Error("missing execution evidence adapter: " + row.protocol);
 }
@@ -50,6 +50,17 @@ const adapters: Record<string, Adapter> = {
   },
   tdx: async (_row, exchange) => tdxPolicy("daily", exchange),
   roster: async (_row, exchange) => tdxPolicy("roster", exchange),
+  calendar: async (_row, exchange) => {
+    const path = "/api/r5/tdx/calendar/strategy";
+    const value = await exchange({ path });
+    if (value.status !== 200) return null;
+    if (
+      value.body.id !== "ashare-calendar-official" ||
+      typeof value.body.enabled !== "boolean"
+    )
+      throw Error("invalid calendar policy evidence");
+    return { id: value.body.id, path };
+  },
 };
 async function tdxPolicy(
   kind: "daily" | "roster",

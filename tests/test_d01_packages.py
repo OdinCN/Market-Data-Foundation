@@ -165,7 +165,7 @@ def test_real_identities_source_variants_and_other_code_catalog_are_preserved(tm
         }
         directory = client.get("/api/r5/sources").json()
         assert directory["evidence_mode"] == "CODE_CONTRACTS_ONLY"
-        assert len(directory["entries"]) == 35
+        assert len(directory["entries"]) == 36
         for identity in (
             "mdf.market.tdx.index.roster",
             "mdf.market.tdx.index.daily.native",
@@ -196,7 +196,7 @@ def test_real_identities_source_variants_and_other_code_catalog_are_preserved(tm
                     if e["asset"]
                 }
             )
-            == 25
+            == 26
         )
 
 

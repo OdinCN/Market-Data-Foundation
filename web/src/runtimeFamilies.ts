@@ -7,12 +7,14 @@ import { TDX_LOCAL_INDEX_KLINE_READER } from "./TdxLocalIndexKline";
 import { TDX_OFFICIAL_INDEX_READER } from "./TdxOfficialIndexRoster";
 import { TDX_FAMILY } from "./TdxDailyFamily";
 import { TDX_ROSTER_FAMILY } from "./TdxRosterFamily";
+import { TRADING_CALENDAR_FAMILY } from "./TradingCalendarFamily";
 
 // New non-Macro families register leaf adapters here; App and the global
 // workbench render them through the same path without family-specific routes.
 export const RUNTIME_FAMILIES: readonly RuntimeFamily[] = [
   TDX_FAMILY,
   TDX_ROSTER_FAMILY,
+  TRADING_CALENDAR_FAMILY,
 ];
 
 export const READ_ONLY_RUNTIME_ASSET_READERS: readonly RuntimeAssetReader[] = [

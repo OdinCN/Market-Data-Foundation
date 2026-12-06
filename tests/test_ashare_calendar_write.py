@@ -186,6 +186,41 @@ def test_default_and_18768_never_register_calendar_posts(isolated):
         isolated.app(calendar_write_binding=CalendarReadHost(jobs=binding.jobs))
 
 
+def test_bound_calendar_is_visible_in_the_product_catalog_without_enabling_writes(
+    isolated,
+):
+    binding = isolated.binding()
+    read_host = CalendarReadHost(
+        calendar_scope=binding.calendar_scope,
+        jobs=binding.jobs,
+        strategy_reader=binding.strategy,
+    )
+    for origin, options, collect in (
+        (FULL_WORKBENCH_READ_ORIGIN, {"calendar_read_host": read_host}, False),
+        (
+            CANDIDATE_ORIGIN,
+            {"calendar_write_binding": replace(binding, origin=CANDIDATE_ORIGIN)},
+            None,
+        ),
+    ):
+        with client(isolated.app(dev_origin=origin, **options), origin=origin) as http:
+            packages = checked(http.get("/api/r5/packages"))["packages"]
+            tdx = next(p for p in packages if p["package_id"] == "tdx")
+            item = next(a for a in tdx["assets"] if a["identity"] == ASSET)
+            revision = item["revisions"][0]
+            assert revision["definition_ref"] == {"identity": ASSET, "revision": "r1"}
+            assert revision["visibility_basis"] == ["REGISTERED_MANUAL"]
+            assert revision["collect"]["allowed"] is collect
+            assert revision["upstream_read"]["allowed"] is False
+            assert revision["source_entries"][0]["binding_contract"]["identity"] == (
+                "mdf.binding.ashare.official-calendar"
+            )
+            assert checked(http.get(PREFIX + "/status"))["write_eligible"] is (
+                collect is None
+            )
+            assert checked(http.get(PREFIX + "/strategy"))["write_eligible"] is False
+
+
 def test_binding_admits_only_exact_same_origin_posts_and_bound_reads(isolated):
     binding = isolated.binding()
     app = isolated.app(calendar_write_binding=binding)

@@ -140,6 +140,62 @@ it.each(["denied", "malformed"])(
   },
 );
 
+it.each(["read-only", "wrong identity"])(
+  "calendar execution verifies its own policy even with %s strategy facts",
+  async (mode) => {
+    const row = rows.find((entry) => entry.protocol === "calendar")!;
+    const family = RUNTIME_FAMILIES.find((entry) =>
+      sameKey(entry.asset, row.asset),
+    )!;
+    const backend = asgi("calendar-readonly", "collection_submit_fixture.py");
+    const transport: Transport = vi.fn(async (path, init) => {
+      const response = await backend.transport(path, init);
+      if (mode === "read-only") return response;
+      return Response.json({
+        ...(await response.json()),
+        id: "tdx-daily-auto",
+      });
+    });
+    const nav = vi.fn();
+    render(
+      <ExecutionNavigation
+        asset={row.asset}
+        job={id}
+        registration={row}
+        family={family}
+        transport={transport}
+        navigate={nav}
+        generation={0}
+      >
+        <ExecutionDetailShell {...facts} assetKey={keyOf(row.asset)} />
+      </ExecutionNavigation>,
+    );
+    if (mode === "read-only") {
+      fireEvent.click(
+        await screen.findByRole("button", { name: "查看周期任务" }),
+      );
+      expect(nav).toHaveBeenCalledWith(
+        "collection",
+        expect.objectContaining({
+          schedule: "ashare-calendar-official",
+          job: id,
+        }),
+        true,
+      );
+    } else {
+      await waitFor(() => expect(backend.requests[0]?.status).toBe(200));
+      expect(screen.queryByRole("button", { name: "查看周期任务" })).toBeNull();
+      expect(nav).not.toHaveBeenCalled();
+    }
+    expect(backend.requests).toEqual([
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/r5/tdx/calendar/strategy",
+      }),
+    ]);
+  },
+);
+
 it("a late policy response cannot bind the next asset or task", async () => {
   const row = rows.find((r) => r.protocol === "financial")!;
   let release!: (r: Response) => void;

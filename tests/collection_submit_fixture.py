@@ -57,6 +57,7 @@ def forbidden(*_, **__):
 for operation in ("connect", "connect_ex", "bind", "listen"):
     setattr(socket.socket, operation, forbidden)
 socket.create_connection = psycopg.connect = forbidden
+socket.getaddrinfo = forbidden
 family = sys.argv[1]
 root = Path(tempfile.mkdtemp(prefix="mdf-submit-matrix-"))
 atexit.register(shutil.rmtree, root, ignore_errors=True)
@@ -186,6 +187,7 @@ class Host:
 
 
 app = FastAPI()
+calendar = None
 if family in {"tdx", "roster"}:
     runtime = DailyRuntime(
         TdxOptions(
@@ -202,6 +204,13 @@ if family in {"tdx", "roster"}:
     app.include_router(tdx_router(runtime))
     app.include_router(roster_router(runtime))
     app.state.mdf_dev_read_origin = CANDIDATE_ORIGIN
+elif family in {"calendar", "calendar-readonly"}:
+    from tests.calendar_collection_fixture import CalendarFixture
+
+    calendar = CalendarFixture(
+        root, CANDIDATE_ORIGIN, read_only=family == "calendar-readonly"
+    )
+    app = calendar.app
 elif family == "financial":
     host = Host("financial")
     # Financial jobs retain their distinct nested command and result envelope.
@@ -286,6 +295,8 @@ with TestClient(
             )
         elif req.get("control") == "directory":
             out = dict(status=200, body=directory(DirectoryQuery()).model_dump())
+        elif calendar is not None and req.get("control"):
+            out = dict(status=200, body=calendar.control(req))
         elif req.get("control") == "clone":
             journal = runtime.jobs if family in {"tdx", "roster"} else host.journal
             job = dict(journal.read(req["id"]))

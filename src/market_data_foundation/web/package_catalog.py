@@ -16,6 +16,7 @@ from market_data_foundation.domain_contracts.macro import (
     BLS_PPI_FINAL_DEMAND,
 )
 from market_data_foundation.historical import (
+    ashare_calendar,
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
@@ -127,6 +128,7 @@ def source_access(source_id):
             "US Treasury",
             "Credit archive",
             "MDF",
+            ashare_calendar.SOURCE_NAME,
         }
         else "host_managed"
         if source_id in {"TDX", "KD"}
@@ -232,6 +234,12 @@ PACKAGES = (
         "TDX",
         "通达信股票、指数、场内基金和板块的本地名录与原生行情能力。",
         (
+            CapabilityView(
+                capability_id=ashare_calendar.CAPABILITY_ID,
+                title=ashare_calendar.TITLE,
+                definition_ref=ref(ashare_calendar.DEFINITION),
+                required_sources=[ashare_calendar.SOURCE_NAME],
+            ),
             CapabilityView(
                 capability_id=tdx_board_roster_contract.CAPABILITY_ID,
                 title=tdx_board_roster_contract.TITLE,
@@ -362,6 +370,7 @@ class PackageCatalog:
 
     def capabilities(self, package_id):
         calendars = {
+            ashare_calendar.SOURCE_NAME: "国务院预排与上交所年度、追加休市公告",
             "BLS": "BLS 官方发布日历",
             "BEA": "BEA 官方发布日历",
             "Census": "Census MARTS 官方发布日历",

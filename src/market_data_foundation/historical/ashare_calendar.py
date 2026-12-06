@@ -4,9 +4,19 @@ Read projection retained from the official calendar contract. No executor,
 source client, journal writer or provider fallback belongs to this module.
 """
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 from market_data_foundation.canonical.model import require
+from market_data_foundation.historical.tdx_p0_contract import (
+    BINDING as BASE_BINDING,
+)
+from market_data_foundation.historical.tdx_p0_contract import (
+    DEFINITION as BASE_DEFINITION,
+)
+from market_data_foundation.historical.tdx_p0_contract import (
+    SOURCE as BASE_SOURCE,
+)
 from market_data_foundation.historical.tdx_trading_calendar import (
     CALENDAR_AUTHORITIES,
     year_sessions,
@@ -16,6 +26,51 @@ PREFIX = "/api/r5/tdx/calendar"
 ASSET = "mdf.market.ashare.trading-calendar"
 STRATEGY = "ashare-calendar-official"
 BINDING = "mdf.binding.ashare.official-calendar"
+CAPABILITY_ID = "trading_calendar"
+TITLE = "统一 A 股交易日历"
+SOURCE_NAME = "A-share official calendar"
+DEFINITION = replace(
+    BASE_DEFINITION,
+    identity=ASSET,
+    domain_contract="One A-share cash-market calendar; official annual evidence",
+    purpose="Dated open/closed scheduling with explicit annual and history gaps",
+    key_semantics="local civil date; publication availability identifies revision",
+    unit_semantics="boolean open/closed; unknown is never closed",
+    temporal_semantics="Shanghai date; notice and MDF availability separate",
+    completeness_semantics="Only published official years; no unknown-year inference",
+)
+SOURCE = replace(
+    BASE_SOURCE,
+    identity="mdf.source.ashare.official-calendar",
+    product="国务院预排与上交所年度、追加休市公告",
+    operation="official.calendar.refresh",
+    variant="unified-ashare-cash-calendar",
+    build_revision="official-notice-parser-r1",
+    projection_revision="official-annual-supplements-r1",
+    acquisition_mode="explicit_dev_official_notice_refresh",
+    temporal_contract="Annual planned sessions; not observed executions",
+    freshness_contract="Retain published evidence on source failure",
+    completeness_contract=(
+        "bounded to retained official years; history verified separately"
+    ),
+    pagination_contract="Exact official notices; archive discovery may be incomplete",
+)
+BINDING_CONTRACT = replace(
+    BASE_BINDING,
+    identity=BINDING,
+    source=SOURCE.key,
+    mappings=tuple(
+        replace(m, identity=CAPABILITY_ID, definition=DEFINITION.key)
+        for m in BASE_BINDING.mappings
+    ),
+    compatibility_policy="Existing official calendar prepare/publish chain",
+    limitations=(
+        "Government prearrangement is schedulable but awaits exchange confirmation",
+        "Supplement discovery is bounded by retained official index",
+        "No trades does not prove a closed market",
+        "No provider fallback or unknown-year weekday projection",
+    ),
+)
 
 
 def publication_fact(publication):

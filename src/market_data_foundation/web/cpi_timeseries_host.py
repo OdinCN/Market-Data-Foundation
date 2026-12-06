@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 
 from market_data_foundation.historical import (
+    ashare_calendar,
     etf_kline_contract,
     fund_roster_contract,
     index_kline_contract,
@@ -105,6 +106,27 @@ class TimeSeriesPackages(PackageHost):
             for asset in view.assets:
                 revisions = []
                 for revision in asset.revisions:
+                    if revision.definition_ref.identity == ashare_calendar.ASSET:
+                        write_bound = getattr(self, "calendar_write_bound", False)
+                        revision = revision.model_copy(
+                            update={
+                                "collect": Eligibility(
+                                    allowed=None if write_bound else False,
+                                    reasons=[
+                                        "calendar_status_checks_worker_and_capability"
+                                        if write_bound
+                                        else "calendar_write_not_bound"
+                                    ],
+                                ),
+                                "upstream_read": Eligibility(
+                                    allowed=False, reasons=["calendar_query_local_only"]
+                                ),
+                                "plan": Eligibility(
+                                    allowed=None,
+                                    reasons=["calendar_strategy_read_required"],
+                                ),
+                            }
+                        )
                     if revision.definition_ref.identity in {
                         "mdf.market.tdx.stock.daily.native",
                         "mdf.market.tdx.stock.roster",
@@ -146,7 +168,22 @@ class TimeSeriesPackages(PackageHost):
                         )
                     revisions.append(revision)
                 assets.append(asset.model_copy(update={"revisions": revisions}))
-            return view.model_copy(update={"assets": assets})
+            calendar_visible = any(a.identity == ashare_calendar.ASSET for a in assets)
+            return view.model_copy(
+                update={
+                    "assets": assets,
+                    "capabilities": [
+                        cap
+                        for cap in view.capabilities
+                        if cap.capability_id != ashare_calendar.CAPABILITY_ID
+                        or calendar_visible
+                    ],
+                    "configuration_readonly_capability_ids": [
+                        *view.configuration_readonly_capability_ids,
+                        *([ashare_calendar.CAPABILITY_ID] if calendar_visible else []),
+                    ],
+                }
+            )
         if package_id != "macro":
             return view
         hosts = self.timeseries_hosts
@@ -1339,6 +1376,17 @@ class TimeSeriesRuntime(ReadonlyRuntime):
             board_kline = getattr(self, "board_kline_read_session", None)
             tdx_runtime = getattr(self, "tdx_runtime", None)
             for cap in self.packages.catalog.package("tdx").capabilities:
+                if cap.capability_id == ashare_calendar.CAPABILITY_ID and getattr(
+                    self, "calendar_read_bound", False
+                ):
+                    evidence[cap.definition_ref.identity] = HistoryEvidence(
+                        manual_registered=True,
+                        definition_ref=cap.definition_ref,
+                        holding="unknown",
+                        metadata_view_permission="allowed",
+                        read_permission="allowed",
+                    )
+                    continue
                 session = {
                     INDEX_ROSTER_CAPABILITY: index_roster,
                     index_kline_contract.CAPABILITY_ID: index_kline,
@@ -1562,6 +1610,10 @@ def create_timeseries_preview(
     runtime.board_roster_read_session = board_roster_read_session
     runtime.board_kline_read_session = board_kline_read_session
     runtime.packages.tdx_runtime = tdx_runtime
+    runtime.calendar_read_bound = calendar_write_binding is not None or (
+        calendar_read_host is not None and calendar_read_host.calendar_scope is not None
+    )
+    runtime.packages.calendar_write_bound = calendar_write_binding is not None
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
     # No legacy CPI scope is installed. Its old endpoint remains unconfigured;
@@ -1722,6 +1774,7 @@ def create_timeseries_preview(
         calendar_router(calendar_read_host, write_binding=calendar_write_binding)
     )
     app.state.tdx_runtime = tdx_runtime
+    app.state.calendar_write_binding = calendar_write_binding
     app.state.timeseries_runtime = runtime
     if full_workbench_read_only:
         app.router.routes[:] = [

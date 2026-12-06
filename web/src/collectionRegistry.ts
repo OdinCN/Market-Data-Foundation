@@ -9,6 +9,7 @@ export type CollectionContract = {
     | "financial"
     | "tdx"
     | "roster"
+    | "calendar"
     | "legacy-cpi"
     | "legacy-pce"
     | "legacy-plan";

@@ -319,6 +319,90 @@ async function exercisePolicy(page, row, backend, id) {
     manualReturn: id,
   };
 }
+async function openCalendar(page, title, row, readOnly) {
+  await page.goto(origin + "/pce#ui=r5&view=assets");
+  await page
+    .getByRole("button", { name: new RegExp("^选择 " + title) })
+    .click();
+  assert.equal(currentRoute(page).get("asset"), row.asset.identity);
+  for (const name of ["开始日期", "结束日期"]) {
+    const input = page.getByLabel(name, { exact: true });
+    await input.fill("2027-01-04");
+    await input.press("Escape");
+    await input.blur();
+  }
+  const query = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === row.path.replace(/\/jobs$/, "/query"),
+  );
+  await page.getByRole("button", { name: "查询数据", exact: true }).click();
+  const response = await query;
+  assert.equal(response.status(), 200);
+  const result = await response.json();
+  assert.equal(result.provider_requests, 0);
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0].day, "2027-01-04");
+  assert.equal(result.rows[0].is_open, true);
+  await page.getByRole("cell", { name: "2027-01-04", exact: true }).waitFor();
+  await page.getByRole("tab", { name: "API说明", exact: true }).click();
+  await page
+    .getByRole("heading", { name: "GET /api/r5/tdx/calendar/query" })
+    .waitFor();
+  await page.getByText(/国务院公告用于提前排程/).waitFor();
+  const action = page.getByRole("button", { name: "采集数据", exact: true });
+  if (readOnly) {
+    assert.equal(await action.count(), 0);
+    await page.getByRole("button", { name: "采集任务", exact: true }).click();
+    await page.getByRole("tab", { name: "新建采集", exact: true }).click();
+    await page
+      .getByLabel("采集目标")
+      .selectOption(row.asset.identity + "@" + row.asset.revision);
+    await page.getByRole("button", { name: "提交采集任务" }).waitFor();
+  } else {
+    await action.click();
+  }
+  assert.equal(currentRoute(page).get("tab"), "new");
+  assert.equal(currentRoute(page).get("asset"), row.asset.identity);
+  return { date: result.rows[0].day, open: result.rows[0].is_open };
+}
+
+async function calendarSwitch(page, backend, row, id, calls) {
+  const detail = await selectedDetail(page, row.asset, id);
+  await detail.getByRole("button", { name: "查看周期任务" }).click();
+  const policy = await expectedPolicy(row, backend.exchange);
+  await page
+    .locator('tr[aria-selected="true"][data-record-id="' + policy.id + '"]')
+    .waitFor();
+  const control = page.getByRole("switch", {
+    name: "统一 A 股交易日历自动采集策略",
+  });
+  for (const enabled of [false, true]) {
+    await control.click();
+    await page.waitForFunction((value) => {
+      const button = document.querySelector(
+        '[role="switch"][aria-label="统一 A 股交易日历自动采集策略"]',
+      );
+      return (
+        button?.getAttribute("aria-checked") === String(value) &&
+        !button.disabled
+      );
+    }, enabled);
+    const state = await backend.exchange({ path: policy.path });
+    assert.equal(state.body.configured_enabled, enabled);
+  }
+  assert.deepEqual(
+    calls
+      .filter((call) => call.method === "POST" && call.path === policy.path)
+      .map(({ body, status }) => ({ body, status })),
+    [
+      { body: { enabled: false }, status: 200 },
+      { body: { enabled: true }, status: 200 },
+    ],
+  );
+  await page.getByRole("button", { name: "返回此执行记录" }).click();
+  await selectedDetail(page, row.asset, id);
+  return { id: policy.id, saved: [false, true] };
+}
+
 async function exerciseLifecycle({
   page,
   row,
@@ -651,12 +735,33 @@ async function exerciseCrossAsset(page, baseRow, backend, other, id, pause) {
 }
 
 const proofs = [];
+const saveProofs = () =>
+  fs.writeFile(
+    path.join(output, "browser.json"),
+    JSON.stringify(
+      {
+        isolated: true,
+        origin,
+        deployed,
+        bundles: Object.fromEntries(bundles),
+        proofs,
+      },
+      null,
+      2,
+    ),
+  );
 try {
   for (const row of inventory.registrations.filter(
     (r) => !r.protocol.startsWith("legacy"),
   )) {
-    for (const lost of [false, true]) {
-      const backend = bridge(row.profile ?? row.protocol);
+    for (const scenario of row.protocol === "calendar"
+      ? ["accepted", "lost", "read-only"]
+      : ["accepted", "lost"]) {
+      const lost = scenario === "lost";
+      const readOnly = scenario === "read-only";
+      const backend = bridge(
+        readOnly ? "calendar-readonly" : (row.profile ?? row.protocol),
+      );
       const peer =
         row.protocol === "roster" && !lost
           ? inventory.registrations.find((r) => r.profile === "consumption")
@@ -672,6 +777,7 @@ try {
       });
       const page = await browser.newPage({
         viewport: { width: 1440, height: 980 },
+        serviceWorkers: "block",
       });
       page.setDefaultTimeout(15000);
       try {
@@ -711,11 +817,17 @@ try {
         }
         let writeStarted = false,
           allowRead = !lost;
-        const calls = [];
+        const calls = [],
+          external = [],
+          pageErrors = [];
         await page.route("**/*", async (route) => {
           const request = route.request(),
             url = new URL(request.url()),
             method = request.method();
+          if (url.origin !== origin) {
+            external.push(request.url());
+            return route.abort("blockedbyclient");
+          }
           if (!url.pathname.startsWith("/api/")) {
             assert.equal(method, "GET");
             assert.equal(url.origin, origin, "external static request");
@@ -755,7 +867,9 @@ try {
           let out;
           if (/^\/api\/r5\/(sources|packages)/.test(url.pathname)) {
             assert.equal(method, "GET");
-            out = await directory.exchange(call);
+            out = await (
+              row.protocol === "calendar" ? backend : directory
+            ).exchange(call);
           } else if (
             url.pathname.startsWith(row.path.replace(/\/jobs$/, "")) ||
             (row.protocol === "roster" &&
@@ -801,6 +915,7 @@ try {
           }
           return send();
         });
+        page.on("pageerror", (error) => pageErrors.push(error.message));
         page.on("response", async (response) => {
           const name = new URL(response.url()).pathname;
           if (
@@ -820,23 +935,84 @@ try {
             new URL(r.url()).pathname ===
               row.path.replace(/\/jobs$/, "/status") && r.status() === 200,
         );
-        await page.goto(
-          origin +
-            "/pce#" +
-            new URLSearchParams({
-              ui: "r5",
-              view: "collection",
-              tab: "new",
-              asset: row.asset.identity,
-              asset_revision: row.asset.revision,
-            }),
-        );
+        const calendarQuery =
+          row.protocol === "calendar"
+            ? await openCalendar(page, cap.title, row, readOnly)
+            : null;
+        if (!calendarQuery)
+          await page.goto(
+            origin +
+              "/pce#" +
+              new URLSearchParams({
+                ui: "r5",
+                view: "collection",
+                tab: "new",
+                asset: row.asset.identity,
+                asset_revision: row.asset.revision,
+              }),
+          );
         const submit = page.getByRole("button", {
           name: /^(提交 .+ 采集|提交采集任务)$/,
         });
         await ready;
         await submit.waitFor();
         const form = submit.locator("xpath=ancestor::form");
+        if (readOnly) {
+          const routes = await backend.exchange({ path: "/openapi.json" });
+          const policy = await expectedPolicy(row, backend.exchange);
+          assert(
+            !routes.body.paths[row.path].post &&
+              !routes.body.paths[policy.path].post,
+          );
+          assert(await submit.isDisabled());
+          assert(await form.getByRole("checkbox").isDisabled());
+          await form.evaluate((element) =>
+            element.dispatchEvent(
+              new Event("submit", { bubbles: true, cancelable: true }),
+            ),
+          );
+          const record = "00000000-0000-4000-8000-000000000708";
+          const original = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === row.path + "/" + record,
+          );
+          await page.getByRole("button", { name: new RegExp(record) }).click();
+          const detail = await selectedDetail(page, row.asset, record);
+          assert((await original).ok());
+          await detail.getByRole("button", { name: "查看周期任务" }).click();
+          await page
+            .locator(
+              'tr[aria-selected="true"][data-record-id="' + policy.id + '"]',
+            )
+            .waitFor();
+          assert(
+            await page
+              .getByRole("switch", { name: cap.title + "自动采集策略" })
+              .isDisabled(),
+          );
+          await page.getByRole("button", { name: "返回此执行记录" }).click();
+          await selectedDetail(page, row.asset, record);
+          assert(
+            calls.some(
+              (call) =>
+                call.path === row.path + "/" + record && call.status === 200,
+            ),
+          );
+          assert(!calls.some((call) => call.method !== "GET"));
+          assert.deepEqual(external, []);
+          assert.deepEqual(pageErrors, []);
+          proofs.push({
+            asset: row.asset,
+            scenario,
+            calendarQuery,
+            policy,
+            id: record,
+            postCount: 0,
+            calls,
+          });
+          await saveProofs();
+          continue;
+        }
         for (const input of await form.locator("input").all()) {
           const label = await input.evaluate(
             (e) =>
@@ -848,11 +1024,13 @@ try {
           if (!/开始|结束/.test(label)) continue;
           const placeholder = (await input.getAttribute("placeholder")) ?? "";
           await input.fill(
-            label.includes("季度")
-              ? "2026-Q3"
-              : placeholder.includes("DD")
-                ? "2026-10-31"
-                : "2026-09",
+            row.protocol === "calendar"
+              ? "2027-01-04"
+              : label.includes("季度")
+                ? "2026-Q3"
+                : placeholder.includes("DD")
+                  ? "2026-10-31"
+                  : "2026-09",
           );
           await input.press("Escape");
           await input.blur();
@@ -908,8 +1086,15 @@ try {
         });
         let lifecycle = null;
         if (lost) {
+          const original = calendarQuery
+            ? page.waitForResponse(
+                (response) =>
+                  new URL(response.url()).pathname === row.path + "/" + id,
+              )
+            : null;
           await card.click();
           await selectedDetail(page, row.asset, id);
+          if (original) assert((await original).ok());
           assert.equal(currentRoute(page).get("tab"), "executions");
           assert.equal(calls.filter((c) => c.method === "POST").length, 1);
         } else {
@@ -923,6 +1108,14 @@ try {
             briefs,
             calls,
           });
+          if (calendarQuery)
+            lifecycle.strategySwitch = await calendarSwitch(
+              page,
+              backend,
+              row,
+              id,
+              calls,
+            );
         }
         if (other)
           lifecycle.crossAsset = await exerciseCrossAsset(
@@ -935,34 +1128,35 @@ try {
           );
         const stored = await backend.exchange({ control: "stored" });
         assert(stored.body.records.some((j) => j.request_id === id));
+        if (calendarQuery) {
+          assert.deepEqual(external, []);
+          assert.deepEqual(pageErrors, []);
+          assert(
+            calls.some(
+              (call) =>
+                call.path === row.path + "/" + id && call.status === 200,
+            ),
+          );
+        }
         proofs.push({
           asset: row.asset,
           variant: row.variant,
           lost,
+          scenario,
+          calendarQuery,
           id,
-          postCount: calls.filter((c) => c.method === "POST").length,
+          postCount: calls.filter(
+            (c) => c.method === "POST" && c.path !== row.strategy?.path,
+          ).length,
           lifecycle,
           stay: true,
           explicitDetail: true,
           calls,
         });
-        await fs.writeFile(
-          path.join(output, "browser.json"),
-          JSON.stringify(
-            {
-              isolated: true,
-              origin,
-              deployed,
-              bundles: Object.fromEntries(bundles),
-              proofs,
-            },
-            null,
-            2,
-          ),
-        );
+        await saveProofs();
       } catch (error) {
         throw new Error(
-          `${row.asset.identity} (${lost ? "lost" : "accepted"}) at ${page.url()}: ${error.message}`,
+          `${row.asset.identity} (${scenario}) at ${page.url()}: ${error.message}`,
           { cause: error },
         );
       } finally {
@@ -989,8 +1183,9 @@ try {
     );
   assert.equal(
     proofs.length,
-    inventory.registrations.filter((r) => !r.protocol.startsWith("legacy"))
-      .length * 2,
+    inventory.registrations
+      .filter((r) => !r.protocol.startsWith("legacy"))
+      .reduce((count, r) => count + (r.protocol === "calendar" ? 3 : 2), 0),
   );
 } finally {
   await browser.close();
