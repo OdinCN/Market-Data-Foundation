@@ -36,6 +36,7 @@ from market_data_foundation.historical.fund_roster_contract import DEFINITION
 from market_data_foundation.historical.tdx_p0_source import encoded
 
 KIND = "etf-list"
+OFFLINE_REPLAY = "offline_replay"
 STRATEGY = "tdx-live-" + KIND
 FUND_SCHEMA = "mdf.tdx.fund-directory.r1"
 VERIFIED = {
@@ -178,6 +179,7 @@ def published_value(ledger, cutoff, fixed=None):
 def publish(ledger, clock, value, provenance, identity, requests):
     """Use the archived occurrence identity with the public canonical ledger."""
     token = f"{STRATEGY}-{identity}"
+    retained = provenance.get("mode") == OFFLINE_REPLAY
     now = datetime.fromisoformat(provenance["normalized_at"])
     source = replace(
         TDX_R1_DAILY_SOURCE,
@@ -190,7 +192,10 @@ def publish(ledger, clock, value, provenance, identity, requests):
         completeness_contract=(
             "explicit bounded identities and pages; never full market"
         ),
-        freshness_contract="actual request/receipt times; completed daily bars only",
+        freshness_contract=(
+            "fund-directory source observation and response times; "
+            "membership visible at publication"
+        ),
     )
     binding = replace(
         TDX_R1_DAILY_BINDING,
@@ -221,7 +226,7 @@ def publish(ledger, clock, value, provenance, identity, requests):
         "success",
         binding=binding.key,
         transform=transform,
-        trigger="live_workbench",
+        trigger="retained_fund_directory" if retained else "live_workbench",
         budget=requests,
     )
     acquisition = AcquisitionOccurrence(
@@ -237,13 +242,16 @@ def publish(ledger, clock, value, provenance, identity, requests):
         now,
         None,
         None,
-        "historical_query",
+        "release_capture" if retained else "historical_query",
         "bounded_observed",
-        "actual_live_receipt",
+        "retained_original_response" if retained else "actual_live_receipt",
         "success",
         external_receipt=provenance["artifact"],
         provider_data_attempts=requests,
         pagination="bounded_pages; exhaustion unknown",
+        recovery_summary="retained replay; zero new provider calls"
+        if retained
+        else "unknown",
     )
     content = encoded(
         dict(
@@ -253,11 +261,11 @@ def publish(ledger, clock, value, provenance, identity, requests):
             sdk="go-v1.0.0",
             source_build=provenance["sdk_commit"],
             source=source.identity,
-            raw_sha256=provenance.get("raw_sha256", digest(encoded(observations))),
+            raw_sha256=provenance.get("raw_sha256"),
             received_at=observations[-1].get("received_at"),
             provenance=provenance,
             qualification=dict(
-                live="BOUNDED_ADMITTED",
+                live="NOT_ATTEMPTED" if retained else "BOUNDED_ADMITTED",
                 market_coverage="BOUNDED_OBSERVED",
                 economic_units="NOT_CONVERTED",
             ),
@@ -270,7 +278,9 @@ def publish(ledger, clock, value, provenance, identity, requests):
         Scope(),
         acquired_from=acquisition.key,
         controlled_ref=provenance["artifact"],
-        named_class="live_normalized_projection",
+        named_class="retained_normalized_projection"
+        if retained
+        else "live_normalized_projection",
     )
     version = DatasetVersion(
         token,
@@ -301,7 +311,7 @@ def publish(ledger, clock, value, provenance, identity, requests):
             Scope(),
             (material.key,),
             frozenset({Grade.NORMALIZED}),
-            "bounded live collection",
+            "bounded retained replay" if retained else "bounded live collection",
             required_completeness="bounded_observed",
         )
     )

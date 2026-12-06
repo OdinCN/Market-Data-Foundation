@@ -402,3 +402,42 @@ def test_missing_source_evidence_keeps_publication(
         result = http.get(PREFIX + "/query").json()
     assert result["version"] == original["versions"][0]
     assert len(fixture.ledger.versions_for_definition(DEFINITION.key)) == 1
+
+
+def test_publication_marks_offline_replay_and_does_not_invent_raw_body_hash(
+    tmp_path, monkeypatch
+):
+    fixture = Fixture(tmp_path)
+    scope = dict(SCOPE, acquisition_mode="offline_replay")
+    monkeypatch.setattr(fixture.source, "scope", lambda kind: scope)
+    monkeypatch.setattr(
+        fixture.source, "for_scope", lambda kind, adopted: fixture.source
+    )
+    collect = fixture.source.collect
+    receipts = [{"source": "fixture", "body_sha256": "f" * 64}]
+
+    def retained(*args):
+        value, provenance, requests = collect(*args)
+        return (
+            value,
+            dict(provenance, raw_responses=receipts, response_manifest_sha256="a" * 64),
+            requests,
+        )
+
+    monkeypatch.setattr(fixture.source, "collect", retained)
+    identity = str(uuid4())
+    assert fixture.writer.submit(identity)["acquisition_mode"] == "offline_replay"
+    terminal = fixture.writer.run_next()
+    assert terminal["state"] == "COMPLETE"
+    (version,) = fixture.ledger.versions_for_definition(DEFINITION.key)
+    acquisition = fixture.ledger.get(version.acquisitions[0])
+    source = fixture.ledger.get(acquisition.source)
+    assert source.freshness_contract.startswith("fund-directory")
+    assert acquisition.freshness == "retained_original_response"
+    assert acquisition.provider_data_attempts == 0
+    (publication,) = fixture.ledger.publications_for_version(version.key)
+    assert publication.request.reason == "bounded retained replay"
+    payload = json.loads(fixture.ledger.get_content(version.key))
+    assert payload["raw_sha256"] is None
+    assert payload["provenance"]["raw_responses"] == receipts
+    assert payload["qualification"]["live"] == "NOT_ATTEMPTED"

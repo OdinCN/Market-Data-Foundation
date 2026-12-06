@@ -17,6 +17,7 @@ from market_data_foundation.canonical.model import (
 )
 from market_data_foundation.historical.tdx_etf_list_publication import (
     KIND,
+    OFFLINE_REPLAY,
     STRATEGY,
     business_projection,
     canonical_fund_reader,
@@ -219,6 +220,8 @@ class EtfListWriter:
         )
         scope = self.source.scope(KIND)
         require(isinstance(scope, dict) and bool(scope), "tdx_live_scope_unavailable")
+        mode = scope.get("acquisition_mode", "live")
+        require(mode in ("live", OFFLINE_REPLAY), "tdx_fund_acquisition_mode")
         now = self.clock()
         job = dict(
             kind=KIND,
@@ -229,7 +232,7 @@ class EtfListWriter:
             strategy_id=strategy,
             scheduled_for=slot,
             clock_controlled=clock_controlled,
-            acquisition_mode="live",
+            acquisition_mode=mode,
             created_at=now.isoformat(),
             snapshot_day=now.astimezone(SHANGHAI).date().isoformat(),
             provider_requests=0,
@@ -325,6 +328,7 @@ class EtfListWriter:
         artifact = self.directory / KIND / identity
         stage = artifact / "staged.json"
         previous_state = job["state"]
+        mode = job.get("acquisition_mode", "live")
         job.setdefault("started_at", self.clock().isoformat())
         job["state"] = "RUNNING"
         atomic(self.path(identity), job)
@@ -353,7 +357,7 @@ class EtfListWriter:
                     )
                     provenance = dict(
                         provenance,
-                        mode="live",
+                        mode=mode,
                         artifact=str(artifact),
                         normalized_at=clock().isoformat(),
                         provider_requests=requests,
@@ -372,6 +376,14 @@ class EtfListWriter:
                         )
                     require(bool(provenance["requests"]), "tdx_live_receipts_missing")
                     atomic(stage, [value, provenance, requests])
+                require(provenance.get("mode") == mode, "tdx_fund_acquisition_mode")
+                if mode == OFFLINE_REPLAY:
+                    require(
+                        requests == 0
+                        and bool(provenance.get("raw_responses"))
+                        and bool(provenance.get("response_manifest_sha256")),
+                        "tdx_fund_replay_evidence",
+                    )
                 token = f"{STRATEGY}-{identity}"
                 own_publication = ledger.publication_by_occurrence(
                     token + "-occurrence"
@@ -435,6 +447,8 @@ class EtfListWriter:
                     "tdx_live_provider_requests",
                     "tdx_live_receipt_time",
                     "tdx_live_receipts_missing",
+                    "tdx_fund_acquisition_mode",
+                    "tdx_fund_replay_evidence",
                     "tdx_fund_directory_schema",
                     "tdx_fund_member_budget",
                     "tdx_fund_member_identity",

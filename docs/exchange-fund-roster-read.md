@@ -110,7 +110,10 @@ journal、canonical ledger、TDX 基金名录来源和已有日历读能力。�
 
 适配后的来源提供 `scope(kind)`、`for_scope(kind, adopted_scope)` 和
 `collect(kind, artifact, ledger)`。最后一项返回已归一值、请求证据和请求计数。
-归档的采集驱动和关系投影在公版缺少依赖，隔离候选从已归一的合成输入开始。
+归档采集器未装配到公版运行环境。离线复验用独立适配器读取已留存原件，
+以 `acquisition_mode=offline_replay` 入队，实际来源请求必须为 0。多份响应的
+逐件原始体哈希与清单摘要保存在 provenance；顶层 `raw_sha256` 仅表示提供的
+单一原始体哈希，缺省为空。请求观察记录不用于补这个字段。
 `postgres_etf_list_ledger(connector, schema)` 使用独立、已预建的 canonical
 schema。入口不安装 schema。名录查询仍由 `FundRosterReader` 处理，候选的存储
 适配器从 canonical 发布回读，保留版本和截至时间。此绑定只提供基金名录，
