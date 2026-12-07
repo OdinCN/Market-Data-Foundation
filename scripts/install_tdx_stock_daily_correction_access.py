@@ -32,8 +32,9 @@ def install(conn):
             conn.execute(
                 """SELECT to_regclass('mdf_tdx_daily.bars_daily_corrections')
                              IS NOT NULL
-                         AND to_regclass('mdf_tdx_daily.p0_batch_publications')
-                             IS NOT NULL"""
+                         AND to_regclass(
+                             'mdf_tdx_daily.p0_visible_batch_publications'
+                         ) IS NOT NULL"""
             ).fetchone()[0],
             "tdx_stock_daily_correction_storage_required",
         )
@@ -43,6 +44,9 @@ def install(conn):
                               current_user,'mdf_tdx_daily.bars_daily_corrections','SELECT'
                           ) AND has_table_privilege(
                               current_user,'mdf_tdx_daily.p0_batch_publications','SELECT'
+                          ) AND has_table_privilege(
+                              current_user,
+                              'mdf_tdx_daily.p0_visible_batch_publications','SELECT'
                           )"""
             ).fetchone()[0],
             "tdx_stock_daily_correction_storage_read_required",
@@ -57,7 +61,8 @@ def install(conn):
                             ON n.oid=c.relnamespace
                           WHERE n.nspname='mdf_tdx_daily'
                             AND c.relname IN ('bars_daily_corrections',
-                                              'p0_batch_publications')
+                                              'p0_batch_publications',
+                                              'p0_visible_batch_publications')
                             AND has_table_privilege(
                                 'odin_dba', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE'
                             )

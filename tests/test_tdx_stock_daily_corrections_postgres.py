@@ -15,7 +15,10 @@ from market_data_foundation.storage.tdx_daily_pg import (
     Counts,
     write_batch,
 )
-from market_data_foundation.storage.tdx_p0 import PgStore
+from market_data_foundation.storage.tdx_p0 import (
+    PgStore,
+    install_publication_visibility,
+)
 from scripts.install_tdx_stock_daily_correction_access import install
 
 pytestmark = pytest.mark.postgres_integration
@@ -34,6 +37,8 @@ def test_daily_corrections_follow_actual_batch_publications():
         )
         for script in ("001_current.sql", "006_p0.sql", "007_p0_publication.sql"):
             owner.execute((SQL_DIR / script).read_text())
+        assert owner.execute("SHOW track_commit_timestamp").fetchone() == ("on",)
+        install_publication_visibility(owner)
         with owner.transaction(force_rollback=True):
             owner.execute("CREATE ROLE correction_installer")
             owner.execute("ALTER SCHEMA mdf_stock OWNER TO correction_installer")
@@ -88,7 +93,7 @@ def test_daily_corrections_follow_actual_batch_publications():
 
         def published(name):
             return owner.execute(
-                "SELECT available_at FROM mdf_tdx_daily.p0_batch_publications "
+                "SELECT available_at FROM mdf_tdx_daily.p0_visible_batch_publications "
                 "WHERE source=%s AND batch_id=%s",
                 (PRIMARY_SOURCE, name),
             ).fetchone()[0]

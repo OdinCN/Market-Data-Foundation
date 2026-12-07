@@ -14,12 +14,18 @@ from market_data_foundation.storage.tdx_daily_pg import (
     Batch,
     Counts,
 )
-from market_data_foundation.storage.tdx_p0 import PgStore, connect
+from market_data_foundation.storage.tdx_p0 import (
+    PgStore,
+    connect,
+    install_publication_visibility,
+)
 
 pytestmark = pytest.mark.postgres_integration
 
 
 def isolated_sql(query, schema):
+    if not isinstance(query, str):
+        query = query.as_string()
     # Isolate advisory locks as well as physical tables from active DEV writers.
     base = 10000000 + 3 * int(schema.rsplit("_", 1)[-1][:6], 16)
     for i in range(3):
@@ -90,6 +96,8 @@ def test_dev_b1_bj_cold_asof_corrections_confirmations_and_late_block():
             .read_text()
             .replace("mdf_tdx_daily", schema)
         )
+        assert conn.execute("SHOW track_commit_timestamp").fetchone() == ("on",)
+        install_publication_visibility(Connection(conn, schema))
     try:
         clock = datetime(2020, 5, 20, 8, tzinfo=UTC)
 
