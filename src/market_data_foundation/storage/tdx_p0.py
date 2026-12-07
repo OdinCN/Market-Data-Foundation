@@ -4,6 +4,8 @@ import json
 import threading
 import tomllib
 from datetime import UTC, date, datetime
+from functools import cache
+from pathlib import Path
 
 from psycopg.errors import UndefinedTable
 from psycopg.pq import TransactionStatus
@@ -27,6 +29,38 @@ from market_data_foundation.storage.tdx_daily_pg import SQL_DIR, Counts, write_b
 
 P0_SCHEMA = "mdf_tdx_daily"
 P0_COMMIT_FAMILY = "stock-p0-daily"
+DAILY_CORRECTIONS_SQL = (
+    Path(__file__).resolve().parents[3]
+    / "db/tdx_stock_daily_corrections/001_access.sql"
+)
+DAILY_CORRECTIONS_SIGNATURE = (
+    "mdf_stock.daily_corrections_at("
+    "timestamptz,integer,text,date,date,text,integer,integer)"
+)
+
+
+@cache
+def _daily_corrections_body():
+    _, body, _ = DAILY_CORRECTIONS_SQL.read_text(encoding="utf-8").split("$$")
+    return body
+
+
+def require_daily_write_ready(conn):
+    """Require both the commit clock and the upgraded corrections reader."""
+    storage_ready, installed_body = conn.execute(
+        """SELECT current_setting('track_commit_timestamp')='on'
+                  AND to_regclass('mdf_tdx_daily.p0_visible_batch_publications')
+                      IS NOT NULL,
+                  (SELECT prosrc FROM pg_proc
+                   WHERE oid=to_regprocedure(%s) AND prosecdef AND provolatile='s'
+                     AND proconfig=ARRAY['search_path=pg_catalog'])""",
+        (DAILY_CORRECTIONS_SIGNATURE,),
+    ).fetchone()
+    require(storage_ready, "tdx_p0_commit_visibility_unavailable")
+    require(
+        installed_body == _daily_corrections_body(),
+        "tdx_p0_daily_corrections_upgrade_required",
+    )
 
 
 def publication_evidence_key(batch):
@@ -237,14 +271,7 @@ class PgStore:
             conn.autocommit and conn.info.transaction_status == TransactionStatus.IDLE,
             "tdx_p0_publication_requires_idle_connection",
         )
-        require(
-            conn.execute(
-                "SELECT current_setting('track_commit_timestamp')='on' "
-                "AND to_regclass('mdf_tdx_daily.p0_visible_batch_publications') "
-                "IS NOT NULL"
-            ).fetchone()[0],
-            "tdx_p0_commit_visibility_unavailable",
-        )
+        require_daily_write_ready(conn)
         result = write_batch(conn, batch, independent_instruments=True)
         # Facts must have committed before publishing. An exact retry either
         # publishes the already-committed facts or seals the existing version.

@@ -16,6 +16,7 @@ from market_data_foundation.storage.tdx_daily_pg import (
     write_batch,
 )
 from market_data_foundation.storage.tdx_p0 import (
+    DAILY_CORRECTIONS_SQL,
     PgStore,
     install_publication_visibility,
 )
@@ -100,7 +101,22 @@ def test_daily_corrections_follow_actual_batch_publications():
 
         store = PgStore(lambda: psycopg.connect(dsn, autocommit=True))
         try:
-            assert store.write(batch("initial", 0, 1100, 10)) == Counts(new=1)
+            initial = batch("initial", 0, 1100, 10)
+            owner.execute(
+                DAILY_CORRECTIONS_SQL.read_text().replace(
+                    "mdf_tdx_daily.p0_visible_batch_publications",
+                    "mdf_tdx_daily.p0_batch_publications",
+                )
+            )
+            with pytest.raises(
+                ContractError, match="tdx_p0_daily_corrections_upgrade_required"
+            ):
+                store.write(initial)
+            assert owner.execute(
+                "SELECT count(*) FROM mdf_tdx_daily.source_refresh_batches"
+            ).fetchone() == (0,)
+            install(owner)
+            assert store.write(initial) == Counts(new=1)
             assert store.write(batch("confirm", 2, 1100, 10)) == Counts(unchanged=1)
             assert store.write(batch("first-correction", 4, 1300, 20)) == Counts(
                 changed=1

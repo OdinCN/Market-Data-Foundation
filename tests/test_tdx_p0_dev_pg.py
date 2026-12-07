@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 
+from market_data_foundation.storage import tdx_p0
 from market_data_foundation.storage.tdx_daily_pg import (
     PRIMARY_SOURCE,
     SQL_DIR,
@@ -80,7 +81,7 @@ class Connection:
         )
 
 
-def test_dev_b1_bj_cold_asof_corrections_confirmations_and_late_block():
+def test_dev_b1_bj_cold_asof_corrections_confirmations_and_late_block(monkeypatch):
     if os.environ.get("MDF_TDX_P0_DEV_PG") != "1":
         pytest.skip("explicit private DEV opt-in required")
     schema = "mdf_tdx_p0_test_" + uuid4().hex[:12]
@@ -98,6 +99,20 @@ def test_dev_b1_bj_cold_asof_corrections_confirmations_and_late_block():
         )
         assert conn.execute("SHOW track_commit_timestamp").fetchone() == ("on",)
         install_publication_visibility(Connection(conn, schema))
+        # Use the real reader definition in the test schema without changing the
+        # shared consumer function or its grants.
+        definition = tdx_p0.DAILY_CORRECTIONS_SQL.read_text().split("REVOKE ALL")[0]
+        definition = isolated_sql(definition, schema).replace(
+            "mdf_stock.", schema + "."
+        )
+        conn.execute(definition)
+        monkeypatch.setattr(
+            tdx_p0,
+            "DAILY_CORRECTIONS_SIGNATURE",
+            tdx_p0.DAILY_CORRECTIONS_SIGNATURE.replace("mdf_stock.", schema + "."),
+        )
+        expected_body = isolated_sql(tdx_p0._daily_corrections_body(), schema)
+        monkeypatch.setattr(tdx_p0, "_daily_corrections_body", lambda: expected_body)
     try:
         clock = datetime(2020, 5, 20, 8, tzinfo=UTC)
 
