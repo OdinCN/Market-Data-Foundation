@@ -1,5 +1,6 @@
 """Read-only Type5 stock decoding, sharing the qualified ETF wire primitives."""
 
+import json
 import re
 import struct
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,16 @@ from market_data_foundation.historical.tdx_roster_verification import receipt_ti
 _STAMP = re.compile(
     r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.([0-9]{1,9}))?(?:Z|[+-]\d\d:\d\d)"
 )
+
+
+def encode_stock_weekly(value):
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode()
 
 
 def exact_time(raw):

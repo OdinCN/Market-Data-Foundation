@@ -338,6 +338,7 @@ class Publication:
     request: PublicationRequest
     decision_at: datetime
     usable_at: datetime
+    stock_weekly_commit_required: bool = False
 
     @property
     def key(self) -> Key:

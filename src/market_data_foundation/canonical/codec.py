@@ -35,6 +35,11 @@ def encode(value: object) -> object:
             "value": {
                 field.name: encode(getattr(value, field.name))
                 for field in fields(value)
+                if not (
+                    isinstance(value, model.Publication)
+                    and field.name == "stock_weekly_commit_required"
+                    and value.stock_weekly_commit_required is False
+                )
             },
         }
     require(

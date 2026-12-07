@@ -30,6 +30,16 @@ from .model import (
 
 Resolver = Callable[[Key], Record | None]
 
+STOCK_NATIVE_WEEKLY = Key(Kind.DEFINITION, "mdf.market.tdx.stock.weekly.native", "r1")
+
+
+def is_stock_native_weekly_publish(request: PublicationRequest, version: Record | None):
+    return (
+        request.decision == Decision.PUBLISH
+        and isinstance(version, DatasetVersion)
+        and version.definition == STOCK_NATIVE_WEEKLY
+    )
+
 
 class Outcome(StrEnum):
     CONFIRMED_COMMITTED = "confirmed_committed"
@@ -341,6 +351,20 @@ def validate_record(record: Record, resolve: Resolver) -> None:
         instant(record.decision_at)
         instant(record.usable_at)
         require(record.usable_at >= record.decision_at, "usable_before_decision")
+        require(
+            record.stock_weekly_commit_required is False
+            or (
+                record.stock_weekly_commit_required is True
+                and is_stock_native_weekly_publish(record.request, version)
+            ),
+            "stock_weekly_commit_marker_invalid",
+        )
+        if record.stock_weekly_commit_required:
+            require(
+                record.request.effective_at is None
+                or record.request.effective_at <= record.usable_at,
+                "stock_weekly_effective_after_logical_availability",
+            )
         validate_pce_publication_time(record, version, resolve)
         validate_scope_monotonic(record.request.scope, (version.scope,))
         validate_evidence_for_publication(record.request, version, resolve)
@@ -495,10 +519,24 @@ def _effective(publication: Publication, at: datetime) -> bool:
     return effective_at is None or effective_at <= at
 
 
-def eligible_as_of(publications: Iterable[Publication], at: datetime) -> bool:
+def stock_weekly_history_visible(history, at, checked_clock):
+    """A later decision cannot open a chain whose first publication lacks proof."""
+    for publication in history:
+        if publication.stock_weekly_commit_required:
+            checked = checked_clock(publication) if checked_clock else None
+            if checked is None or checked > at:
+                return False
+    return True
+
+
+def eligible_as_of(
+    publications: Iterable[Publication], at: datetime, *, stock_weekly_clock=None
+) -> bool:
     instant(at)
     eligible = False
     ordered = sorted(publications, key=lambda publication: publication.decision_at)
+    if not stock_weekly_history_visible(ordered, at, stock_weekly_clock):
+        return False
     for publication in ordered:
         if not _effective(publication, at):
             continue

@@ -27,7 +27,7 @@ from .retained_restore import (
     check_restore_target,
     validate_exact_graph,
 )
-from .rules import validate_record
+from .rules import is_stock_native_weekly_publish, validate_record
 
 _SCHEMA = re.compile(
     r"^(?:mdf_p3_canonical_kernel_r1_[a-z0-9_]+|"
@@ -186,6 +186,8 @@ class PostgresLedger:
         A commit/transport error returns no Publication. Reconcile the same
         occurrence on a fresh connection; do not invent a replacement identity.
         """
+        from market_data_foundation.storage import tdx_stock_weekly_projection
+
         require(
             self.connection.info.transaction_status == TransactionStatus.IDLE,
             "publication_connection_not_idle",
@@ -205,12 +207,20 @@ class PostgresLedger:
                 publication = existing
             else:
                 publication = prepare_publication(self, request, self.server_now)
+                strict_weekly = is_stock_native_weekly_publish(
+                    request, self.get(request.version)
+                )
+                if strict_weekly:
+                    tdx_stock_weekly_projection.prepare_publish(self)
                 # All lineage/evidence checks precede the final server timestamp.
                 decision_at = self.server_now()
                 usable_at = request.usable_at or decision_at
                 require(usable_at >= decision_at, "usable_before_decision")
                 publication = replace(
-                    publication, decision_at=decision_at, usable_at=usable_at
+                    publication,
+                    decision_at=decision_at,
+                    usable_at=usable_at,
+                    stock_weekly_commit_required=strict_weekly,
                 )
                 # Recheck the actual final server sample, including clock rollback.
                 validate_record(publication, self.get)
@@ -229,9 +239,20 @@ class PostgresLedger:
                         dumps(publication),
                     ),
                 )
+                if strict_weekly:
+                    tdx_stock_weekly_projection.project(self, publication)
         # Exiting the outermost transaction confirms COMMIT. Nothing is returned
         # from inside it, and a caller commit/rollback cannot affect this decision.
+        if publication.stock_weekly_commit_required:
+            tdx_stock_weekly_projection.seal(self, publication)
         return publication
+
+    def stock_weekly_available_at(self, publication: Publication) -> datetime | None:
+        from market_data_foundation.storage.tdx_stock_weekly_projection import (
+            available_at,
+        )
+
+        return available_at(self, publication)
 
     def restore_exact_graph(
         self,

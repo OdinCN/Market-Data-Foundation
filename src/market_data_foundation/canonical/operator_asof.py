@@ -310,7 +310,7 @@ def _inspect(
         binding = _validated_binding(
             ledger, definition, version, history, ledger.budget
         )
-        effective = _effective_publication(history, as_of)
+        effective = _effective_publication(ledger, history, as_of)
         if not history:
             state = "no_publication"
         elif effective is None:

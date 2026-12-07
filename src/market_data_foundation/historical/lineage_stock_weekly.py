@@ -33,6 +33,9 @@ from market_data_foundation.historical.lineage_stock_weekly_wire import (
     exact_time,
     postgres_receipt_time,
 )
+from market_data_foundation.historical.lineage_stock_weekly_wire import (
+    encode_stock_weekly as _encoded,
+)
 from market_data_foundation.historical.lineage_stock_wire import wire_row_selector
 from market_data_foundation.historical.record_lineage import admitted_archive_path
 from market_data_foundation.historical.tdx_p0_jobs import MARKETS
@@ -41,6 +44,7 @@ from market_data_foundation.historical.tdx_roster_verification import receipt_ti
 from market_data_foundation.historical.tdx_stock_weekly_postgres import (
     PostgresStockWeekly,
 )
+from market_data_foundation.storage.tdx_stock_weekly_projection import BINDING
 
 ASSET = "mdf.market.tdx.stock.weekly.native"
 _FIELDS = ("open", "high", "low", "close", "volume", "amount")
@@ -50,10 +54,10 @@ _BINDING = """SELECT pg_get_functiondef(
     'mdf_stock.weekly_at(timestamptz,integer,text,date,date,text,integer,integer)'
     ::regprocedure) AS definition"""
 _DETAIL = """
-    SELECT b.*,p.publication_id,p.decision_at,p.usable_at,
+    SELECT b.*,p.publication_id,p.decision_at,p.usable_at{clocks},
            cp.payload AS publication_payload
     FROM {s}.weekly_bar b CROSS JOIN LATERAL (
-        SELECT publication_id,decision_at,usable_at FROM {s}.weekly_publication
+        SELECT * FROM {s}.{visible}
         WHERE family='stock' AND version_identity=b.version_identity
           AND usable_at=%(selected_at)s AND usable_at<=%(cutoff)s
         ORDER BY decision_at,publication_id LIMIT 1
@@ -67,7 +71,7 @@ _SOURCE = """
            count(*) OVER (PARTITION BY earlier.version_identity,p.publication_id)
              AS row_choices
     FROM {s}.weekly_bar earlier
-    JOIN {s}.weekly_publication p USING(family,version_identity)
+    JOIN {s}.{visible} p USING(family,version_identity)
     JOIN {s}.weekly_release r USING(family,version_identity)
     WHERE earlier.family='stock' AND earlier.market=%(market)s
       AND earlier.instrument=%(instrument)s AND earlier.trading_day=%(day)s
@@ -78,33 +82,18 @@ _SOURCE = """
       AND (earlier.open,earlier.high,earlier.low,earlier.close,
            earlier.volume,earlier.amount)=(%(open)s,%(high)s,%(low)s,%(close)s,
                                          %(volume)s,%(amount)s)
-      AND p.usable_at<=%(selected_at)s
+      AND p.usable_at<=%(selected_at)s {source_gate}
     ORDER BY p.usable_at,earlier.version_identity COLLATE "C",
              p.decision_at,p.publication_id LIMIT 1
 """
 
 
-def _encoded(value):
-    # This is the retained weekly capture's digest basis, distinct from the
-    # archive-file digest in complete.json. Do not use default ASCII escaping.
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode()
-
-
 def _schema(cursor):
     definition = cursor.execute(_BINDING).fetchone()["definition"]
-    matches = re.findall(
-        r'\bFROM\s+"?([a-z_][a-z0-9_]{0,62})"?\."?weekly_facts_at"?\s*\(',
-        definition,
-        flags=re.IGNORECASE,
-    )
+    matches = BINDING.findall(definition)
     require(len(matches) == 1, "stock_weekly_binding_not_unique")
-    return sql.Identifier(matches[0])
+    schema, function = matches[0]
+    return sql.Identifier(schema), function == "stock_weekly_facts_at"
 
 
 def _record(cursor, schema, key, cls):
@@ -123,9 +112,23 @@ def _metadata(conn, row, cutoff, evidence):
     # A savepoint contains SQL permission/schema failures inside the existing
     # repeatable-read read-only transaction. It does not choose another snapshot.
     with conn.transaction(), conn.cursor(row_factory=dict_row) as cursor:
-        schema = _schema(cursor)
+        schema, checked = _schema(cursor)
+        if checked:
+            checked = cursor.execute(
+                "SELECT has_table_privilege(%s, 'SELECT') AS admitted",
+                (schema.as_string() + ".stock_weekly_visible_publication",),
+            ).fetchone()["admitted"]
+        visible = sql.SQL(
+            "stock_weekly_visible_publication" if checked else "weekly_publication"
+        )
         rows = cursor.execute(
-            sql.SQL(_DETAIL).format(s=schema),
+            sql.SQL(_DETAIL).format(
+                s=schema,
+                visible=visible,
+                clocks=sql.SQL(
+                    ",p.logical_usable_at,p.commit_required" if checked else ""
+                ),
+            ),
             dict(
                 cutoff=cutoff,
                 selected_at=row["snapshot_available_at"],
@@ -136,6 +139,8 @@ def _metadata(conn, row, cutoff, evidence):
         require(len(rows) == 1, "stock_weekly_metadata_missing_or_ambiguous")
         detail = rows[0]
         publication = loads(detail["publication_payload"])
+        marked = detail.get("commit_required", False)
+        logical = detail.get("logical_usable_at", detail["usable_at"])
         require(
             isinstance(publication, Publication)
             and publication.key == Key(Kind.PUBLICATION, detail["publication_id"])
@@ -143,7 +148,12 @@ def _metadata(conn, row, cutoff, evidence):
             == Key(Kind.VERSION, row["version_identity"])
             and publication.request.decision in (Decision.PUBLISH, Decision.RESTORE)
             and publication.decision_at == detail["decision_at"] <= cutoff
-            and publication.usable_at == row["snapshot_available_at"] <= cutoff
+            and publication.stock_weekly_commit_required is marked
+            and publication.usable_at == logical
+            and publication.usable_at
+            <= detail["usable_at"]
+            == row["snapshot_available_at"]
+            <= cutoff
             and (
                 publication.request.effective_at is None
                 or publication.request.effective_at <= cutoff
@@ -156,6 +166,8 @@ def _metadata(conn, row, cutoff, evidence):
             usable_at=publication.usable_at,
             effective_at=publication.request.effective_at,
         )
+        if marked:
+            detail["publication"]["checked_available_at"] = detail["usable_at"]
         require(
             all(detail[k] == row[k] for k in ("market", "instrument", "trading_day"))
             and all(detail[k] == row[k + "_native"] for k in _FIELDS)
@@ -173,7 +185,17 @@ def _metadata(conn, row, cutoff, evidence):
         )
         evidence["detail"] = detail
         source = cursor.execute(
-            sql.SQL(_SOURCE).format(s=schema),
+            sql.SQL(_SOURCE).format(
+                s=schema,
+                visible=visible,
+                source_gate=sql.SQL(
+                    "AND earlier.is_final IS NOT DISTINCT FROM %(is_final)s"
+                    if marked
+                    else "AND NOT p.commit_required"
+                    if checked
+                    else ""
+                ),
+            ),
             dict(
                 market=row["market"],
                 instrument=row["instrument"],
@@ -182,6 +204,7 @@ def _metadata(conn, row, cutoff, evidence):
                 week_start=row["week_start"],
                 week_end=row["week_end"],
                 received_at=row["received_at"],
+                is_final=row["is_final"],
                 extra=json.dumps(extra),
                 selected_at=row["snapshot_available_at"],
                 **{k: row[k + "_native"] for k in _FIELDS},

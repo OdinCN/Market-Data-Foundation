@@ -15,6 +15,7 @@ from market_data_foundation.historical.tdx_stock_weekly import (
     StockWeekly,
     retained_weekly_fields,
 )
+from market_data_foundation.storage.tdx_stock_weekly_projection import BINDING
 
 
 def supplement_weekly_rows(connection, schema, family, rows):
@@ -153,14 +154,10 @@ class PostgresStockWeekly:
                     "SELECT pg_get_functiondef(%s::regprocedure) AS definition",
                     (signature,),
                 )[0]["definition"]
-                bindings = re.findall(
-                    r'\bFROM\s+"?([a-z_][a-z0-9_]{0,62})"?\."?weekly_facts_at"?\s*\(',
-                    definition,
-                    flags=re.IGNORECASE,
-                )
+                bindings = BINDING.findall(definition)
                 require(len(bindings) == 1, "stock_weekly_binding_not_unique")
                 return supplement_weekly_rows(
-                    self.connection, sql.Identifier(bindings[0]), "stock", rows
+                    self.connection, sql.Identifier(bindings[0][0]), "stock", rows
                 )
         except psycopg.Error, ContractError, KeyError, ValueError, TypeError:
             return rows
