@@ -137,6 +137,9 @@ class Fixture:
 
     def control(self, req):
         operation = req["control"]
+        if operation == "capability":
+            self.source.available = req["available"]
+            return {"available": self.source.available}
         if operation == "stored":
             return {"records": self.writer.jobs(KIND)["jobs"]}
         identity = req["id"]

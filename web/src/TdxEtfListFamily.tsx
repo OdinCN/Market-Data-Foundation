@@ -146,12 +146,28 @@ const result = (job: Job) =>
     .filter(Boolean)
     .join(" · ");
 
+function admissionRejection(error: unknown) {
+  if (!(error instanceof CpiServiceFailure)) return null;
+  if (
+    error.status === 403 &&
+    error.classification === "tdx_live_capability_not_enabled"
+  )
+    return "基金名录采集写入未启用。";
+  if (
+    error.status === 409 &&
+    error.classification === "tdx_live_publication_unresolved"
+  )
+    return "还有发布结果待核实。";
+  return null;
+}
+
 function Collection(props: FamilyProps) {
   const { transport, generation } = props;
   const pending = useTdxPendingJob(assetKey);
   const submit = useCollectionSubmit(assetKey);
   const [confirmed, setConfirmed] = useState(false);
   const [storageError, setStorageError] = useState(false);
+  const [rejection, setRejection] = useState<string | null>(null);
   const scope = [transport, generation];
   const status = useVisiblePolling(
     (signal) =>
@@ -260,18 +276,34 @@ function Collection(props: FamilyProps) {
             const id = requestId();
             if (!pending.reserve(id)) return;
             setConfirmed(false);
+            setRejection(null);
             void submit
               .submit(
                 id,
                 () => post<Job>(transport, "/jobs", { request_id: id }),
                 () => readJob(transport, id),
                 (job) => matches(job, id) && job.origin === "manual",
+                (error) => admissionRejection(error) !== null,
               )
-              .catch(() => {});
+              .catch((error: unknown) => {
+                const reason = admissionRejection(error);
+                if (reason === null) return;
+                setRejection(reason);
+                try {
+                  pending.release(id);
+                  submit.reset();
+                  status.refresh();
+                } catch {
+                  setStorageError(true);
+                }
+              });
           }}
         >
           <CollectionFormLock locked={locked}>
             <p>刷新已绑定的沪深场内基金名录。</p>
+            {rejection && (
+              <p role="alert">采集未受理。{rejection}请在可写时重新确认。</p>
+            )}
             {!writable && (
               <p role="status">当前未核实可用的基金名录采集写入能力。</p>
             )}
