@@ -288,10 +288,8 @@ def test_unpinned_weekly_pages_keep_row_versions_without_selecting_a_batch(path)
             offset = page["offset"]
             assert page["limit"] == 1 and page["order"] == "desc"
             row = dict(
-                market=market,
-                instrument=instrument,
+                native_row(market, instrument),
                 trading_day=week_ends[offset],
-                is_final=True,
                 version_identity=versions[offset],
             )
             return dict(rows=[row], total=2, version=None)
