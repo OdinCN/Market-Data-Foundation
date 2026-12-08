@@ -291,6 +291,7 @@ def test_unpinned_weekly_pages_keep_row_versions_without_selecting_a_batch(path)
                 market=market,
                 instrument=instrument,
                 trading_day=week_ends[offset],
+                is_final=True,
                 version_identity=versions[offset],
             )
             return dict(rows=[row], total=2, version=None)
@@ -433,7 +434,7 @@ def test_sql_uses_read_only_snapshot_and_passes_each_day_to_native_week_reader()
                 assert parameters["version"] == VERSION
                 assert (parameters["market"], parameters["instrument"]) == (2, "920999")
                 date_filters.append((parameters["start"], parameters["end"]))
-                self.result = [{"total": 1, "rows": [native]}]
+                self.result = [{"total": 1, "rows": [native], "version": VERSION}]
             return self
 
         def fetchone(self):
