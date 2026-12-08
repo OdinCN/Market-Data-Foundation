@@ -219,14 +219,21 @@ export function useFamilyRecords(
     selected,
     executions,
     periodic,
-    periodicEntries: (periodic.data?.values ?? []).map(({ family, data }) => ({
-      title: family.title,
-      ...family.periodic(
-        data,
-        { ...props, stale: periodic.stale },
-        periodic.refresh,
-      ),
-    })),
+    periodicEntries: (periodic.data?.values ?? []).flatMap(
+      ({ family, data }) =>
+        data === null
+          ? []
+          : [
+              {
+                title: family.title,
+                ...family.periodic(
+                  data,
+                  { ...props, stale: periodic.stale },
+                  periodic.refresh,
+                ),
+              },
+            ],
+    ),
   };
 }
 

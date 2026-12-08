@@ -107,7 +107,9 @@ def etf_status(read_session, strategy):
     )
 
 
-def fund_roster_router(*, read_session=None, strategy_path=None):
+def fund_roster_router(
+    *, read_session=None, strategy_path=None, collection_status=None
+):
     router = APIRouter(prefix=PREFIX, tags=["exchange-fund-roster"])
 
     def run(method, request):
@@ -197,9 +199,19 @@ def fund_roster_router(*, read_session=None, strategy_path=None):
 
     @router.get("/status")
     def status():
-        return etf_status(
+        value = etf_status(
             read_session, strategy_path("etf-list") if strategy_path else None
         )
+        if collection_status is not None:
+            current = collection_status("etf-list")
+            return dict(
+                value,
+                collect=current["write_eligible"],
+                classification=None
+                if current["write_eligible"]
+                else "tdx_etf_list_write_unavailable",
+            )
+        return value
 
     @router.get("/help")
     def help():

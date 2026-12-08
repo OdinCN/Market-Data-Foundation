@@ -48,6 +48,9 @@ const drivers: Record<CollectionRegistration["protocol"], Driver> = {
   tdx: { bridge: () => asgi("tdx", "collection_submit_fixture.py") },
   roster: { bridge: () => asgi("roster", "collection_submit_fixture.py") },
   calendar: { bridge: () => asgi("calendar", "collection_submit_fixture.py") },
+  "etf-list": {
+    bridge: () => asgi("etf-list", "collection_submit_fixture.py"),
+  },
   "legacy-cpi": {
     bridge: () => asgi("bound", "r5_jobs_ui_exchange.py"),
     legacy: true,
@@ -179,6 +182,8 @@ async function setup(
       : drivers[row.protocol].bridge();
   if (row.protocol === "calendar" && denied)
     backend = asgi("calendar-readonly", "collection_submit_fixture.py");
+  if (row.protocol === "etf-list" && denied)
+    backend = asgi("etf-list-disabled", "collection_submit_fixture.py");
   if (row.protocol === "legacy-cpi" && row.variant === "legacy-backfill")
     backend = asgi("ready", "cpi_r8_ui_exchange.py");
   if (row.protocol === "legacy-pce" && row.variant === "legacy-backfill")
@@ -246,7 +251,7 @@ async function setup(
     } else reference = "2026-07";
   }
   let directory: Bridge | undefined;
-  if (!row.protocol.startsWith("legacy")) {
+  if (!row.protocol.startsWith("legacy") && row.protocol !== "etf-list") {
     const root = mkdtempSync(join(tmpdir(), "mdf-d01-submit-"));
     roots.push(root);
     directory = asgi("financial_manual", "d01_ui_exchange.py", {
@@ -307,7 +312,7 @@ async function setup(
     }
     if (
       denied &&
-      row.protocol !== "calendar" &&
+      !["calendar", "etf-list"].includes(row.protocol) &&
       method === "GET" &&
       /\/(status|jobs|plans|assets|catalog)(?:\?|$)/.test(url)
     ) {
@@ -403,7 +408,7 @@ function fillForm(reference: string, alternate = false) {
   }
 }
 
-it("covers the actual capability catalog and requires a scenario for every production registration", () => {
+it("covers the actual capability catalog and requires a scenario for every production registration", async () => {
   const catalog = [
     ...capabilities,
     ...directoryEntries
@@ -417,9 +422,21 @@ it("covers the actual capability catalog and requires a scenario for every produ
       ...capabilities.filter((cap) => cap.read_only),
     ].map((r) => keyOf(r.asset)),
   );
+  const independentlyBound = capabilities.find(
+    (cap) => cap.capability === "etf_list",
+  )!;
+  const contract = await drivers["etf-list"]
+    .bridge()
+    .exchange({ path: "/openapi.json" });
+  expect(contract.status).toBe(200);
+  expect(
+    contract.body.paths["/api/r5/tdx/live-workbench/etf-list/jobs"].post,
+  ).toBeTruthy();
   for (const cap of catalog) {
     const asset = keyOf(cap.asset);
-    expect(registered.has(asset), cap.capability).toBe(!readOnly.has(asset));
+    expect(registered.has(asset), cap.capability).toBe(
+      !readOnly.has(asset) || asset === keyOf(independentlyBound.asset),
+    );
   }
   const catalogAssets = new Set(catalog.map((cap) => keyOf(cap.asset)));
   for (const row of registrations)
@@ -653,6 +670,8 @@ describe.each(registrations)("$asset.identity $variant", (row) => {
     if (row.protocol === "roster") {
       for (const market of ["深市", "沪市", "北交所"])
         expect(scope).toContain(market);
+    } else if (row.protocol === "etf-list") {
+      expect(scope).toContain("沪深场内基金名录");
     } else {
       expect(scope).toContain(post.body.start);
       expect(scope).toContain(post.body.end);
@@ -824,7 +843,7 @@ describe.each(registrations)("$asset.identity $variant", (row) => {
             ? "init"
             : selectedMode,
         );
-      if (row.protocol === "roster")
+      if (["roster", "etf-list"].includes(row.protocol))
         expect(Object.keys(post.body)).toEqual(["request_id"]);
       if (row.protocol.startsWith("legacy")) {
         const start =

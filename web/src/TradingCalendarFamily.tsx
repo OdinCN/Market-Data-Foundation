@@ -940,6 +940,7 @@ export const TRADING_CALENDAR_FAMILY: RuntimeFamily = {
   historyCutoff: true,
   collection: {
     protocol: "calendar",
+    requireCatalogBinding: true,
     path: prefix + "/jobs",
     strategy: { id: strategyId, path: prefix + "/strategy" },
   },
