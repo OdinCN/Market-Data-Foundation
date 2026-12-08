@@ -71,6 +71,21 @@ BEGIN
         FROM __SCHEMA__.stock_weekly_visible_publication p
         JOIN __SCHEMA__.weekly_release r USING (family,version_identity)
         WHERE p.usable_at<=cutoff AND (pinned IS NULL OR p.version_identity=pinned)
+          -- The strict projection proves the initial publish. Later canonical
+          -- decisions change eligibility without changing the original rows,
+          -- version identity, or first-availability provenance.
+          AND (NOT p.commit_required OR (
+              SELECT d.payload::jsonb#>>'{value,request,value,decision,value}'
+              FROM __SCHEMA__.publications d
+              WHERE d.version_identity=p.version_identity
+                AND d.decision_at<=cutoff
+                AND (d.payload::jsonb#>>'{value,usable_at,value}')::timestamptz<=cutoff
+                AND (
+                    d.payload::jsonb#>>'{value,request,value,effective_at,value}' IS NULL
+                    OR (d.payload::jsonb#>>'{value,request,value,effective_at,value}')::timestamptz<=cutoff
+                )
+              ORDER BY d.decision_at DESC,d.identity DESC LIMIT 1
+          ) IN ('publish','restore'))
         ORDER BY p.usable_at DESC,p.version_identity COLLATE "C" DESC,
                  p.decision_at,p.publication_id
         LIMIT 1
