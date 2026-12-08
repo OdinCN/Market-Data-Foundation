@@ -87,10 +87,11 @@ class TimeSeriesHandler(CandidateHandler):
         app = getattr(getattr(self, "server", None), "app", None)
         if app is not None:
             request = Request(dict(request.scope, app=app))
-            if getattr(app.state, "mdf_etf_list_isolated", False):
+            app_state = getattr(app, "state", None)
+            if getattr(app_state, "mdf_etf_list_isolated", False):
                 if request.method in {"GET", "HEAD"}:
                     return admitted(request, origin=self.origin)
-                if app.state.tdx_etf_list_writer is None:
+                if getattr(app_state, "tdx_etf_list_writer", None) is None:
                     return False
                 from market_data_foundation.web.tdx_etf_list_api import (
                     admitted_etf_list_write,
