@@ -251,6 +251,12 @@ def test_no_publication_is_an_empty_page_but_unknown_version_is_an_error():
             assert cutoff == datetime.fromisoformat(AS_OF)
             return None
 
+        def bars(self, *args, **kwargs):
+            return {"rows": [], "total": 0, "version": None}
+
+        def instruments(self, *args, **kwargs):
+            return {"rows": [], "total": 0, "version": None}
+
     service = StockWeekly(EmptyStore(), lambda: datetime.fromisoformat(AS_OF))
     with client_for(lambda: nullcontext(service)) as client:
         for route in ("/query", "/instruments"):

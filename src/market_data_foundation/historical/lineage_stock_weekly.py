@@ -366,12 +366,9 @@ def lookup_stock_weekly(
     )
     reader = PostgresStockWeekly(conn, "mdf_stock")
     try:
-        selected = reader.version(cutoff, revision)
-        if selected is None:
-            return None
         data = reader.bars(
             cutoff,
-            selected,
+            revision,
             market,
             code,
             day,
@@ -388,6 +385,7 @@ def lookup_stock_weekly(
             "stock_weekly_business_row_ambiguous",
         )
         row = dict(data["rows"][0])
+        selected = row["version_identity"]
         for key in ("trading_day", "week_start", "week_end", "source_trading_day"):
             if isinstance(row.get(key), str):
                 row[key] = date.fromisoformat(row[key])
@@ -395,7 +393,7 @@ def lookup_stock_weekly(
             if isinstance(row.get(key), str):
                 row[key] = receipt_time(row[key])
         require(
-            row["version_identity"] == selected
+            (revision is None or selected == revision)
             and row["market"] == market
             and row["instrument"] == code
             and day - timedelta(days=day.weekday()) == row["week_start"],

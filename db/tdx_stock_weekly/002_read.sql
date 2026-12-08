@@ -66,10 +66,10 @@ BEGIN
         RAISE EXCEPTION 'tdx_weekly_facts_parameters' USING ERRCODE='22023';
     END IF;
     RETURN QUERY
-    WITH selected AS (
-        SELECT p.family,p.version_identity,p.usable_at,r.content_digest,p.commit_required
+    WITH eligible AS (
+        SELECT p.family,p.version_identity,p.usable_at,p.commit_required,
+               p.decision_at,p.publication_id
         FROM __SCHEMA__.stock_weekly_visible_publication p
-        JOIN __SCHEMA__.weekly_release r USING (family,version_identity)
         WHERE p.usable_at<=cutoff AND (pinned IS NULL OR p.version_identity=pinned)
           -- The strict projection proves the initial publish. Later canonical
           -- decisions change eligibility without changing the original rows,
@@ -86,17 +86,37 @@ BEGIN
                 )
               ORDER BY d.decision_at DESC,d.identity DESC LIMIT 1
           ) IN ('publish','restore'))
-        ORDER BY p.usable_at DESC,p.version_identity COLLATE "C" DESC,
-                 p.decision_at,p.publication_id
+    ), baseline AS (
+        -- Keep a fixed release intact and preserve the legacy snapshot choice.
+        SELECT *
+        FROM eligible e
+        WHERE pinned IS NOT NULL OR NOT e.commit_required
+        ORDER BY e.usable_at DESC,e.version_identity COLLATE "C" DESC,
+                 e.decision_at,e.publication_id
         LIMIT 1
-    ), page AS MATERIALIZED (
-        SELECT b.*,s.usable_at,s.content_digest,s.commit_required
-        FROM __SCHEMA__.weekly_bar b
-        JOIN selected s USING (family,version_identity)
+    ), selected AS (
+        SELECT * FROM baseline
+        UNION ALL
+        -- Strict releases add only the stock weeks they actually contain.
+        SELECT * FROM eligible WHERE pinned IS NULL AND commit_required
+    ), matching AS (
+        SELECT b.*,s.usable_at,r.content_digest,s.commit_required,
+               row_number() OVER (
+                   PARTITION BY b.market,b.instrument,b.week_start
+                   ORDER BY s.usable_at DESC,s.version_identity COLLATE "C" DESC,
+                            s.decision_at,s.publication_id,b.trading_day DESC,b.ordinal
+               ) AS week_rank
+        FROM selected s
+        JOIN __SCHEMA__.weekly_release r USING (family,version_identity)
+        JOIN __SCHEMA__.weekly_bar b USING (family,version_identity)
         WHERE b.family='stock' AND (target_market IS NULL OR b.market=target_market)
           AND (target_instrument IS NULL OR b.instrument=target_instrument)
           AND (start_day IS NULL OR b.week_start>=date_trunc('week',start_day::timestamp)::date)
           AND (end_day IS NULL OR b.week_start<=date_trunc('week',end_day::timestamp)::date)
+    ), page AS MATERIALIZED (
+        SELECT *
+        FROM matching b
+        WHERE pinned IS NOT NULL OR b.week_rank=1
         ORDER BY b.trading_day DESC,b.market,b.instrument COLLATE "C",b.ordinal
         LIMIT page_limit OFFSET page_offset
     )

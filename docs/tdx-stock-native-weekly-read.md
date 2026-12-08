@@ -19,7 +19,9 @@ curl --get "$MDF_BASE_URL/api/r5/tdx/daily/query" \
   --data-urlencode 'as_of=2026-11-22T10:06:41.188846Z'
 ```
 
-首次查询的响应给出可见截止 `as_of` 和周行情发布身份 `version`。后续页保持原查询条件、这两个值和每页条数，使用 `next_offset` 续页。周线帮助 `GET /api/r5/tdx/stock/weekly/help` 描述请求字段。选择器 `GET /api/r5/tdx/stock/weekly/instruments` 支持按市场及留存代码检索，如 `search=sh600519`，也接受 `as_of` 和 `version`。选择器和横截面反映所选发布的留存，历史名册成员资格由名册接口提供。
+普通查询按股票和交易周读取在 `as_of` 已可见的留存。新发布只更新它包含的股票交易周。每行的 `version` 是这条行情的实际发布版号，完整结果跨多个发布时顶层 `version` 为空。后续页沿用第一页返回的 `as_of`、原查询条件和每页条数，用 `next_offset` 翻页。只有首次请求明确指定 `version` 时，续页才沿用这个版号。该模式只查询指定发布，仍受 `as_of` 和撤回规则限制。
+
+周线帮助 `GET /api/r5/tdx/stock/weekly/help` 描述请求字段。选择器 `GET /api/r5/tdx/stock/weekly/instruments` 支持按市场及留存代码检索，如 `search=sh600519`，也接受 `as_of` 和 `version`。选择器和横截面使用同一可见性规则，历史名册成员资格由名册接口提供。
 
 行情返回原生 OHLC、成交量、成交额、周起止日期、来源日期、可用时间、原接收时间和是否收周。已核实为千分之一元、手和千分之一元的字段分别提供元价、手与股数、元成交额。单位以行级证据为准。未收周保留实际观测日期。
 

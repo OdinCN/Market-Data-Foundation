@@ -163,7 +163,7 @@ class Store:
         return VERSION
 
     def bars(self, *args, **kwargs):
-        return dict(rows=[deepcopy(self.row)], total=1)
+        return dict(rows=[deepcopy(self.row)], total=1, version=VERSION)
 
     def page(self, **kwargs):
         return dict(rows=[deepcopy(self.row)], total=1, version=VERSION)

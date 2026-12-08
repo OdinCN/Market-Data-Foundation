@@ -174,14 +174,21 @@ class StockWeekly:
         )
         cutoff = as_of or self.clock()
         instant(cutoff)
-        selected = self.store.version(cutoff, version)
-        require(
-            version is None or selected is not None,
-            "tdx_stock_weekly_version_unavailable",
-        )
-        return cutoff, selected
+        if version is not None:
+            require(
+                self.store.version(cutoff, version) is not None,
+                "tdx_stock_weekly_version_unavailable",
+            )
+        return cutoff
 
     def page(self, data, cutoff, version, offset, limit):
+        # The store reports one version only if it covers the entire match.
+        matched_version = data.pop("version")
+        if version is None:
+            version = matched_version
+            if data["total"] == 0:
+                # Preserve the release metadata of legacy empty responses.
+                version = self.store.version(cutoff, None)
         return dict(
             data,
             period="1w",
@@ -250,24 +257,18 @@ class StockWeekly:
             and (latest == "false" or instrument and start is None and end is None),
             INVALID,
         )
-        cutoff, selected = self.snapshot(
-            period, as_of, version, market, offset, limit, 1000
-        )
-        data = (
-            self.store.bars(
-                cutoff,
-                selected,
-                market,
-                instrument,
-                start,
-                end,
-                latest=latest == "true",
-                order=order,
-                offset=offset,
-                limit=limit,
-            )
-            if selected
-            else {"rows": [], "total": 0}
+        cutoff = self.snapshot(period, as_of, version, market, offset, limit, 1000)
+        data = self.store.bars(
+            cutoff,
+            version,
+            market,
+            instrument,
+            start,
+            end,
+            latest=latest == "true",
+            order=order,
+            offset=offset,
+            limit=limit,
         )
         if include_retained_evidence and data["rows"]:
             data["rows"] = self.store.weekly_evidence(data["rows"])
@@ -292,7 +293,7 @@ class StockWeekly:
                 read_mode="restricted_local",
             ),
             cutoff,
-            selected,
+            version,
             offset,
             limit,
         )
@@ -313,24 +314,18 @@ class StockWeekly:
             and re.fullmatch(r"(?:(?:sz|sh|bj)?[0-9]{0,6})", search.strip().lower()),
             INVALID,
         )
-        cutoff, selected = self.snapshot(
-            period, as_of, version, market, offset, limit, 100
-        )
-        data = (
-            self.store.instruments(
-                cutoff,
-                selected,
-                market,
-                search=search.strip().lower(),
-                offset=offset,
-                limit=limit,
-            )
-            if selected
-            else {"rows": [], "total": 0}
+        cutoff = self.snapshot(period, as_of, version, market, offset, limit, 100)
+        data = self.store.instruments(
+            cutoff,
+            version,
+            market,
+            search=search.strip().lower(),
+            offset=offset,
+            limit=limit,
         )
         for row in data["rows"]:
             row.update(
                 code=stock_code(row["market"], row["instrument"]),
                 identity_evidence="retained_identity",
             )
-        return self.page(data, cutoff, selected, offset, limit)
+        return self.page(data, cutoff, version, offset, limit)
