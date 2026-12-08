@@ -1,14 +1,18 @@
 "DEV TDX storage composition over B1; local queries never construct a source."
 
+import json
 import threading
 import tomllib
 from datetime import UTC, date, datetime
+from functools import cache
+from pathlib import Path
 
 from psycopg.errors import UndefinedTable
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from market_data_foundation.canonical.model import require
+from market_data_foundation.canonical.model import digest, require
 from market_data_foundation.historical.tdx_p0_roster import PATTERNS
 from market_data_foundation.historical.tdx_trading_calendar import (
     CALENDAR_AUTHORITIES,
@@ -16,11 +20,57 @@ from market_data_foundation.historical.tdx_trading_calendar import (
     unanimous_legacy_days,
     year_sessions,
 )
+from market_data_foundation.storage import tdx_kline_visibility
 from market_data_foundation.storage.market_dataset_postgres import (
     connect_dev,
     preflight,
 )
 from market_data_foundation.storage.tdx_daily_pg import SQL_DIR, Counts, write_batch
+
+P0_SCHEMA = "mdf_tdx_daily"
+P0_COMMIT_FAMILY = "stock-p0-daily"
+DAILY_CORRECTIONS_SQL = (
+    Path(__file__).resolve().parents[3]
+    / "db/tdx_stock_daily_corrections/001_access.sql"
+)
+DAILY_CORRECTIONS_SIGNATURE = (
+    "mdf_stock.daily_corrections_at("
+    "timestamptz,integer,text,date,date,text,integer,integer)"
+)
+
+
+@cache
+def _daily_corrections_body():
+    _, body, _ = DAILY_CORRECTIONS_SQL.read_text(encoding="utf-8").split("$$")
+    return body
+
+
+def require_daily_write_ready(conn):
+    """Require both the commit clock and the upgraded corrections reader."""
+    storage_ready, installed_body = conn.execute(
+        """SELECT current_setting('track_commit_timestamp')='on'
+                  AND to_regclass('mdf_tdx_daily.p0_visible_batch_publications')
+                      IS NOT NULL,
+                  (SELECT prosrc FROM pg_proc
+                   WHERE oid=to_regprocedure(%s) AND prosecdef AND provolatile='s'
+                     AND proconfig=ARRAY['search_path=pg_catalog'])""",
+        (DAILY_CORRECTIONS_SIGNATURE,),
+    ).fetchone()
+    require(storage_ready, "tdx_p0_commit_visibility_unavailable")
+    require(
+        installed_body == _daily_corrections_body(),
+        "tdx_p0_daily_corrections_upgrade_required",
+    )
+
+
+def publication_evidence_key(batch):
+    identity = json.dumps([batch.source, batch.batch_id], separators=(",", ":"))
+    return digest(identity.encode("ascii"))
+
+
+def install_publication_visibility(conn):
+    tdx_kline_visibility.install(conn, P0_SCHEMA)
+    conn.execute((SQL_DIR / "013_p0_commit_visibility.sql").read_text())
 
 
 def connect():
@@ -64,6 +114,10 @@ def migrate(conn, *, dev_opt_in=False):
             "SELECT to_regclass('mdf_tdx_daily.p0_trading_calendar')"
         ).fetchone()[0]:
             conn.execute((SQL_DIR / "010_trading_calendar.sql").read_text())
+        if not conn.execute(
+            "SELECT to_regclass('mdf_tdx_daily.p0_visible_batch_publications')"
+        ).fetchone()[0]:
+            install_publication_visibility(conn)
 
 
 def visible_versions(scope, *, materialize_members=False):
@@ -84,7 +138,7 @@ def visible_versions(scope, *, materialize_members=False):
             source_observed_at AS received_at,p.available_at,value_source AS source,
             b.batch_id
         FROM mdf_tdx_daily.bars_daily_current b
-        JOIN mdf_tdx_daily.p0_batch_publications p
+        JOIN mdf_tdx_daily.p0_visible_batch_publications p
             ON (p.source,p.batch_id)=(b.value_source,b.batch_id)
         WHERE {scope} AND p.available_at <= %(cutoff)s
     ), archived AS (
@@ -95,10 +149,11 @@ def visible_versions(scope, *, materialize_members=False):
             old_source AS source,old_batch_id AS batch_id,
             old_value_changed_at AS value_order
         FROM mdf_tdx_daily.bars_daily_corrections b
-        JOIN mdf_tdx_daily.p0_batch_publications p
+        JOIN mdf_tdx_daily.p0_visible_batch_publications p
             ON (p.source,p.batch_id)=(b.old_source,b.old_batch_id)
         WHERE {scope} AND p.available_at <= %(cutoff)s
-        AND NOT EXISTS (SELECT 1 FROM mdf_tdx_daily.p0_batch_publications successor
+        AND NOT EXISTS (SELECT 1
+            FROM mdf_tdx_daily.p0_visible_batch_publications successor
             WHERE successor.source=b.source AND successor.batch_id=b.batch_id
               AND successor.available_at <= %(cutoff)s)
         AND NOT EXISTS (SELECT 1 FROM live l
@@ -141,7 +196,7 @@ def summary_statement():
         max(b.trading_day) AS last,min(p.available_at) AS first_available_at,
         max(b.source_observed_at) AS last_received_at
  FROM mdf_tdx_daily.bars_daily_current b
- JOIN mdf_tdx_daily.p0_batch_publications p
+ JOIN mdf_tdx_daily.p0_visible_batch_publications p
    ON (p.source,p.batch_id)=(b.value_source,b.batch_id) AND p.available_at<=%(cutoff)s
  JOIN mdf_tdx_daily.p0_members m
    ON m.market=b.market AND m.instrument=b.instrument AND m.snapshot_id=%(snapshot)s
@@ -154,18 +209,18 @@ def summary_statement():
         b.market,b.instrument,b.trading_day,p.available_at,
         b.old_source_observed_at AS received_at
  FROM mdf_tdx_daily.bars_daily_corrections b
- JOIN mdf_tdx_daily.p0_batch_publications p
+ JOIN mdf_tdx_daily.p0_visible_batch_publications p
    ON (p.source,p.batch_id)=(b.old_source,b.old_batch_id) AND p.available_at<=%(cutoff)s
  JOIN mdf_tdx_daily.p0_members m
    ON m.market=b.market AND m.instrument=b.instrument AND m.snapshot_id=%(snapshot)s
  WHERE ({member_patterns})
    AND b.trading_day>=COALESCE((m.evidence->>'listing_date')::date,DATE '1990-01-01')
    AND b.trading_day<COALESCE((m.evidence->>'delist_date')::date,DATE '2101-01-01')
-   AND NOT EXISTS (SELECT 1 FROM mdf_tdx_daily.p0_batch_publications successor
+   AND NOT EXISTS (SELECT 1 FROM mdf_tdx_daily.p0_visible_batch_publications successor
        WHERE successor.source=b.source AND successor.batch_id=b.batch_id
          AND successor.available_at<=%(cutoff)s)
    AND NOT EXISTS (SELECT 1 FROM mdf_tdx_daily.bars_daily_current c
-       JOIN mdf_tdx_daily.p0_batch_publications cp
+       JOIN mdf_tdx_daily.p0_visible_batch_publications cp
          ON (cp.source,cp.batch_id)=(c.value_source,c.batch_id)
        WHERE (c.market,c.instrument,c.trading_day)=(b.market,b.instrument,b.trading_day)
          AND cp.available_at<=%(cutoff)s)
@@ -212,14 +267,24 @@ class PgStore:
             raise
 
     def _write(self, conn, batch):
-        result = write_batch(conn, batch, independent_instruments=True)
-        # write_batch has committed. A retry completes publication using the
-        # same identity and preserves any existing first-visible timestamp.
-        conn.execute(
-            "INSERT INTO mdf_tdx_daily.p0_batch_publications "
-            "VALUES (%s,%s,statement_timestamp()) ON CONFLICT DO NOTHING",
-            (batch.source, batch.batch_id),
+        require(
+            conn.autocommit and conn.info.transaction_status == TransactionStatus.IDLE,
+            "tdx_p0_publication_requires_idle_connection",
         )
+        require_daily_write_ready(conn)
+        result = write_batch(conn, batch, independent_instruments=True)
+        # Facts must have committed before publishing. An exact retry either
+        # publishes the already-committed facts or seals the existing version.
+        with conn.transaction():
+            evidence_key = self._register_publication(conn, batch)
+        if evidence_key is not None:
+            require(
+                tdx_kline_visibility.seal(
+                    conn, P0_SCHEMA, P0_COMMIT_FAMILY, evidence_key
+                )
+                is not None,
+                "tdx_p0_commit_evidence_missing",
+            )
         if result.replay:
             row = conn.execute(
                 "SELECT sum(new_count),sum(unchanged_count),"
@@ -230,6 +295,26 @@ class PgStore:
             ).fetchone()
             return Counts(*map(int, row), replay=True)
         return result
+
+    def _register_publication(self, conn, batch):
+        evidence_key = publication_evidence_key(batch)
+        new = conn.execute(
+            "INSERT INTO mdf_tdx_daily.p0_batch_publications "
+            "(source,batch_id,available_at,commit_evidence_key) "
+            "VALUES (%s,%s,statement_timestamp(),%s) "
+            "ON CONFLICT DO NOTHING RETURNING commit_evidence_key",
+            (batch.source, batch.batch_id, evidence_key),
+        ).fetchone()
+        if new is not None:
+            tdx_kline_visibility.register(
+                conn, P0_SCHEMA, P0_COMMIT_FAMILY, evidence_key
+            )
+            return evidence_key
+        return conn.execute(
+            "SELECT commit_evidence_key FROM mdf_tdx_daily.p0_batch_publications "
+            "WHERE (source,batch_id)=(%s,%s)",
+            (batch.source, batch.batch_id),
+        ).fetchone()[0]
 
     def save_universe(self, snapshot):
         with self.connector() as conn, conn.transaction():
@@ -705,7 +790,8 @@ class PgStore:
             with self.connector() as conn:
                 publications = conn.execute(
                     "SELECT count(*),max(available_at) "
-                    "FROM mdf_tdx_daily.p0_batch_publications WHERE available_at<=%s",
+                    "FROM mdf_tdx_daily.p0_visible_batch_publications "
+                    "WHERE available_at<=%s",
                     (cutoff,),
                 ).fetchone()
             key = (snapshot or {}).get("snapshot_id"), *publications

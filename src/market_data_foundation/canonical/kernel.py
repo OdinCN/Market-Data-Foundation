@@ -44,7 +44,11 @@ class CanonicalKernel:
         return self.ledger.publish(request, self.clock)
 
     def eligible(self, version: DatasetVersion, at: datetime) -> bool:
-        return eligible_as_of(self.ledger.publications_for_version(version.key), at)
+        return eligible_as_of(
+            self.ledger.publications_for_version(version.key),
+            at,
+            stock_weekly_clock=getattr(self.ledger, "stock_weekly_available_at", None),
+        )
 
     def reconcile_publication(
         self,

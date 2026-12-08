@@ -199,6 +199,10 @@ def validate_exact_graph(
         and _canonical_type_matches(binding, RestoreBinding),
         "restore_canonical_type_invalid",
     )
+    require(
+        not graph.publication.stock_weekly_commit_required,
+        "restore_stock_weekly_commit_evidence_unsupported",
+    )
     require(bool(binding.proof_window), "restore_window_missing")
     require(type(graph.content) is bytes, "mutable_content")
     require(type(graph.records) is tuple, "restore_records_not_frozen")

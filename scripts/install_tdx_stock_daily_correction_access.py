@@ -1,20 +1,13 @@
 """Install the stable read-only stock daily corrections function on MDF-DEV."""
 
 import argparse
-from pathlib import Path
 
 from market_data_foundation.canonical.model import require
 from market_data_foundation.storage.market_dataset_postgres import preflight
-from market_data_foundation.storage.tdx_p0 import connect
-
-SQL = (
-    Path(__file__).resolve().parents[1]
-    / "db/tdx_stock_daily_corrections/001_access.sql"
-)
-
-SIGNATURE = (
-    "mdf_stock.daily_corrections_at("
-    "timestamptz,integer,text,date,date,text,integer,integer)"
+from market_data_foundation.storage.tdx_p0 import (
+    DAILY_CORRECTIONS_SIGNATURE,
+    DAILY_CORRECTIONS_SQL,
+    connect,
 )
 
 
@@ -32,8 +25,9 @@ def install(conn):
             conn.execute(
                 """SELECT to_regclass('mdf_tdx_daily.bars_daily_corrections')
                              IS NOT NULL
-                         AND to_regclass('mdf_tdx_daily.p0_batch_publications')
-                             IS NOT NULL"""
+                         AND to_regclass(
+                             'mdf_tdx_daily.p0_visible_batch_publications'
+                         ) IS NOT NULL"""
             ).fetchone()[0],
             "tdx_stock_daily_correction_storage_required",
         )
@@ -43,11 +37,14 @@ def install(conn):
                               current_user,'mdf_tdx_daily.bars_daily_corrections','SELECT'
                           ) AND has_table_privilege(
                               current_user,'mdf_tdx_daily.p0_batch_publications','SELECT'
+                          ) AND has_table_privilege(
+                              current_user,
+                              'mdf_tdx_daily.p0_visible_batch_publications','SELECT'
                           )"""
             ).fetchone()[0],
             "tdx_stock_daily_correction_storage_read_required",
         )
-        conn.execute(SQL.read_text())
+        conn.execute(DAILY_CORRECTIONS_SQL.read_text(encoding="utf-8"))
         usage, create, authorized, writable, leaked = conn.execute(
             """SELECT has_schema_privilege('odin_dba','mdf_stock','USAGE'),
                       has_schema_privilege('odin_dba','mdf_stock','CREATE'),
@@ -57,7 +54,8 @@ def install(conn):
                             ON n.oid=c.relnamespace
                           WHERE n.nspname='mdf_tdx_daily'
                             AND c.relname IN ('bars_daily_corrections',
-                                              'p0_batch_publications')
+                                              'p0_batch_publications',
+                                              'p0_visible_batch_publications')
                             AND has_table_privilege(
                                 'odin_dba', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE'
                             )
@@ -72,7 +70,7 @@ def install(conn):
                             AND a.grantee<>f.proowner
                             AND (a.grantee<>'odin_dba'::regrole OR a.is_grantable)
                       )""",
-            (SIGNATURE, SIGNATURE),
+            (DAILY_CORRECTIONS_SIGNATURE, DAILY_CORRECTIONS_SIGNATURE),
         ).fetchone()
         require(
             usage and authorized and not (create or writable or leaked),

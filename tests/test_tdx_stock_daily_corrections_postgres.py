@@ -15,7 +15,11 @@ from market_data_foundation.storage.tdx_daily_pg import (
     Counts,
     write_batch,
 )
-from market_data_foundation.storage.tdx_p0 import PgStore
+from market_data_foundation.storage.tdx_p0 import (
+    DAILY_CORRECTIONS_SQL,
+    PgStore,
+    install_publication_visibility,
+)
 from scripts.install_tdx_stock_daily_correction_access import install
 
 pytestmark = pytest.mark.postgres_integration
@@ -34,6 +38,8 @@ def test_daily_corrections_follow_actual_batch_publications():
         )
         for script in ("001_current.sql", "006_p0.sql", "007_p0_publication.sql"):
             owner.execute((SQL_DIR / script).read_text())
+        assert owner.execute("SHOW track_commit_timestamp").fetchone() == ("on",)
+        install_publication_visibility(owner)
         with owner.transaction(force_rollback=True):
             owner.execute("CREATE ROLE correction_installer")
             owner.execute("ALTER SCHEMA mdf_stock OWNER TO correction_installer")
@@ -88,14 +94,29 @@ def test_daily_corrections_follow_actual_batch_publications():
 
         def published(name):
             return owner.execute(
-                "SELECT available_at FROM mdf_tdx_daily.p0_batch_publications "
+                "SELECT available_at FROM mdf_tdx_daily.p0_visible_batch_publications "
                 "WHERE source=%s AND batch_id=%s",
                 (PRIMARY_SOURCE, name),
             ).fetchone()[0]
 
         store = PgStore(lambda: psycopg.connect(dsn, autocommit=True))
         try:
-            assert store.write(batch("initial", 0, 1100, 10)) == Counts(new=1)
+            initial = batch("initial", 0, 1100, 10)
+            owner.execute(
+                DAILY_CORRECTIONS_SQL.read_text().replace(
+                    "mdf_tdx_daily.p0_visible_batch_publications",
+                    "mdf_tdx_daily.p0_batch_publications",
+                )
+            )
+            with pytest.raises(
+                ContractError, match="tdx_p0_daily_corrections_upgrade_required"
+            ):
+                store.write(initial)
+            assert owner.execute(
+                "SELECT count(*) FROM mdf_tdx_daily.source_refresh_batches"
+            ).fetchone() == (0,)
+            install(owner)
+            assert store.write(initial) == Counts(new=1)
             assert store.write(batch("confirm", 2, 1100, 10)) == Counts(unchanged=1)
             assert store.write(batch("first-correction", 4, 1300, 20)) == Counts(
                 changed=1

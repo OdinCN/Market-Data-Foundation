@@ -27,7 +27,7 @@ from market_data_foundation.storage.tdx_p0 import (
 )
 
 _PUBLICATION = """
-    SELECT source,batch_id,available_at FROM mdf_tdx_daily.p0_batch_publications
+    SELECT source,batch_id,available_at FROM mdf_tdx_daily.p0_visible_batch_publications
     WHERE available_at<=%(cutoff)s
       AND (batch_id=%(revision)s OR source || '/' || batch_id=%(revision)s)
     LIMIT 2

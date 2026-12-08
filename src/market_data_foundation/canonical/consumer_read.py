@@ -29,7 +29,7 @@ from .model import (
     instant,
 )
 from .repository import Ledger
-from .rules import Resolver, validate_record
+from .rules import Resolver, stock_weekly_history_visible, validate_record
 
 _ADMITTED_DEFINITIONS = frozenset({BLS_CPI_HEADLINES.key, RAW_DAILY_BARS.key})
 _T = TypeVar("_T")
@@ -241,10 +241,17 @@ def _effective(publication: Publication, at: datetime) -> bool:
 
 
 def _effective_publication(
-    history: tuple[Publication, ...], as_of: datetime | None
+    ledger: Ledger, history: tuple[Publication, ...], as_of: datetime | None
 ) -> Publication | None:
     if not history:
         return None
+    if any(item.stock_weekly_commit_required for item in history):
+        checked_clock = getattr(ledger, "stock_weekly_available_at", None)
+        if checked_clock is None:
+            return None
+        as_of = as_of if as_of is not None else ledger.server_now()
+        if not stock_weekly_history_visible(history, as_of, checked_clock):
+            return None
     if as_of is None:
         candidate = history[-1]
     else:
@@ -256,9 +263,9 @@ def _effective_publication(
 
 
 def _available_publication(
-    history: tuple[Publication, ...], as_of: datetime | None
+    ledger: Ledger, history: tuple[Publication, ...], as_of: datetime | None
 ) -> Publication | None:
-    publication = _effective_publication(history, as_of)
+    publication = _effective_publication(ledger, history, as_of)
     if publication is None or publication.request.decision not in {
         Decision.PUBLISH,
         Decision.RESTORE,
@@ -413,7 +420,7 @@ def _exact(
         _fail(ReadFailure.VERSION_DEFINITION_MISMATCH)
 
     history = _history(ledger, version)
-    publication = _effective_publication(history, as_of)
+    publication = _effective_publication(ledger, history, as_of)
     if publication is None:
         _fail(ReadFailure.UNPUBLISHED_OR_UNAVAILABLE_AS_OF)
     if publication.request.decision == Decision.WITHDRAW:
@@ -487,7 +494,7 @@ def read_as_of(ledger: Ledger, definition: Key, *, as_of: datetime) -> ExactRead
 
     eligible: list[DatasetVersion] = []
     for version in versions:
-        if _available_publication(_history(ledger, version), as_of) is not None:
+        if _available_publication(ledger, _history(ledger, version), as_of) is not None:
             eligible.append(version)
     if not eligible:
         _fail(ReadFailure.AS_OF_NO_VERSION)
@@ -536,7 +543,7 @@ def _read_as_of_admitted(
     eligible = [
         version
         for version in versions
-        if _available_publication(_history(ledger, version), as_of) is not None
+        if _available_publication(ledger, _history(ledger, version), as_of) is not None
     ]
     if not eligible:
         _fail(ReadFailure.AS_OF_NO_VERSION)

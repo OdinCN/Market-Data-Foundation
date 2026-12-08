@@ -40,9 +40,9 @@ BEGIN
            c.source_observed_at,c.changed_at,n.available_at,
            greatest(p.available_at,n.available_at),c.reason
     FROM mdf_tdx_daily.bars_daily_corrections c
-    JOIN mdf_tdx_daily.p0_batch_publications p
+    JOIN mdf_tdx_daily.p0_visible_batch_publications p
       ON (p.source,p.batch_id)=(c.old_source,c.old_batch_id)
-    JOIN mdf_tdx_daily.p0_batch_publications n
+    JOIN mdf_tdx_daily.p0_visible_batch_publications n
       ON (n.source,n.batch_id)=(c.source,c.batch_id)
     CROSS JOIN LATERAL (VALUES
         (1,'open',  c.old_values[1],c.new_values[1],'0.001 CNY'),

@@ -11,7 +11,7 @@ from datetime import date, timedelta
 import psycopg
 import pytest
 
-from market_data_foundation.canonical.codec import dumps
+from market_data_foundation.canonical.codec import dumps, loads
 from market_data_foundation.canonical.model import (
     AcquisitionOccurrence,
     ContractError,
@@ -25,7 +25,9 @@ from market_data_foundation.canonical.model import (
     Scope,
     digest,
 )
+from market_data_foundation.canonical.rules import eligible_as_of
 from market_data_foundation.historical import lineage_stock_weekly as lineage
+from market_data_foundation.historical import tdx_stock_weekly_publish as producer
 from market_data_foundation.historical.lineage_stock_weekly_wire import (
     exact_time,
     postgres_receipt_time,
@@ -295,36 +297,30 @@ class ProductFixture:
         rows = []
         if params is None and query.startswith("SET TRANSACTION"):
             assert query == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-        elif 'SELECT version_identity FROM "mdf_stock".weekly_at' in query:
-            cutoff, pin = params
-            candidates = [
-                v
-                for v, at in self.publications.items()
-                if at <= cutoff and pin in (None, v)
-            ]
-            rows = [dict(version_identity=candidates[-1])] if candidates else []
         elif 'FROM "mdf_stock".weekly_at' in query:
             assert (
                 params["market"] == self.market
                 and params["instrument"] == CODES[self.market]
             )
             assert params["start"] == params["end"]
-            assert params["version"] in self.rows
-            # jsonb_agg from the public adapter returns ISO strings.
-            rows = [
-                dict(
-                    total=self.total,
-                    rows=[
-                        json.loads(
-                            json.dumps(self.rows[params["version"]], default=str)
-                        )
-                    ],
-                )
+            visible = [
+                v
+                for v, at in self.publications.items()
+                if at <= params["cutoff"] and params["version"] in (None, v)
             ]
+            # jsonb_agg from the public adapter returns ISO strings.
+            selected = (
+                [json.loads(json.dumps(self.rows[visible[-1]], default=str))]
+                if visible
+                else []
+            )
+            rows = [dict(total=self.total if selected else 0, rows=selected)]
         elif "pg_get_functiondef" in query:
             if self.metadata_error:
                 raise self.metadata_error
             rows = [dict(definition=self.definition)]
+        elif "has_table_privilege" in query:
+            rows = [dict(admitted=True)]
         elif "CROSS JOIN LATERAL" in query:
             assert '"mdf_weekly_fixture".weekly_bar' in query
             assert "b.version_identity=%(version)s AND b.ordinal=%(ordinal)s" in query
@@ -387,6 +383,59 @@ def run_cli(
     )
     assert sum(q.startswith("SET TRANSACTION") for q, _ in fixture.calls) == 1
     return exit_code, report
+
+
+def test_marked_publication_lineage_preserves_logical_and_checked_clocks(
+    monkeypatch, capsys, tmp_path
+):
+    product = ProductFixture(tmp_path)
+    product.definition = product.definition.replace(
+        ".weekly_facts_at", ".stock_weekly_facts_at"
+    )
+    detail = product.details[SECOND]
+    checked = product.publications[SECOND]
+    logical = checked - TICK
+    publication = loads(detail["publication_payload"])
+    marked = replace(publication, usable_at=logical, stock_weekly_commit_required=True)
+    detail.update(
+        commit_required=True,
+        logical_usable_at=logical,
+        publication_payload=dumps(marked),
+    )
+    assert loads(dumps(marked)) == marked
+    assert "stock_weekly_commit_required" not in dumps(publication)
+    assert not eligible_as_of((marked,), checked)
+    assert not eligible_as_of((marked,), logical, stock_weekly_clock=lambda _: checked)
+    assert eligible_as_of((marked,), checked, stock_weekly_clock=lambda _: checked)
+
+    _, report = run_cli(monkeypatch, capsys, product, revision=SECOND, cutoff=checked)
+    assert report["evidence_gaps"] == []
+    assert report["publication"]["usable_at"] == str(logical)
+    assert report["publication"]["checked_available_at"] == str(checked)
+    assert report["available_at"] == str(checked)
+    assert any(
+        "stock_weekly_visible_publication" in query for query, _ in product.calls
+    )
+
+
+def test_publish_input_uses_checkpoint_and_exact_native_stock_values(tmp_path):
+    product = ProductFixture(tmp_path, market=0, compressed=True, setup=True)
+    path = product.files[SECOND]
+    capture, native, archive_hash = producer._receipt(path)
+    rows = producer._rows(capture, native, (DAY, FRIDAY))
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["trading_day"], row["source_trading_day"], row["is_final"]) == (
+        FRIDAY.isoformat(),
+        DAY.isoformat(),
+        False,
+    )
+    assert tuple(row[k] for k in lineage._FIELDS) == UPDATED
+    assert row["raw_sha256"] == product.rows[SECOND]["raw_sha256"]
+    assert archive_hash == digest(path.read_bytes())
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(ContractError, match="stock_weekly_archive_digest"):
+        producer._receipt(path)
 
 
 @pytest.mark.parametrize("market", [0, 1, 2])

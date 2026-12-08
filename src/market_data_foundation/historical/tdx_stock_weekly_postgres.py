@@ -15,6 +15,7 @@ from market_data_foundation.historical.tdx_stock_weekly import (
     StockWeekly,
     retained_weekly_fields,
 )
+from market_data_foundation.storage.tdx_stock_weekly_projection import BINDING
 
 
 def supplement_weekly_rows(connection, schema, family, rows):
@@ -99,7 +100,7 @@ BATCH = """
 """
 
 # The public function exposes at most 1000 rows per call. Assemble its matching
-# pages in SQL so counts, ordering, and the requested page see the same version.
+# pages in SQL so counts, ordering, and the requested page use the same read snapshot.
 WEEKS = """
     WITH RECURSIVE batches(position, size, items) AS (
         SELECT 0, b.size, b.items FROM ({first}) b
@@ -111,7 +112,8 @@ WEEKS = """
         SELECT item AS payload, (item->>'market')::integer AS market,
                item->>'instrument' AS instrument, (item->>'ordinal')::bigint AS ordinal,
                (item->>'trading_day')::date AS trading_day,
-               (item->>'week_start')::date AS week_start
+               (item->>'week_start')::date AS week_start,
+               item->>'version_identity' AS version_identity
         FROM batches CROSS JOIN LATERAL jsonb_array_elements(items) item
     )
 """
@@ -153,14 +155,10 @@ class PostgresStockWeekly:
                     "SELECT pg_get_functiondef(%s::regprocedure) AS definition",
                     (signature,),
                 )[0]["definition"]
-                bindings = re.findall(
-                    r'\bFROM\s+"?([a-z_][a-z0-9_]{0,62})"?\."?weekly_facts_at"?\s*\(',
-                    definition,
-                    flags=re.IGNORECASE,
-                )
+                bindings = BINDING.findall(definition)
                 require(len(bindings) == 1, "stock_weekly_binding_not_unique")
                 return supplement_weekly_rows(
-                    self.connection, sql.Identifier(bindings[0]), "stock", rows
+                    self.connection, sql.Identifier(bindings[0][0]), "stock", rows
                 )
         except psycopg.Error, ContractError, KeyError, ValueError, TypeError:
             return rows
@@ -189,6 +187,8 @@ class PostgresStockWeekly:
                 LIMIT %(limit)s OFFSET %(offset)s
             )
             SELECT (SELECT count(*) FROM matching) AS total,
+                   (SELECT CASE WHEN min(version_identity)=max(version_identity)
+                       THEN min(version_identity) END FROM matching) AS version,
                    coalesce(jsonb_agg(payload
                        ORDER BY trading_day {direction},market,instrument,ordinal),
                        '[]'::jsonb) AS rows
@@ -219,18 +219,22 @@ class PostgresStockWeekly:
         if market is None and exchange in ("sz", "sh", "bj"):
             market = ("sz", "sh", "bj").index(exchange)
         statement = self.weeks + sql.SQL(
-            """, held AS MATERIALIZED (
-                SELECT market,instrument, min(trading_day) AS start,
-                       max(trading_day) AS "end"
-                FROM weeks
+            """, matching AS MATERIALIZED (
+                SELECT * FROM weeks
                 WHERE strpos(
                     (ARRAY['sz','sh','bj'])[market+1] || instrument,%(search)s)>0
+            ), held AS MATERIALIZED (
+                SELECT market,instrument, min(trading_day) AS start,
+                       max(trading_day) AS "end"
+                FROM matching
                 GROUP BY market,instrument
             ), page AS (
                 SELECT * FROM held ORDER BY market,instrument
                 LIMIT %(limit)s OFFSET %(offset)s
             )
             SELECT (SELECT count(*) FROM held) AS total,
+                   (SELECT CASE WHEN min(version_identity)=max(version_identity)
+                       THEN min(version_identity) END FROM matching) AS version,
                    coalesce(jsonb_agg(to_jsonb(page) ORDER BY market,instrument),
                             '[]'::jsonb) AS rows
             FROM page"""

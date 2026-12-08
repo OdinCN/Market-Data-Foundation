@@ -26,7 +26,13 @@ const identities = [
 
 afterEach(() => cleanup());
 
-function props(transport: Transport, asOf?: string): FamilyProps {
+function props(
+  transport: Transport,
+  asOf?: string,
+  fixedVersion?: string,
+): FamilyProps {
+  const fields = new URLSearchParams(asOf ? { as_of: asOf } : {});
+  if (fixedVersion) fields.set("version", fixedVersion);
   return {
     transport,
     generation: 0,
@@ -34,7 +40,7 @@ function props(transport: Transport, asOf?: string): FamilyProps {
     route: {
       view: "assets",
       invalid: false,
-      fields: new URLSearchParams(asOf ? { as_of: asOf } : {}),
+      fields,
     },
   };
 }
@@ -157,7 +163,7 @@ it("keeps the existing day query as the default and preserves its stock when swi
   ).toBe("600000");
 });
 
-it("picks a North Exchange identity and pins the weekly release and microsecond cutoff across pages", async () => {
+it("picks a North Exchange identity and keeps the microsecond cutoff without pinning either page", async () => {
   const seen: URL[] = [];
   let releasePicker!: () => void;
   const pickerReady = new Promise<void>((resolve) => {
@@ -211,7 +217,7 @@ it("picks a North Exchange identity and pins the weekly release and microsecond 
   expect(queries(seen)[0].searchParams.get("as_of")).toBe(
     "2026-11-30T14:00:00.123456+08:00",
   );
-  expect(queries(seen)[0].searchParams.get("version")).toBe(version);
+  expect(queries(seen)[0].searchParams.has("version")).toBe(false);
   fireEvent.click(
     within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
       "button",
@@ -222,7 +228,9 @@ it("picks a North Exchange identity and pins the weekly release and microsecond 
   const second = queries(seen)[1].searchParams;
   expect(second.get("offset")).toBe("50");
   expect(second.get("as_of")).toBe(queries(seen)[0].searchParams.get("as_of"));
-  expect(second.get("version")).toBe(version);
+  const expected = new URLSearchParams(queries(seen)[0].searchParams);
+  expected.set("offset", "50");
+  expect(second.toString()).toBe(expected.toString());
   fireEvent.click(visibleWeek().getByRole("tab", { name: "原始响应" }));
   const http = within(
     await visibleWeek().findByRole("region", { name: "本次原始响应" }),
@@ -338,9 +346,102 @@ it("keeps the edited cross-section day and completes the independently pinned re
     ),
   );
   await waitFor(() => expect(queries(seen)).toHaveLength(2));
-  expect(queries(seen)[1].searchParams.get("version")).toBe(version);
+  expect(queries(seen)[1].searchParams.has("version")).toBe(false);
   expect(queries(seen)[1].searchParams.get("as_of")).toBe(first.get("as_of"));
   expect(lookups).toHaveLength(1);
+});
+
+it("pages through different weekly releases without fixing the result to one release", async () => {
+  const seen: URL[] = [];
+  const instrument = "002436";
+  const newer = "week-ending-2026-12-04";
+  const older = "week-ending-2026-11-27";
+  const queryTime = "2026-12-08T06:00:00.123456Z";
+  const member = {
+    market: 0,
+    instrument,
+    start: "2026-11-27",
+    end: "2026-12-04",
+  };
+  const transport = fixture(seen, (url) => {
+    const p = url.searchParams;
+    const isPicker = url.pathname === prefix + "/instruments";
+    const offset = Number(p.get("offset"));
+    const limit = Number(p.get("limit"));
+    const trading_day = offset === 0 ? "2026-12-04" : "2026-11-27";
+    return Response.json({
+      as_of: queryTime,
+      version: isPicker ? newer : null,
+      period: "1w",
+      provider_requests: 0,
+      local_only: true,
+      offset,
+      limit,
+      total: limit + 1,
+      next_offset: offset === 0 ? limit : null,
+      rows: isPicker
+        ? [offset === 0 ? identities[0] : member]
+        : [
+            {
+              ...member,
+              trading_day,
+              week_end: trading_day,
+              version: offset === 0 ? newer : older,
+            },
+          ],
+    });
+  });
+  render(<TdxStockWeeklyQuery {...props(transport)} />);
+  fireEvent.click(
+    within(await screen.findByLabelText("周线股票候选 结果分页")).getByRole(
+      "button",
+      { name: "下一页" },
+    ),
+  );
+  await waitFor(() => expect(queryButton().disabled).toBe(false));
+  expect(seen[1].searchParams.get("offset")).toBe("50");
+  expect(seen[1].searchParams.get("as_of")).toBe(queryTime);
+  expect(seen[1].searchParams.has("version")).toBe(false);
+  fireEvent.click(queryButton());
+  const table = await screen.findByRole("table", { name: "股票周K结果" });
+  expect(within(table).getAllByText("2026-12-04")).toHaveLength(2);
+  expect(within(table).getByText(newer)).toBeTruthy();
+  expect(queries(seen)[0].searchParams.get("instrument")).toBe(instrument);
+  expect(queries(seen)[0].searchParams.get("as_of")).toBe(queryTime);
+  expect(queries(seen)[0].searchParams.has("version")).toBe(false);
+
+  fireEvent.click(
+    within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
+      "button",
+      { name: "下一页" },
+    ),
+  );
+  expect(await within(table).findByText(older)).toBeTruthy();
+  expect(queries(seen)).toHaveLength(2);
+  const expected = new URLSearchParams(queries(seen)[0].searchParams);
+  expected.set("offset", "50");
+  expect(queries(seen)[1].searchParams.toString()).toBe(expected.toString());
+});
+
+it("honors an explicitly linked weekly release in the picker and both result pages", async () => {
+  const seen: URL[] = [];
+  render(<TdxStockWeeklyQuery {...props(fixture(seen), asOf, version)} />);
+  await waitFor(() => expect(queryButton().disabled).toBe(false));
+  expect(seen[0].searchParams.get("version")).toBe(version);
+  fireEvent.click(queryButton());
+  await screen.findByRole("table", { name: "股票周K结果" });
+  expect(queries(seen)[0].searchParams.get("version")).toBe(version);
+
+  fireEvent.click(
+    within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
+      "button",
+      { name: "下一页" },
+    ),
+  );
+  await waitFor(() => expect(queries(seen)).toHaveLength(2));
+  const expected = new URLSearchParams(queries(seen)[0].searchParams);
+  expected.set("offset", "50");
+  expect(queries(seen)[1].searchParams.toString()).toBe(expected.toString());
 });
 
 it("reads the weekly help separately and lists the unified primary query", async () => {
