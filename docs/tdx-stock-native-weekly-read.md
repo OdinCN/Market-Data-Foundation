@@ -35,6 +35,8 @@ curl --get "$MDF_BASE_URL/api/r5/tdx/daily/query" \
 `mdf_stock` 的 `USAGE` 及 `weekly_at(timestamptz,integer,text,date,date,text,integer,integer)`
 的 `EXECUTE`。具名行级溯源另需对既有留存表、规范记录及新可见性视图的只读访问。
 
+在放开周 K 写入前，对目标 `PostgresLedger` 单独运行只读的 `tdx_stock_weekly_projection.prepare_publish`。它核验周发布投影、可见性视图、`mdf_stock.weekly_at` 的绑定及 `track_commit_timestamp`。与日 K 同步升级时，日 K 只读检查和旧查询对照也须通过。见[安装与回退顺序](tdx-stock-daily-corrections.md#安装与写入放行)。
+
 启用 `track_commit_timestamp` 后，可在空闲连接上调用
 `historical.tdx_stock_weekly_publish.publish_stock_weekly`。传入稳定的 `identity`、留存的
 `<code>-<offset>-main/capture.jsonl` 路径及所选周的完整交易日 `sessions`。
