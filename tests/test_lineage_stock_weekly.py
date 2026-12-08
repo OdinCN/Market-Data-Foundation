@@ -297,32 +297,24 @@ class ProductFixture:
         rows = []
         if params is None and query.startswith("SET TRANSACTION"):
             assert query == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-        elif 'SELECT version_identity FROM "mdf_stock".weekly_at' in query:
-            cutoff, pin = params
-            candidates = [
-                v
-                for v, at in self.publications.items()
-                if at <= cutoff and pin in (None, v)
-            ]
-            rows = [dict(version_identity=candidates[-1])] if candidates else []
         elif 'FROM "mdf_stock".weekly_at' in query:
             assert (
                 params["market"] == self.market
                 and params["instrument"] == CODES[self.market]
             )
             assert params["start"] == params["end"]
-            assert params["version"] in self.rows
-            # jsonb_agg from the public adapter returns ISO strings.
-            rows = [
-                dict(
-                    total=self.total,
-                    rows=[
-                        json.loads(
-                            json.dumps(self.rows[params["version"]], default=str)
-                        )
-                    ],
-                )
+            visible = [
+                v
+                for v, at in self.publications.items()
+                if at <= params["cutoff"] and params["version"] in (None, v)
             ]
+            # jsonb_agg from the public adapter returns ISO strings.
+            selected = (
+                [json.loads(json.dumps(self.rows[visible[-1]], default=str))]
+                if visible
+                else []
+            )
+            rows = [dict(total=self.total if selected else 0, rows=selected)]
         elif "pg_get_functiondef" in query:
             if self.metadata_error:
                 raise self.metadata_error

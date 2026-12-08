@@ -269,6 +269,56 @@ def test_no_publication_is_an_empty_page_but_unknown_version_is_an_error():
             assert pinned["classification"] == "tdx_stock_weekly_version_unavailable"
 
 
+@pytest.mark.parametrize("path", [DAILY, WEEKLY + "/query"])
+def test_unpinned_weekly_pages_keep_row_versions_without_selecting_a_batch(path):
+    cutoff = datetime.fromisoformat(AS_OF)
+    week_ends = (date(2026, 12, 4), date(2026, 11, 27))
+    versions = ("isolated-week-b", "isolated-week-a")
+
+    class TwoWeeks:
+        def bars(self, as_of, version, market, instrument, start, end, **page):
+            assert (as_of, version, market, instrument, start, end) == (
+                cutoff,
+                None,
+                0,
+                "002436",
+                week_ends[1],
+                week_ends[0],
+            )
+            offset = page["offset"]
+            assert page["limit"] == 1 and page["order"] == "desc"
+            row = dict(
+                market=market,
+                instrument=instrument,
+                trading_day=week_ends[offset],
+                version_identity=versions[offset],
+            )
+            return dict(rows=[row], total=2, version=None)
+
+        def weekly_evidence(self, rows):
+            return rows
+
+    service = StockWeekly(TwoWeeks(), lambda: cutoff)
+    arguments = dict(
+        market=0,
+        instrument="002436",
+        start=week_ends[1],
+        end=week_ends[0],
+        limit=1,
+        period="1w",
+    )
+    with client_for(lambda: nullcontext(service)) as client:
+        page_one = checked_json(client.get(path, params=arguments))
+        page_two = checked_json(
+            client.get(path, params=dict(arguments, as_of=page_one["as_of"], offset=1))
+        )
+    for index, page in enumerate((page_one, page_two)):
+        assert page["version"] is None and page["total"] == 2
+        assert page["rows"][0]["version"] == versions[index]
+        assert page["rows"][0]["trading_day"] == week_ends[index].isoformat()
+        assert page["next_offset"] == (1 if index == 0 else None)
+
+
 def test_compatibility_week_paths_are_get_only_and_need_read_session():
     with client_for() as client:
         checked_json(client.get(WEEKLY + "/help"))
