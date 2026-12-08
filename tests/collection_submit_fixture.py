@@ -188,6 +188,8 @@ class Host:
 
 app = FastAPI()
 calendar = None
+etf = None
+origin, peer = CANDIDATE_ORIGIN, "192.168.10.25"
 if family in {"tdx", "roster"}:
     runtime = DailyRuntime(
         TdxOptions(
@@ -211,6 +213,29 @@ elif family in {"calendar", "calendar-readonly"}:
         root, CANDIDATE_ORIGIN, read_only=family == "calendar-readonly"
     )
     app = calendar.app
+elif family in {
+    "etf-list",
+    "etf-list-disabled",
+    "etf-list-readonly",
+    "etf-list-browser",
+}:
+    from tests.tdx_etf_list_fixture import ORIGIN, Fixture
+
+    etf = Fixture(root)
+    origin, peer = ORIGIN, "127.0.0.1"
+    etf.source.available = family != "etf-list-disabled"
+    if family in {"etf-list-browser", "etf-list-readonly"}:
+        from tests.tdx_etf_list_fixture import KIND
+
+        if family == "etf-list-readonly":
+            etf.writer.submit("00000000-0000-4000-8000-000000003399")
+            assert etf.writer.run_next()["state"] == "COMPLETE"
+        else:
+            etf.writer = etf.rebuild(observe=False)
+            etf.writer.start()
+            atexit.register(etf.writer.close)
+        assert KIND == "etf-list"
+    app = etf.app(read_only=family == "etf-list-readonly")
 elif family == "financial":
     host = Host("financial")
     # Financial jobs retain their distinct nested command and result envelope.
@@ -266,9 +291,7 @@ else:
 
 held = {}
 
-with TestClient(
-    app, base_url=CANDIDATE_ORIGIN, client=("192.168.10.25", 1234)
-) as client:
+with TestClient(app, base_url=origin, client=(peer, 1234)) as client:
     for line in sys.stdin:
         req = json.loads(line)
         if req.get("control") == "inventory":
@@ -297,6 +320,8 @@ with TestClient(
             out = dict(status=200, body=directory(DirectoryQuery()).model_dump())
         elif calendar is not None and req.get("control"):
             out = dict(status=200, body=calendar.control(req))
+        elif etf is not None and req.get("control"):
+            out = dict(status=200, body=etf.control(req))
         elif req.get("control") == "clone":
             journal = runtime.jobs if family in {"tdx", "roster"} else host.journal
             job = dict(journal.read(req["id"]))
@@ -417,7 +442,7 @@ with TestClient(
                 req.get("method", "GET"),
                 req["path"],
                 json=req.get("body"),
-                headers={"Origin": CANDIDATE_ORIGIN, **req.get("headers", {})},
+                headers={"Origin": origin, **req.get("headers", {})},
             )
             out = dict(status=response.status_code, body=response.json())
         print(json.dumps(out), flush=True)

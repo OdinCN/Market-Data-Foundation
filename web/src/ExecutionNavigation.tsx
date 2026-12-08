@@ -45,6 +45,7 @@ export function ExecutionNavigation({
     async (signal) => {
       if (family && sameKey(family.asset, asset)) {
         const data = await family.readPeriodic(transport, signal);
+        if (data === null) return false;
         const entry = family.periodic(
           data,
           {

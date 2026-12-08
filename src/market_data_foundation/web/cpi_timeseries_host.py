@@ -106,6 +106,25 @@ class TimeSeriesPackages(PackageHost):
             for asset in view.assets:
                 revisions = []
                 for revision in asset.revisions:
+                    if (
+                        revision.definition_ref.identity
+                        == fund_roster_contract.DEFINITION.identity
+                        and getattr(self, "tdx_etf_list_write_bound", False)
+                    ):
+                        revision = revision.model_copy(
+                            update={
+                                "collect": Eligibility(
+                                    allowed=None,
+                                    reasons=[
+                                        "tdx_etf_list_status_checks_worker_and_capability"
+                                    ],
+                                ),
+                                "plan": Eligibility(
+                                    allowed=None,
+                                    reasons=["tdx_etf_list_strategy_read_required"],
+                                ),
+                            }
+                        )
                     if revision.definition_ref.identity == ashare_calendar.ASSET:
                         write_bound = getattr(self, "calendar_write_bound", False)
                         revision = revision.model_copy(
@@ -1515,23 +1534,50 @@ def create_timeseries_preview(
     tdx_workbench_read_session=None,
     tdx_execution_schema=None,
     tdx_workbench_schema=None,
+    tdx_etf_list_isolated=False,
+    tdx_etf_list_writer=None,
     dev_origin=CANDIDATE_ORIGIN,
     allow_unified_dev_macro_operations=False,
     **options,
 ):
     if enabled is not True:
         raise ValueError("cpi_timeseries_web_opt_in_required")
+    from market_data_foundation.canonical.model import require
     from market_data_foundation.web.pce_dev_host import (
         FULL_WORKBENCH_READ_ORIGIN,
         UNIFIED_DEV_ORIGIN,
+        isolated_etf_list_origin,
     )
 
     full_workbench_read_only = dev_origin == FULL_WORKBENCH_READ_ORIGIN
+    if tdx_etf_list_isolated or tdx_etf_list_writer is not None:
+        require(
+            tdx_etf_list_isolated is True and isolated_etf_list_origin(dev_origin),
+            "tdx_etf_list_write_requires_isolated_listener",
+        )
+        if tdx_etf_list_writer is not None:
+            from market_data_foundation.web.tdx_etf_list_api import (
+                PATHS as ETF_LIST_WRITE_PATHS,
+            )
+            from market_data_foundation.web.tdx_etf_list_api import (
+                admitted_etf_list_write,
+                etf_list_write_router,
+            )
+            from market_data_foundation.web.tdx_etf_list_write import EtfListWriter
+
+            require(
+                isinstance(tdx_etf_list_writer, EtfListWriter),
+                "tdx_etf_list_writer_required",
+            )
+            require(
+                fund_roster_read_session is None, "tdx_etf_list_read_binding_conflict"
+            )
+            fund_roster_read_session = tdx_etf_list_writer.fund_reader
     if type(tdx_stock_local_read) is not bool or (
         tdx_stock_local_read and not full_workbench_read_only
     ):
         raise ValueError("tdx_stock_local_read_requires_18768")
-    if full_workbench_read_only and (
+    if (full_workbench_read_only or tdx_etf_list_isolated) and (
         settings.package_config_save
         or tdx_runtime is not None
         or calendar_write_binding is not None
@@ -1562,7 +1608,11 @@ def create_timeseries_preview(
             for permission in ("allow_collect", "allow_source", "allow_strategy")
         )
     ):
-        raise ValueError("full_workbench_read_only_options")
+        raise ValueError(
+            "full_workbench_read_only_options"
+            if full_workbench_read_only
+            else "tdx_etf_list_isolated_options"
+        )
 
     if calendar_write_binding is not None:
         from market_data_foundation.web.ashare_calendar_write import (
@@ -1614,12 +1664,15 @@ def create_timeseries_preview(
         calendar_read_host is not None and calendar_read_host.calendar_scope is not None
     )
     runtime.packages.calendar_write_bound = calendar_write_binding is not None
+    runtime.packages.tdx_etf_list_write_bound = tdx_etf_list_writer is not None
     runtime.financial_options = financial_options
     runtime.packages.financial_options = financial_options
     # No legacy CPI scope is installed. Its old endpoint remains unconfigured;
     # new data never traverses the old canonical schema or publication model.
     app = create_app(package_host=runtime.packages)
     app.state.mdf_dev_read_origin = dev_origin
+    app.state.mdf_etf_list_isolated = tdx_etf_list_isolated
+    app.state.tdx_etf_list_writer = tdx_etf_list_writer
     app.state.mdf_unified_dev_macro_operations = allow_unified_dev_macro_operations
     add_read_routes(app, runtime.scopes["pce"], runtime.clock, write_eligible=False)
 
@@ -1723,7 +1776,12 @@ def create_timeseries_preview(
         index_roster_read_session=index_roster_read_session,
         workbench_session=tdx_workbench_read_session,
         calendar_host=calendar_read_host,
+        etf_list=tdx_etf_list_writer,
     )
+    if tdx_etf_list_writer is not None:
+        app.include_router(
+            etf_list_write_router(tdx_etf_list_writer, origin=dev_origin)
+        )
     app.include_router(
         catalog_router(
             read_session=index_roster_read_session, strategy_path=strategy_path
@@ -1734,7 +1792,11 @@ def create_timeseries_preview(
 
     app.include_router(
         fund_roster_router(
-            read_session=fund_roster_read_session, strategy_path=strategy_path
+            read_session=fund_roster_read_session,
+            strategy_path=strategy_path,
+            collection_status=tdx_etf_list_writer.status
+            if tdx_etf_list_writer is not None
+            else None,
         )
     )
     from market_data_foundation.web.tdx_index_kline_api import kline_router
@@ -1776,16 +1838,34 @@ def create_timeseries_preview(
     app.state.tdx_runtime = tdx_runtime
     app.state.calendar_write_binding = calendar_write_binding
     app.state.timeseries_runtime = runtime
-    if full_workbench_read_only:
+    if full_workbench_read_only or tdx_etf_list_isolated:
         app.router.routes[:] = [
             route
             for route in app.router.routes
             if getattr(route, "methods", None) is None
             or route.methods <= {"GET", "HEAD"}
+            or (
+                tdx_etf_list_writer is not None
+                and route.methods == {"POST"}
+                and route.path in ETF_LIST_WRITE_PATHS
+            )
         ]
 
     @app.middleware("http")
     async def boundary(request, call_next):
+        if tdx_etf_list_isolated and request.method not in {"GET", "HEAD"}:
+            if tdx_etf_list_writer is not None and admitted_etf_list_write(
+                request, origin=dev_origin
+            ):
+                return await call_next(request)
+            return JSONResponse(
+                dict(status="NOT_AVAILABLE", classification="method_not_allowed"),
+                405,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         if full_workbench_read_only and not admitted(request, origin=dev_origin):
             read_method = request.method in {"GET", "HEAD"}
             return JSONResponse(

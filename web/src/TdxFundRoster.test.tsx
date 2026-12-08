@@ -257,7 +257,7 @@ it("registers in the catalog and opens query and API help without collection or 
                     definition_ref: asset,
                     capability_enabled: true,
                     source_entries: [],
-                    collect: { eligible: false },
+                    collect: { allowed: false },
                     plan: { eligible: false },
                   },
                 ],
@@ -286,10 +286,10 @@ it("registers in the catalog and opens query and API help without collection or 
     false,
   );
   expect(queries).toHaveLength(1);
-  expect(READ_ONLY_RUNTIME_ASSET_READERS).toContain(TDX_FUND_ROSTER_READER);
+  expect(READ_ONLY_RUNTIME_ASSET_READERS).not.toContain(TDX_FUND_ROSTER_READER);
   expect(
     RUNTIME_FAMILIES.some((family) => family.asset.identity === asset.identity),
-  ).toBe(false);
+  ).toBe(true);
 });
 
 it("restores a dated version deep link and releases its pins when switching to latest", async () => {
@@ -350,7 +350,7 @@ it("opens an actual App historical link, pins pagination and updates the same as
                     definition_ref: asset,
                     capability_enabled: true,
                     source_entries: [],
-                    collect: { eligible: false },
+                    collect: { allowed: false },
                     plan: { eligible: false },
                   },
                 ],

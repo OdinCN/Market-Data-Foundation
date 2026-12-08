@@ -16,8 +16,10 @@ Read-only assets register in `READ_ONLY_RUNTIME_ASSET_READERS`. ETF native day/w
 `period`; their local-only assembly and bounded compatibility are documented in
 [etf-native-local-read.md](etf-native-local-read.md). The exchange fund
 directory uses `mdf.market.tdx.etf.directory@r1` and the existing ETF list read
-paths, with no collection registration. Its bounded compatibility and temporal
-identity rules are documented in [exchange-fund-roster-read.md](exchange-fund-roster-read.md).
+paths. The optional isolated ETF list executor registers the same asset in
+\`RUNTIME_FAMILIES\`; the ordinary catalog exposes a collection entry only for
+the isolated write binding. Its read compatibility and temporal identity rules
+are documented in [exchange-fund-roster-read.md](exchange-fund-roster-read.md).
 
 `RuntimeAssets` owns catalog search, package filtering, selection and expansion.
 `FamilyAssetReader` owns the normal query/API tabs. `CollectionWorkbench` owns
