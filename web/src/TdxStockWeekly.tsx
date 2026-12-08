@@ -100,11 +100,6 @@ function pinsMatch(data: Pins, params: URLSearchParams) {
   );
 }
 
-function pin(params: URLSearchParams, publication: Pins) {
-  params.set("as_of", publication.as_of);
-  if (publication.version) params.set("version", publication.version);
-}
-
 function BarEvidence({ row }: { row: Bar }) {
   const nativeFields = [
     ["OPEN", row.open, row.native_price_unit],
@@ -211,6 +206,7 @@ export function TdxStockWeeklyQuery({
   route,
 }: FamilyProps) {
   const routeTime = route.fields.get("as_of") ?? "";
+  const version = route.fields.get("version");
   const [mode, setMode] = useState<Mode>("range");
   const [market, setMarket] = useState("all");
   const [search, setSearch] = useState("");
@@ -227,7 +223,7 @@ export function TdxStockWeeklyQuery({
   );
   const [pickerPage, setPickerPage] = useState<{
     offset: number;
-    fixed: Pins;
+    asOf: string;
   } | null>(null);
   const [result, setResult] = useState<Result | null>(null);
   const [exchange, setExchange] = useState<CpiHttpExchange | null>(null);
@@ -253,8 +249,9 @@ export function TdxStockWeeklyQuery({
     offset: String(pickerPage?.offset ?? 0),
   });
   if (market !== "all") pickerFields.set("market", market);
-  if (asOf) pickerFields.set("as_of", asOf);
-  if (pickerPage) pin(pickerFields, pickerPage.fixed);
+  const pickerCutoff = pickerPage?.asOf ?? asOf;
+  if (pickerCutoff) pickerFields.set("as_of", pickerCutoff);
+  if (version) pickerFields.set("version", version);
   const pickerPath = prefix + "/instruments?" + pickerFields;
   const picker = useVisiblePolling(
     async (signal) => {
@@ -297,8 +294,9 @@ export function TdxStockWeeklyQuery({
     offset: "0",
     local_only: "true",
   });
-  if (asOf) params.set("as_of", asOf);
-  if (!cross && picker.data) pin(params, picker.data);
+  const queryCutoff = (!cross && picker.data?.as_of) || asOf;
+  if (queryCutoff) params.set("as_of", queryCutoff);
+  if (version) params.set("version", version);
   if (!cross && member) {
     params.set("market", String(member.market));
     params.set("instrument", member.instrument);
@@ -340,7 +338,7 @@ export function TdxStockWeeklyQuery({
     active.current = controller;
     const fields = new URLSearchParams(params);
     fields.set("offset", String(offset));
-    if (paging && result) pin(fields, result);
+    if (paging && result) fields.set("as_of", result.as_of);
     const path = queryPath + "?" + fields;
     setBusy(true);
     setError("");
@@ -486,7 +484,7 @@ export function TdxStockWeeklyQuery({
               onPage={(offset) => {
                 if (!picker.data) return;
                 resetStock();
-                setPickerPage({ offset, fixed: picker.data });
+                setPickerPage({ offset, asOf: picker.data.as_of });
               }}
             />
           )}
