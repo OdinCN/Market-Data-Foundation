@@ -1,9 +1,9 @@
-"""Retained GetGbbq responses and commit-bound reads for the offline pilot."""
+"""Retained GetGbbq responses and commit-bound reads."""
 
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,27 +12,20 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import tuple_row
 
 from market_data_foundation.canonical.model import require
+from market_data_foundation.historical.tdx_p0_roster import a_share
+from market_data_foundation.historical.tdx_p0_source import encoded, verify_wire
+from market_data_foundation.runtime.tdx_watchlist import V100_DRIVER_SDK_RELEASE
 from market_data_foundation.storage import tdx_kline_visibility
 
 EVIDENCE_FAMILY = "tdx-getgbbq"
 _SDK_VERSION = "v0.0.87"
 _SDK_COMMIT = "51c1ed51020fa43727300339dd92cbecf06a7d2e"
-# Only these retained v0.0.87 results are admitted by the offline adapter.
+# The original v0.0.87 ledger identifies historical samples, not the universe.
 _LEDGER_SHA256 = "d0ef9a2b0a57f75e0c9ea29d5f002acf36487b738576f8d0d6d94d354b0f542c"
-_OBSERVATION_WINDOW = (
-    "2026-10-11T08:24:47.733257963Z",
-    "2026-10-11T08:25:01.261132248Z",
+_V100_VERSION, _V100_COMMIT = (
+    V100_DRIVER_SDK_RELEASE.split()[1].split("+", 1)[0].split("@")
 )
-_SAMPLES = {
-    "stock:sh600519": (
-        45,
-        "e79eb727d6162a3761f1bfe014c8427ccb960539a2e31afb3049bc9aa2d0e648",
-    ),
-    "stock:sz000001": (
-        81,
-        "39e7b89501f6f510a46ec2b2f38de29229cd3804b07a2b274bff615181fb2b09",
-    ),
-}
+MARKETS = ("sz", "sh", "bj")
 _NUMBERS = ("C1", "C2", "C3", "C4")
 _NATIVE_FIELDS = {"Code", "Time", "Category", *_NUMBERS}
 _SQL = (
@@ -54,10 +47,18 @@ class RetainedSnapshot:
     ledger_sha256: str
     observed_from: str
     observed_through: str
+    evidence: bytes
 
     @property
     def version_id(self):
-        return f"tdx-gbbq-v0087-{self.raw_sha256}"
+        if self.sdk_version == _SDK_VERSION:
+            return f"tdx-gbbq-v0087-{self.raw_sha256}"
+        identity = encoded([self.security_id, self.raw_sha256, self.ledger_sha256])
+        return "tdx-gbbq-v100-" + hashlib.sha256(identity).hexdigest()
+
+    @property
+    def event_count(self):
+        return json.loads(self.raw_payload)["Count"]
 
     def _record(self):
         return (
@@ -93,8 +94,10 @@ def _instant(value):
 
 def _validate_payload(raw_payload, security_id, source_code):
     require(
-        security_id in _SAMPLES and security_id == f"stock:{source_code}",
-        "tdx_gbbq_unsupported_retained_symbol",
+        security_id == f"stock:{source_code}"
+        and source_code[:2] in MARKETS
+        and a_share(MARKETS.index(source_code[:2]), source_code[2:]),
+        "tdx_gbbq_wrong_market_or_code",
     )
     document = json.loads(raw_payload, parse_float=Decimal)
     require(isinstance(document, dict), "tdx_gbbq_bad_response")
@@ -102,7 +105,7 @@ def _validate_payload(raw_payload, security_id, source_code):
     require(
         type(document.get("Count")) is int
         and isinstance(events, list)
-        and document["Count"] == len(events) == _SAMPLES[security_id][0],
+        and document["Count"] == len(events),
         "tdx_gbbq_bad_event_count",
     )
     for event in events:
@@ -114,21 +117,34 @@ def _validate_payload(raw_payload, security_id, source_code):
         _instant(event["Time"])
         require(
             type(event["Category"]) is int
-            and all(type(event[key]) in {Decimal, int} for key in _NUMBERS),
+            and all(
+                type(event[key]) is int
+                or (isinstance(event[key], Decimal) and event[key].is_finite())
+                for key in _NUMBERS
+            ),
             "tdx_gbbq_bad_native_value",
         )
+    return document["Count"]
 
 
 def load_retained(source_directory, symbol):
     """Verify old decoded SDK bytes against their original batch ledger."""
-    require(symbol in _SAMPLES, "tdx_gbbq_unsupported_retained_symbol")
     source_code = symbol.removeprefix("stock:")
-    case_name = f"gbbq_{source_code}"
+    require(
+        source_code[:2] in MARKETS
+        and a_share(MARKETS.index(source_code[:2]), source_code[2:]),
+        "tdx_gbbq_wrong_market_or_code",
+    )
     directory = Path(source_directory)
-    ledger_bytes = (directory / "ledger.json").read_bytes()
-    ledger_sha256 = hashlib.sha256(ledger_bytes).hexdigest()
+    evidence = (directory / "ledger.json").read_bytes()
+    original = (directory / f"gbbq_{source_code}.json").read_bytes()
+    return _legacy_snapshot(symbol, source_code, original, evidence)
+
+
+def _legacy_snapshot(symbol, source_code, original, evidence):
+    ledger_sha256 = hashlib.sha256(evidence).hexdigest()
     require(ledger_sha256 == _LEDGER_SHA256, "tdx_gbbq_ledger_digest_mismatch")
-    ledger = json.loads(ledger_bytes)
+    ledger = json.loads(evidence)
     require(
         ledger.get("version") == _SDK_VERSION and ledger.get("commit") == _SDK_COMMIT,
         "tdx_gbbq_wrong_sdk",
@@ -136,23 +152,23 @@ def load_retained(source_directory, symbol):
     observed_from = ledger["started"]
     observed_through = ledger["completed"]
     require(
-        (observed_from, observed_through) == _OBSERVATION_WINDOW,
-        "tdx_gbbq_observation_window_mismatch",
+        _instant(observed_from) <= _instant(observed_through), "tdx_gbbq_clock_order"
     )
-    cases = [case for case in ledger["cases"] if case.get("name") == case_name]
+    cases = [
+        case for case in ledger["cases"] if case.get("name") == f"gbbq_{source_code}"
+    ]
     require(len(cases) == 1, "tdx_gbbq_case_not_identified")
-    original = (directory / f"{case_name}.json").read_bytes()
     digest = hashlib.sha256(original).hexdigest()
+    payload = original.decode("utf-8")
+    count = _validate_payload(payload, symbol, source_code)
     case = cases[0]
     require(
         case.get("status") == "OK"
         and case.get("bytes") == len(original)
-        and case.get("sha256") == digest == _SAMPLES[symbol][1]
-        and case.get("rows") == _SAMPLES[symbol][0],
+        and case.get("sha256") == digest
+        and case.get("rows") == count,
         "tdx_gbbq_case_evidence_mismatch",
     )
-    payload = original.decode("utf-8")
-    _validate_payload(payload, symbol, source_code)
     return RetainedSnapshot(
         symbol,
         source_code,
@@ -163,6 +179,62 @@ def load_retained(source_directory, symbol):
         ledger_sha256,
         observed_from,
         observed_through,
+        evidence,
+    )
+
+
+def source_snapshot(outcome, market, instrument):
+    """Admit a single v1 response bound to its requested market and code."""
+    evidence = encoded(outcome["row"])
+    require(
+        hashlib.sha256(evidence).hexdigest() == outcome["sha256"],
+        "tdx_gbbq_response_digest_mismatch",
+    )
+    return _source_snapshot(market, instrument, evidence)
+
+
+def _source_snapshot(market, instrument, evidence):
+    require(
+        type(market) is int
+        and 0 <= market < len(MARKETS)
+        and a_share(market, instrument),
+        "tdx_gbbq_wrong_market_or_code",
+    )
+    row = json.loads(evidence)
+    request = row["request"]
+    require(
+        row.get("classification") == "retained_raw"
+        and row.get("sdk_release") == V100_DRIVER_SDK_RELEASE
+        and request.get("operation") == "GetGbbq"
+        and request.get("market") == market
+        and request.get("code") == instrument
+        and request.get("start") == request.get("count") == 0,
+        "tdx_gbbq_response_binding",
+    )
+    verify_wire(row)
+    source_code = MARKETS[market] + instrument
+    symbol = f"stock:{source_code}"
+    payload = row["source_projection_json"]
+    _validate_payload(payload, symbol, source_code)
+    require(
+        json.loads(payload) == row["source_projection"], "tdx_gbbq_projection_drift"
+    )
+    observed_from, observed_through = row["requested_at"], row["received_at"]
+    require(
+        _instant(observed_from) <= _instant(observed_through) <= datetime.now(UTC),
+        "tdx_gbbq_clock_order",
+    )
+    return RetainedSnapshot(
+        symbol,
+        source_code,
+        hashlib.sha256(payload.encode()).hexdigest(),
+        payload,
+        _V100_VERSION,
+        _V100_COMMIT,
+        hashlib.sha256(evidence).hexdigest(),
+        observed_from,
+        observed_through,
+        evidence,
     )
 
 
@@ -172,17 +244,20 @@ def publish_retained(connection, schema, snapshot):
         connection.info.transaction_status == TransactionStatus.IDLE,
         "tdx_gbbq_requires_idle_publication",
     )
-    _validate_payload(snapshot.raw_payload, snapshot.security_id, snapshot.source_code)
-    require(
-        snapshot.sdk_version == _SDK_VERSION
-        and snapshot.sdk_commit == _SDK_COMMIT
-        and snapshot.ledger_sha256 == _LEDGER_SHA256
-        and hashlib.sha256(snapshot.raw_payload.encode()).hexdigest()
-        == snapshot.raw_sha256
-        == _SAMPLES[snapshot.security_id][1]
-        and (snapshot.observed_from, snapshot.observed_through) == _OBSERVATION_WINDOW,
-        "tdx_gbbq_snapshot_evidence_mismatch",
-    )
+    if snapshot.sdk_version == _SDK_VERSION:
+        proved = _legacy_snapshot(
+            snapshot.security_id,
+            snapshot.source_code,
+            snapshot.raw_payload.encode(),
+            snapshot.evidence,
+        )
+    else:
+        proved = _source_snapshot(
+            MARKETS.index(snapshot.source_code[:2]),
+            snapshot.source_code[2:],
+            snapshot.evidence,
+        )
+    require(proved == snapshot, "tdx_gbbq_snapshot_evidence_mismatch")
     table = sql.Identifier(schema, "tdx_corporate_action_snapshots")
     columns = sql.SQL(
         "security_id,source_code,raw_sha256,raw_payload,sdk_version,sdk_commit,"
@@ -256,23 +331,34 @@ def query_retained(connection, schema, security_id, cutoff, version=None):
                     'security_id', request.security_id,
                     'as_of', request.cutoff,
                     'version', selected.version_id,
-                    'coverage', CASE WHEN selected.version_id IS NULL
-                                     THEN 'not_retained' ELSE 'retained_sample' END,
+                    'coverage', CASE
+                        WHEN selected.version_id IS NULL THEN 'not_retained'
+                        WHEN selected.sdk_version <> 'v1.0.0' THEN 'retained_sample'
+                        WHEN selected.raw_payload::json->>'Count' = '0'
+                            THEN 'source_no_events'
+                        ELSE 'source_events'
+                    END,
                     'provider_requests', 0,
                     'visible_at', selected.visible_at,
                     'committed_at', selected.committed_at,
                     'source', CASE WHEN selected.version_id IS NOT NULL
                         THEN json_build_object(
                             'operation', 'GetGbbq',
-                            'form', 'retained_decoded_response',
+                            'form', CASE WHEN selected.sdk_version='v1.0.0'
+                                         THEN 'retained_wire_projection'
+                                         ELSE 'retained_decoded_response' END,
                             'sdk_version', selected.sdk_version,
                             'sdk_commit', selected.sdk_commit,
                             'raw_sha256', selected.raw_sha256,
                             'ledger_sha256', selected.ledger_sha256,
-                            'file', 'gbbq_' || selected.source_code || '.json',
+                            'file', CASE WHEN selected.sdk_version <> 'v1.0.0'
+                                         THEN 'gbbq_' || selected.source_code || '.json'
+                                         END,
                             'observed_from', selected.observed_from,
                             'observed_through', selected.observed_through,
-                            'observation_scope', 'batch_window'
+                            'observation_scope', CASE WHEN selected.sdk_version='v1.0.0'
+                                                      THEN 'request_window'
+                                                      ELSE 'batch_window' END
                         ) END,
                     'rows', coalesce((
                         SELECT json_agg(json_build_object(

@@ -7,11 +7,11 @@ from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import JSONResponse
 from psycopg.pq import TransactionStatus
 
-from market_data_foundation.storage.tdx_corporate_actions import query_retained
+from market_data_foundation.historical.tdx_p0_roster import a_share
+from market_data_foundation.storage.tdx_corporate_actions import MARKETS, query_retained
 
 _STOCK_ID = re.compile(r"stock:(sh|sz|bj)([0-9]{6})")
-_RETAINED_MARKETS = {"600519": "sh", "000001": "sz"}
-_VERSION = re.compile(r"tdx-gbbq-v0087-[0-9a-f]{64}")
+_VERSION = re.compile(r"tdx-gbbq-(?:v0087|v100)-[0-9a-f]{64}")
 
 
 def corporate_actions_router(read_connection, schema):
@@ -23,9 +23,7 @@ def corporate_actions_router(read_connection, schema):
         security_id: str, as_of: str | None = None, version: str | None = None
     ) -> Response:
         identity = _STOCK_ID.fullmatch(security_id)
-        if identity is None or identity[1] != _RETAINED_MARKETS.get(
-            identity[2], identity[1]
-        ):
+        if identity is None or not a_share(MARKETS.index(identity[1]), identity[2]):
             raise HTTPException(400, "invalid_security_identity")
         if version is not None and _VERSION.fullmatch(version) is None:
             raise HTTPException(400, "invalid_version")

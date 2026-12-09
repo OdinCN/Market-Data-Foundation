@@ -50,6 +50,9 @@ def request_wire(request: Request | None, index: int) -> bytes:
         kind, payload = 0x044E, bytes((request.market, 0, 0x75, 0xC7, 0x33, 1))
     elif request.operation == "GetCode":
         kind, payload = 0x0450, struct.pack("<HH", request.market, request.start)
+    elif request.operation == "GetGbbq":
+        kind = 0x000F
+        payload = bytes((1, 0, request.market)) + request.code.encode("ascii")
     else:
         kind = 0x052D
         payload = (

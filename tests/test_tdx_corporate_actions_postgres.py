@@ -24,9 +24,9 @@ def test_getgbbq_pinned_and_as_of_survive_sealing_with_narrow_read_grants():
     if not dsn:
         pytest.skip("requires a disposable local PostgreSQL cluster")
 
-    body = '{"List":[{"Code":"sz123456","Time":"2026-01-05","Category":1,"C1":1}]}'
+    body = '{"List":[{"Code":"sz002999","Time":"2026-01-05","Category":1,"C1":1}]}'
     digest = hashlib.sha256(body.encode()).hexdigest()
-    security = "stock:sz123456"
+    security = "stock:sz002999"
     version = "tdx-gbbq-v0087-" + digest
     schema = "gbbq_asof_test"
     role = "gbbq_asof_reader"
@@ -79,7 +79,7 @@ def test_getgbbq_pinned_and_as_of_survive_sealing_with_narrow_read_grants():
                        (version_id, security_id, source_code, raw_sha256, raw_payload,
                         sdk_version, sdk_commit, ledger_sha256, observed_from,
                         observed_through)
-                       VALUES (%s, %s, 'sz123456', %s, %s,
+                       VALUES (%s, %s, 'sz002999', %s, %s,
                                'fixture', 'fixture', 'fixture',
                                'fixture', 'fixture')""",
                     (version, security, digest, body),
