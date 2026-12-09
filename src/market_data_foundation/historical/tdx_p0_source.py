@@ -32,6 +32,13 @@ from market_data_foundation.runtime.tdx_watchlist import (
 DAILY_DRIVER_SHA256 = "6b2dbab3a1726bfd45c04d882b74fd47c51971c9ff1bc6b11a180f99fc9c0102"
 
 
+# SDK v1.0.0 can leave its MConnect reply (type 0x000d, ID 0) in the
+# GetGbbq buffer. Admit only the exact acknowledgement observed in LIVE3.
+_GBBQ_CONNECT_ACK_SHA256 = (
+    "5cb034f54fc80586dec75879b49dc6d10188d69b97b2ff484972651dc0296ae5"
+)
+
+
 class TdxError(Exception):
     def __init__(self, classification):
         self.classification = classification
@@ -84,6 +91,12 @@ def verify_wire(row):
     raw = base64.b64decode(row["response_wire"] or "", validate=True)
     requests = frames(sent)
     responses = frames(raw, True)
+    if (
+        row["request"]["operation"] == "GetGbbq"
+        and len(responses) == 2
+        and sha256(responses[0]).hexdigest() == _GBBQ_CONNECT_ACK_SHA256
+    ):
+        responses = responses[1:]
     by_id = {struct.unpack_from("<I", f, 5)[0]: f for f in responses}
     for request in requests:
         response = by_id.get(struct.unpack_from("<I", request, 1)[0])
