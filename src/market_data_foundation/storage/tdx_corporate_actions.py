@@ -234,15 +234,11 @@ def query_retained(connection, schema, security_id, cutoff, version=None):
                 ),
                 proved AS (
                     SELECT snapshot.*, proof.at AS committed_at,
-                           evidence.independently_observed_at AS commit_observed_at,
                            greatest(snapshot.logical_registered_at,proof.at)
                                AS visible_at
                     FROM request
                     JOIN {s}.tdx_corporate_action_snapshots snapshot
                       ON snapshot.security_id=request.security_id
-                    JOIN {s}.kline_commit_evidence evidence
-                      ON evidence.family=request.evidence_family
-                     AND evidence.version_id=snapshot.version_id
                     CROSS JOIN LATERAL (
                         SELECT {s}.kline_visible_at(
                             request.evidence_family,snapshot.version_id,NULL
@@ -265,7 +261,6 @@ def query_retained(connection, schema, security_id, cutoff, version=None):
                     'provider_requests', 0,
                     'visible_at', selected.visible_at,
                     'committed_at', selected.committed_at,
-                    'commit_observed_at', selected.commit_observed_at,
                     'source', CASE WHEN selected.version_id IS NOT NULL
                         THEN json_build_object(
                             'operation', 'GetGbbq',
