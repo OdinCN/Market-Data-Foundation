@@ -1,3 +1,5 @@
+import base64
+import struct
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -8,6 +10,8 @@ import pytest
 from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import tdx_corporate_action_jobs as jobs
 from market_data_foundation.historical.tdx_p0_source import TdxError, encoded
+from market_data_foundation.qualification.tdx_market_evidence import request_wire
+from market_data_foundation.runtime.tdx_watchlist import V100_DRIVER_SDK_RELEASE
 
 _RUN = "61695c90-62aa-478c-81c0-5d3710d406c1"
 _CUTOFF = datetime(2026, 12, 9, 10, tzinfo=UTC)
@@ -65,6 +69,43 @@ class _Source:
             self.fail_once = None
             raise TdxError("source_failed")
         row = {"code": code, "event_count": int(code != "000001")}
+        return {"row": row, "sha256": sha256(encoded(row)).hexdigest()}
+
+
+class _EmptyResponseSource:
+    def __init__(self, echoes):
+        self.echoes = echoes
+        self.requests = []
+
+    def request(self, operation, market, *, code):
+        assert operation == "GetGbbq"
+        key = market, code
+        self.requests.append(key)
+        request = dict(operation=operation, market=market, code=code, start=0, count=0)
+        sent = request_wire(SimpleNamespace(**request), 1)
+        identity = self.echoes.get(key, bytes((market,)) + code.encode("ascii"))
+        payload = sent[12:14] + identity + bytes(2)
+        header = struct.pack(
+            "<4sBIxHHH",
+            bytes.fromhex("b1cb7400"),
+            0x1C,
+            struct.unpack_from("<I", sent, 1)[0],
+            0x000F,
+            len(payload),
+            len(payload),
+        )
+        projection = {"Count": 0, "List": []}
+        row = {
+            "request": request,
+            "classification": "retained_raw",
+            "sdk_release": V100_DRIVER_SDK_RELEASE,
+            "requested_at": "2026-01-12T01:00:00+00:00",
+            "received_at": "2026-01-12T01:00:01+00:00",
+            "request_wire": base64.b64encode(sent).decode(),
+            "response_wire": base64.b64encode(header + payload).decode(),
+            "source_projection": projection,
+            "source_projection_json": encoded(projection).decode(),
+        }
         return {"row": row, "sha256": sha256(encoded(row)).hexdigest()}
 
 
@@ -141,6 +182,66 @@ def test_frozen_roster_has_separate_coverage_states_on_resume(
     assert len(source.requests) == 6
     with pytest.raises(ContractError, match="getgbbq_roster_changed"):
         jobs.run_getgbbq_batch(**dict(options, snapshot_id="a-different-roster"))
+
+
+def test_empty_response_requires_security_identity_before_completion(
+    tmp_path, monkeypatch
+):
+    source = _EmptyResponseSource(
+        {(0, "002436"): bytes((0,)) + b"002437", (1, "600519"): bytes(7)}
+    )
+    published = []
+
+    def publish(db, schema, snapshot):
+        assert snapshot.event_count == 0
+        published.append(snapshot.security_id)
+
+    monkeypatch.setattr(jobs, "publish_retained", publish)
+    options = _options(tmp_path, source)
+    first = {
+        row["instrument"]: row
+        for row in jobs.run_getgbbq_batch(**options)["securities"]
+    }
+    for instrument in ("000001", "920656"):
+        assert first[instrument]["state"] == "no_events"
+        assert first[instrument]["version"].startswith("tdx-gbbq-v100-")
+    for instrument in ("002436", "600519"):
+        pending = first[instrument]
+        assert pending["state"] == "failed"
+        assert pending["stage"] == "validation"
+        assert pending["classification"] == "tdx_gbbq_empty_identity_unverified"
+        assert pending["attempts"] == 1
+        assert "version" not in pending
+    assert published == ["stock:sz000001", "stock:bj920656"]
+
+    source.echoes.clear()
+    resumed = jobs.run_getgbbq_batch(**options)
+    outcomes = {
+        row["instrument"]: (row["state"], row["attempts"])
+        for row in resumed["securities"]
+    }
+    assert outcomes == {
+        "000001": ("no_events", 1),
+        "002436": ("no_events", 2),
+        "600519": ("no_events", 2),
+        "920656": ("no_events", 1),
+    }
+    assert source.requests == [
+        (0, "000001"),
+        (0, "002436"),
+        (1, "600519"),
+        (2, "920656"),
+        (0, "002436"),
+        (1, "600519"),
+    ]
+    assert published == [
+        "stock:sz000001",
+        "stock:bj920656",
+        "stock:sz002436",
+        "stock:sh600519",
+    ]
+    assert jobs.run_getgbbq_batch(**options) == resumed
+    assert len(source.requests) == 6
 
 
 def test_publication_failure_resumes_from_the_same_response(

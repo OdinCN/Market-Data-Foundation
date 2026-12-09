@@ -145,6 +145,12 @@ def verify_wire(row):
                 "tdx_gbbq_wire_count_drift",
             )
             identity = bytes((request["market"],)) + request["code"].encode("ascii")
+            # With no event rows, only the response's echoed identity can
+            # establish which security has no events.
+            require(
+                count > 0 or payload[2:9] == identity,
+                "tdx_gbbq_empty_identity_unverified",
+            )
             require(
                 all(
                     payload[at : at + 7] == identity
