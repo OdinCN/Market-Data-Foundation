@@ -1,5 +1,6 @@
 import base64
 import struct
+import zlib
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 
 from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import tdx_corporate_action_jobs as jobs
+from market_data_foundation.historical import tdx_p0_source as wire
 from market_data_foundation.historical.tdx_p0_source import TdxError, encoded
 from market_data_foundation.qualification.tdx_market_evidence import request_wire
 from market_data_foundation.runtime.tdx_watchlist import V100_DRIVER_SDK_RELEASE
@@ -107,6 +109,83 @@ class _EmptyResponseSource:
             "source_projection_json": encoded(projection).decode(),
         }
         return {"row": row, "sha256": sha256(encoded(row)).hexdigest()}
+
+
+@pytest.fixture
+def connect_ack(monkeypatch):
+    info = b"SDK connection info (test fixture)".ljust(121, bytes(1))
+    monkeypatch.setattr(wire, "_GBBQ_CONNECT_INFO_SHA256", sha256(info).hexdigest())
+
+    def frame(compressed, *, msg_id=0):
+        header = struct.pack(
+            "<4sBIxHHH",
+            bytes.fromhex("b1cb7400"),
+            0x1C,
+            msg_id,
+            0x000D,
+            len(compressed),
+            189,
+        )
+        return header + compressed
+
+    return info, frame
+
+
+def test_getgbbq_connect_ack_allows_opaque_payload_variation(connect_ack):
+    info, frame = connect_ack
+    row = _EmptyResponseSource({}).request("GetGbbq", 2, code="920656")["row"]
+    business = base64.b64decode(row["response_wire"])
+    ack = frame(zlib.compress(bytes(68) + info))
+    changed_ack = frame(zlib.compress(bytes(range(68)) + info, level=1))
+    assert len(ack) != len(changed_ack)
+    for response in (business, ack + business, changed_ack + business):
+        observation = dict(row, response_wire=base64.b64encode(response).decode())
+        assert wire.verify_wire(observation)[1] == response
+
+
+def test_getgbbq_connect_ack_preserves_rejection_boundaries(connect_ack):
+    info, frame = connect_ack
+    row = _EmptyResponseSource({}).request("GetGbbq", 2, code="920656")["row"]
+    business = base64.b64decode(row["response_wire"])
+    compressed = zlib.compress(bytes(68) + info)
+    ack = frame(compressed)
+    wrong_business_id = business[:5] + struct.pack("<I", 7) + business[9:]
+    cases = [
+        (ack, "tdx_response_missing"),
+        (b"", "tdx_response_missing"),
+        (ack + ack + business, "tdx_gbbq_wire_count_drift"),
+        (ack + business + business, "tdx_gbbq_wire_count_drift"),
+        (business + ack, "tdx_gbbq_wire_count_drift"),
+        (frame(compressed, msg_id=9) + business, "tdx_gbbq_wire_count_drift"),
+        (frame(compressed[:-1]) + business, "tdx_gbbq_wire_count_drift"),
+        (frame(compressed + b"x") + business, "tdx_gbbq_wire_count_drift"),
+        (
+            frame(zlib.compress(bytes(68) + info + b"x")) + business,
+            "tdx_gbbq_wire_count_drift",
+        ),
+        (
+            frame(zlib.compress(bytes(68) + info[:-1] + b"x")) + business,
+            "tdx_gbbq_wire_count_drift",
+        ),
+        (ack + wrong_business_id, "tdx_response_missing"),
+    ]
+    for response, classification in cases:
+        observation = dict(row, response_wire=base64.b64encode(response).decode())
+        with pytest.raises(ContractError, match=classification):
+            wire.verify_wire(observation)
+
+
+@pytest.mark.parametrize("echo", [bytes(7), b"\x01920656", b"\x02920319"])
+def test_getgbbq_connect_ack_does_not_supply_empty_response_identity(connect_ack, echo):
+    info, frame = connect_ack
+    source = _EmptyResponseSource({(2, "920656"): echo})
+    row = source.request("GetGbbq", 2, code="920656")["row"]
+    ack = frame(zlib.compress(bytes(68) + info))
+    row["response_wire"] = base64.b64encode(
+        ack + base64.b64decode(row["response_wire"])
+    ).decode()
+    with pytest.raises(ContractError, match="tdx_gbbq_empty_identity_unverified"):
+        wire.verify_wire(row)
 
 
 def _options(tmp_path, source, store=None):
