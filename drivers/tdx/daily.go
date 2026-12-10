@@ -41,9 +41,15 @@ func (r dailyRequest) valid() bool {
 		return r.Market < 2 && r.Code == "" && r.Count == 1000
 	case "GetBJDirectory":
 		return r.Market == 2 && r.Code == "" && r.Start == 0 && r.Count == 0
-	case "GetKline":
+	case "GetKline", "GetGbbq":
 		prefix := []string{`^(000|001|002|003|300|301|302)[0-9]{3}$`, `^(600|601|603|605|688)[0-9]{3}$`, `^(4|8|92)[0-9]{4,5}$`}[r.Market]
-		return len(r.Code) == 6 && regexp.MustCompile(prefix).MatchString(r.Code) && r.Count >= 1 && r.Count <= 800
+		if len(r.Code) != 6 || !regexp.MustCompile(prefix).MatchString(r.Code) {
+			return false
+		}
+		if r.Operation == "GetGbbq" {
+			return r.Start == 0 && r.Count == 0
+		}
+		return r.Count >= 1 && r.Count <= 800
 	}
 	return false
 }
@@ -167,6 +173,8 @@ func dailyDispatch() bool {
 			result, e = sdk.GetCodeAll(protocol.Exchange(2))
 		case "GetKline":
 			result, e = sdk.GetKline(protocol.TypeKlineDay, []string{"sz", "sh", "bj"}[r.Market]+r.Code, uint16(r.Start), uint16(r.Count))
+		case "GetGbbq":
+			result, e = sdk.GetGbbq(protocol.Exchange(r.Market).String() + r.Code)
 		}
 		received := time.Now().UTC()
 		sent, wire, overflow := socket.snapshot()
@@ -177,7 +185,19 @@ func dailyDispatch() bool {
 		if overflow {
 			state = "wire_budget_exceeded"
 		}
-		if dailyFrame(map[string]any{"request": r, "requested_at": requested, "received_at": received, "peer": socket.RemoteAddr().String(), "sdk_release": release, "classification": state, "request_wire": sent, "response_wire": wire, "source_projection": result}) != nil {
+		response := map[string]any{"request": r, "requested_at": requested, "received_at": received, "peer": socket.RemoteAddr().String(), "sdk_release": release, "classification": state, "request_wire": sent, "response_wire": wire, "source_projection": result}
+		if r.Operation == "GetGbbq" && state == "retained_raw" {
+			projection, err := json.Marshal(result)
+			if err != nil {
+				state = "source_error"
+				response["classification"] = state
+				response["source_projection"] = nil
+			} else {
+				// Preserve SDK decimal tokens alongside the decoded projection.
+				response["source_projection_json"] = string(projection)
+			}
+		}
+		if dailyFrame(response) != nil {
 			return true
 		}
 		if state != "retained_raw" {

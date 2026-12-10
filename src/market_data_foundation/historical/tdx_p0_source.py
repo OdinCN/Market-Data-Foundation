@@ -32,6 +32,13 @@ from market_data_foundation.runtime.tdx_watchlist import (
 DAILY_DRIVER_SHA256 = "6b2dbab3a1726bfd45c04d882b74fd47c51971c9ff1bc6b11a180f99fc9c0102"
 
 
+# SDK v1.0.0 can leave its MConnect reply (type 0x000d, ID 0) in the
+# GetGbbq buffer. Admit only the exact acknowledgement observed in LIVE3.
+_GBBQ_CONNECT_ACK_SHA256 = (
+    "5cb034f54fc80586dec75879b49dc6d10188d69b97b2ff484972651dc0296ae5"
+)
+
+
 class TdxError(Exception):
     def __init__(self, classification):
         self.classification = classification
@@ -84,6 +91,12 @@ def verify_wire(row):
     raw = base64.b64decode(row["response_wire"] or "", validate=True)
     requests = frames(sent)
     responses = frames(raw, True)
+    if (
+        row["request"]["operation"] == "GetGbbq"
+        and len(responses) == 2
+        and sha256(responses[0]).hexdigest() == _GBBQ_CONNECT_ACK_SHA256
+    ):
+        responses = responses[1:]
     by_id = {struct.unpack_from("<I", f, 5)[0]: f for f in responses}
     for request in requests:
         response = by_id.get(struct.unpack_from("<I", request, 1)[0])
@@ -119,10 +132,39 @@ def verify_wire(row):
                 == row["source_projection"]["Count"],
                 "tdx_wire_count_drift",
             )
+        if request["operation"] == "GetGbbq":
+            require(last[4] & 0x10 == 0x10, "tdx_gbbq_wire_response_rejected")
+            count = row["source_projection"]["Count"]
+            require(
+                len(requests) == 1
+                and len(responses) == 1
+                and type(count) is int
+                and count >= 0
+                and len(payload) == 11 + 29 * count
+                and struct.unpack_from("<H", payload, 9)[0] == count,
+                "tdx_gbbq_wire_count_drift",
+            )
+            identity = bytes((request["market"],)) + request["code"].encode("ascii")
+            # With no event rows, only the response's echoed identity can
+            # establish which security has no events.
+            require(
+                count > 0 or payload[2:9] == identity,
+                "tdx_gbbq_empty_identity_unverified",
+            )
+            require(
+                all(
+                    payload[at : at + 7] == identity
+                    for at in range(11, len(payload), 29)
+                ),
+                "tdx_gbbq_wire_security_mismatch",
+            )
     return sent, raw
 
 
 class GoDailySource:
+    driver_sha256 = DAILY_DRIVER_SHA256
+    driver_env = None
+
     def __init__(
         self,
         binary,
@@ -185,7 +227,7 @@ class GoDailySource:
     def _connect(self):
         if self.process:
             return
-        with verified_artifact(self.binary, DAILY_DRIVER_SHA256) as (executable, fd):
+        with verified_artifact(self.binary, self.driver_sha256) as (executable, fd):
             self.process = subprocess.Popen(
                 [executable, "--daily-live"],
                 stdin=subprocess.PIPE,
@@ -193,6 +235,7 @@ class GoDailySource:
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
                 pass_fds=(fd,),
+                env=self.driver_env,
             )
         self._send(b"C", dict(endpoint=self.endpoint, timeout_seconds=self.timeout))
         result = self._receive()
@@ -212,11 +255,10 @@ class GoDailySource:
             start=start,
             count=count,
         )
-        capability = (
-            Capability.BARS_DAILY
-            if operation == "GetKline"
-            else Capability.SECURITY_UNIVERSE
-        )
+        capability = {
+            "GetKline": Capability.BARS_DAILY,
+            "GetGbbq": Capability.CORPORATE_ACTIONS,
+        }.get(operation, Capability.SECURITY_UNIVERSE)
         host, port = self.endpoint.rsplit(":", 1)
         endpoint = Endpoint(host, int(port), unobservable_reason=None)
         fixture = Fixture(
@@ -270,7 +312,11 @@ class GoDailySource:
                 complete=None,
                 exhausted=None,
                 endpoint=endpoint,
-                units={"price": "0.001 CNY", "amount": "0.001 CNY", "volume": "hand"},
+                units=(
+                    {}
+                    if operation == "GetGbbq"
+                    else {"price": "0.001 CNY", "amount": "0.001 CNY", "volume": "hand"}
+                ),
                 semantics={
                     "price_basis": "native_projection",
                     "source_event_time": "UNKNOWN",
@@ -322,3 +368,22 @@ class GoDailySource:
                 self.process.kill()
                 self.process.wait()
             self.process = None
+
+
+class GoCorporateActionsSource(GoDailySource):
+    """Use a separately pinned GetGbbq build without changing the daily pin."""
+
+    def __init__(self, binary, endpoint, directory, *, artifact_sha256, **kwargs):
+        require(
+            isinstance(artifact_sha256, str)
+            and len(artifact_sha256) == 64
+            and all(ch in "0123456789abcdef" for ch in artifact_sha256),
+            "tdx_gbbq_driver_identity",
+        )
+        self.driver_sha256 = artifact_sha256
+        self.driver_env = {**os.environ, "TZ": "Asia/Shanghai"}
+        super().__init__(binary, endpoint, directory, **kwargs)
+
+    def request(self, operation, market, code="", start=0, count=0):
+        require(operation == "GetGbbq" and start == count == 0, "tdx_gbbq_request")
+        return super().request(operation, market, code)
