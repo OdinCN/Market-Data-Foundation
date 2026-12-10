@@ -222,6 +222,60 @@ it("queries subscription categories on the server and clears listed filters when
   expect(subscription.get("offset")).toBe("0");
 });
 
+const legacyFundRoute = {
+  ui: "r5",
+  view: "assets",
+  asset: TDX_FUND_ROSTER_READER.asset.identity,
+  asset_revision: TDX_FUND_ROSTER_READER.asset.revision,
+  version: publication.version,
+  index_snapshot_id: publication.index_snapshot_id,
+  as_of: publication.as_of,
+  access_scope: "subscription",
+  limit_20pct_status: "applies",
+  fund_type: legacyOpenSubscriptionType,
+};
+
+it("accepts the existing ETF directory filters and preserves exact values", () => {
+  const params = new URLSearchParams({
+    ...legacyFundRoute,
+    limit_20pct: "true",
+  });
+  location.hash = params.toString();
+  const route = readRoute();
+  expect(route.invalid).toBe(false);
+  for (const [key, value] of params) expect(route.fields.get(key)).toBe(value);
+});
+
+it.each([
+  ["asset", "mdf.market.tdx.stock.roster"],
+  ["asset_revision", "r2"],
+  ["view", "collection"],
+  ["tab", "local"],
+  ["operation", "collect"],
+  ["access_scope", "off-exchange"],
+  ["limit_20pct_status", "true"],
+  ["limit_20pct", "applies"],
+  ["fund_type", ""],
+  ["fund_type", "旧名称\u0000"],
+  ["fund_type", "名".repeat(101)],
+  ["fund_subtype", "equity"],
+  ["constructor", "listed"],
+])("rejects an ETF legacy route with invalid %s", (key, value) => {
+  const params = new URLSearchParams(legacyFundRoute);
+  // Isolate the filter gate from the separate index-snapshot route rule.
+  params.delete("index_snapshot_id");
+  params.set(key, value);
+  location.hash = params.toString();
+  expect(readRoute().invalid).toBe(true);
+});
+
+it("rejects repeated legacy ETF filters", () => {
+  const params = new URLSearchParams(legacyFundRoute);
+  params.append("access_scope", "listed");
+  location.hash = params.toString();
+  expect(readRoute().invalid).toBe(true);
+});
+
 it.each([
   {
     field: "limit_20pct_status",
@@ -561,6 +615,47 @@ it("opens an actual App historical link, pins pagination and updates the same as
     "2026-05-11T18:00:00.123457+08:00",
   );
   expect(filters.length).toBeGreaterThanOrEqual(2);
+
+  fields.set("access_scope", "subscription");
+  fields.set("fund_type", legacyOpenSubscriptionType);
+  fields.set("limit_20pct_status", "applies");
+  await act(async () => {
+    location.hash = fields.toString();
+    window.dispatchEvent(new Event("hashchange"));
+  });
+  const inherited = await screen.findByRole("group", {
+    name: "旧链接继承的条件",
+  });
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries[3].searchParams.get("limit_20pct_status")).toBe("applies");
+  fireEvent.click(
+    within(inherited).getByRole("button", { name: "清除20%涨跌幅状态" }),
+  );
+  expect(screen.queryByRole("group", { name: "旧链接继承的条件" })).toBeNull();
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries[4].searchParams.has("limit_20pct_status")).toBe(false);
+  for (const key of [
+    "access_scope",
+    "fund_type",
+    "version",
+    "as_of",
+    "index_snapshot_id",
+  ])
+    expect(queries[4].searchParams.get(key)).toBe(
+      queries[3].searchParams.get(key),
+    );
+
+  fields.set("as_of", "2026-05-11T10:00:00.123458Z");
+  await act(async () => {
+    location.hash = fields.toString();
+    window.dispatchEvent(new Event("hashchange"));
+  });
+  expect(
+    await screen.findByRole("group", { name: "旧链接继承的条件" }),
+  ).toBeTruthy();
 });
 
 it.each(["mdf.market.tdx.index.roster", "mdf.market.tdx.stock.roster"])(

@@ -640,10 +640,21 @@ function Help({ transport, generation }: FamilyProps) {
     </>
   );
 }
+function FundQuery(props: FamilyProps) {
+  const fields = props.route.fields;
+  const linked = [
+    "access_scope",
+    "fund_type",
+    "limit_20pct_status",
+    "limit_20pct",
+  ].some((field) => fields.has(field));
+  return <Query key={linked ? fields.toString() : ""} {...props} />;
+}
+
 export const TDX_FUND_ROSTER_READER: RuntimeAssetReader = {
   asset,
   title,
   historyCutoff: true,
-  Query,
+  Query: FundQuery,
   ApiHelp: Help,
 };
