@@ -32,10 +32,9 @@ from market_data_foundation.runtime.tdx_watchlist import (
 DAILY_DRIVER_SHA256 = "6b2dbab3a1726bfd45c04d882b74fd47c51971c9ff1bc6b11a180f99fc9c0102"
 
 
-# SDK v1.0.0 can leave its MConnect reply (type 0x000d, ID 0) in the
-# GetGbbq buffer. Admit only the exact acknowledgement observed in LIVE3.
-_GBBQ_CONNECT_ACK_SHA256 = (
-    "5cb034f54fc80586dec75879b49dc6d10188d69b97b2ff484972651dc0296ae5"
+# Match the raw ConnectResp.Info block observed with SDK v1.0.0.
+_GBBQ_CONNECT_INFO_SHA256 = (
+    "01fc8fc5bd6a7a9e9b71456d62d402c002822282a2e408b6b5d4bec4353460f9"
 )
 
 
@@ -86,6 +85,35 @@ def frames(raw, response=False):
     return result
 
 
+def _is_getgbbq_connect_ack(frame):
+    prefix, control, msg_id, unknown, kind, zip_size, size = struct.unpack_from(
+        "<4sBIBHHH", frame
+    )
+    # Byte 9 has no defined meaning. Require its observed value.
+    if (
+        (prefix, control, msg_id, unknown, kind)
+        != (bytes.fromhex("b1cb7400"), 0x1C, 0, 0, 0x000D)
+        or size != 189
+        or not 0 < zip_size < size
+        or len(frame) != 16 + zip_size
+    ):
+        return False
+
+    decoder = zlib.decompressobj()
+    try:
+        payload = decoder.decompress(frame[16:], size + 1)
+    except zlib.error:
+        return False
+    # The SDK leaves the first 68 payload bytes opaque and exposes Info after them.
+    return (
+        len(payload) == size
+        and decoder.eof
+        and not decoder.unused_data
+        and not decoder.unconsumed_tail
+        and sha256(payload[68:]).hexdigest() == _GBBQ_CONNECT_INFO_SHA256
+    )
+
+
 def verify_wire(row):
     sent = base64.b64decode(row["request_wire"] or "", validate=True)
     raw = base64.b64decode(row["response_wire"] or "", validate=True)
@@ -94,7 +122,7 @@ def verify_wire(row):
     if (
         row["request"]["operation"] == "GetGbbq"
         and len(responses) == 2
-        and sha256(responses[0]).hexdigest() == _GBBQ_CONNECT_ACK_SHA256
+        and _is_getgbbq_connect_ack(responses[0])
     ):
         responses = responses[1:]
     by_id = {struct.unpack_from("<I", f, 5)[0]: f for f in responses}
