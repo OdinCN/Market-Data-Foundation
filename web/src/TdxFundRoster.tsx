@@ -127,6 +127,7 @@ function Query({ transport, generation, route }: FamilyProps) {
   const [limit20, setLimit20] = useState(
     route.fields.get("limit_20pct_status") ?? "all",
   );
+  const [ignoreLinkedLimit20, setIgnoreLinkedLimit20] = useState(false);
   const [history, setHistory] = useState(route.fields.has("as_of"));
   const [cutoff, setCutoff] = useState(
     toBeijingIso(route.fields.get("as_of") ?? "").replace(/\+08:00$/, ""),
@@ -196,8 +197,13 @@ function Query({ transport, generation, route }: FamilyProps) {
   if (search.trim()) params.set("search", search.trim());
   const fundType = fundTypeEdit ?? route.fields.get("fund_type") ?? "";
   if (fundType) params.set("fund_type", fundType);
+  const linkedLimit20 =
+    useLinkedTradingFilters && !ignoreLinkedLimit20
+      ? route.fields.get("limit_20pct")
+      : null;
+  if (linkedLimit20) params.set("limit_20pct", linkedLimit20);
   // Preserve exact legacy predicates until switching into or out of subscription.
-  for (const key of ["tag", "trading_rule", "limit_20pct", "instrument"]) {
+  for (const key of ["tag", "trading_rule", "instrument"]) {
     const value = route.fields.get(key);
     if (value && (useLinkedTradingFilters || key === "instrument"))
       params.set(key, value);
@@ -408,6 +414,42 @@ function Query({ transport, generation, route }: FamilyProps) {
             />
           </label>
         </div>
+        {subscription && (limit20 !== "all" || linkedLimit20) && (
+          <div
+            role="group"
+            aria-label="旧链接继承的条件"
+            className="inline-notice"
+          >
+            {limit20 !== "all" && (
+              <div>
+                <span>20%涨跌幅状态 · {statusLabel(limit20)}</span>{" "}
+                <button type="button" onClick={() => setLimit20("all")}>
+                  清除20%涨跌幅状态
+                </button>
+              </div>
+            )}
+            {linkedLimit20 && (
+              <div>
+                <span>
+                  旧版20%涨跌幅 ·{" "}
+                  {statusLabel(
+                    linkedLimit20 === "true"
+                      ? "applies"
+                      : linkedLimit20 === "false"
+                        ? "not_applies"
+                        : "unknown",
+                  )}
+                </span>{" "}
+                <button
+                  type="button"
+                  onClick={() => setIgnoreLinkedLimit20(true)}
+                >
+                  清除旧版20%涨跌幅条件
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         <HistoryCutoffFields
           enabled={history}
           value={cutoff}

@@ -222,6 +222,74 @@ it("queries subscription categories on the server and clears listed filters when
   expect(subscription.get("offset")).toBe("0");
 });
 
+it.each([
+  {
+    field: "limit_20pct_status",
+    value: "applies",
+    label: "20%涨跌幅状态 · 适用20%",
+    remove: "清除20%涨跌幅状态",
+  },
+  {
+    field: "limit_20pct",
+    value: "true",
+    label: "旧版20%涨跌幅 · 适用20%",
+    remove: "清除旧版20%涨跌幅条件",
+  },
+])(
+  "shows and clears the inherited $field without dropping other filters",
+  async (condition) => {
+    const queries: URL[] = [];
+    const pinned = {
+      version: publication.version,
+      index_snapshot_id: publication.index_snapshot_id,
+      as_of: publication.as_of,
+    };
+    const filters = {
+      access_scope: "subscription",
+      fund_type: legacyOpenSubscriptionType,
+      market: "1",
+      tag: "旧标签",
+    };
+    setup(
+      transportFixture(queries, (url) =>
+        Response.json(
+          url.searchParams.has(condition.field)
+            ? { ...result(), rows: [], total: 0, next_offset: null }
+            : { ...result(), total: 117 },
+        ),
+      ),
+      new URLSearchParams({
+        ...pinned,
+        ...filters,
+        [condition.field]: condition.value,
+      }),
+    );
+
+    const inherited = screen.getByRole("group", { name: "旧链接继承的条件" });
+    expect(within(inherited).getByText(condition.label)).toBeTruthy();
+    await waitFor(() => expect(button().disabled).toBe(false));
+    fireEvent.click(button());
+    await screen.findByText(/匹配 0 条基金/);
+    expect(queries[0].searchParams.get(condition.field)).toBe(condition.value);
+
+    fireEvent.click(
+      within(inherited).getByRole("button", { name: condition.remove }),
+    );
+    expect(
+      screen.queryByRole("group", { name: "旧链接继承的条件" }),
+    ).toBeNull();
+    expect(queries).toHaveLength(1);
+    fireEvent.click(button());
+    await screen.findByText(/匹配 117 条基金/);
+    expect(queries[1].searchParams.has(condition.field)).toBe(false);
+    for (const [field, value] of Object.entries({ ...pinned, ...filters })) {
+      expect(queries[1].searchParams.get(field)).toBe(
+        field === "as_of" ? queries[0].searchParams.get(field) : value,
+      );
+    }
+  },
+);
+
 it("keeps fractional Beijing cutoffs, cancels old results on edits, and starts an unpinned new query", async () => {
   const queries: URL[] = [];
   setup(
