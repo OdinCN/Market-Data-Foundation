@@ -23,6 +23,9 @@ import { Technical, WorkflowTable } from "./WorkflowTable";
 const asset = { identity: "mdf.market.tdx.etf.directory", revision: "r1" };
 const title = "沪深场内基金名录";
 const prefix = "/api/r5/tdx/etf/list";
+const openSubscriptionType = "挂牌开放式基金（仅申赎）";
+const legacyOpenSubscriptionType = "类型待核（官方类型20）";
+const subscriptionTypes = [openSubscriptionType, "实时申赎货币基金"];
 const groups: Record<string, string> = {
   etf: "ETF",
   lof: "LOF",
@@ -42,6 +45,7 @@ type Member = {
   full_name?: string;
   fund_type?: string;
   fund_type_raw?: string;
+  access_scope?: string;
   product_group: string | null;
   management_style: string[];
   investment_direction: string[];
@@ -105,6 +109,8 @@ function Query({ transport, generation, route }: FamilyProps) {
   const [scope, setScope] = useState(
     route.fields.get("access_scope") ?? "listed",
   );
+  const [fundTypeEdit, setFundTypeEdit] = useState<string | null>(null);
+  const [useLinkedTradingFilters, setUseLinkedTradingFilters] = useState(true);
   const [group, setGroup] = useState(
     route.fields.get("product_group") ?? "all",
   );
@@ -188,16 +194,13 @@ function Query({ transport, generation, route }: FamilyProps) {
   ])
     if (value !== "all") params.set(key, value);
   if (search.trim()) params.set("search", search.trim());
-  // Old exact subtype/tag/trading-rule deep links retain their original query.
-  for (const key of [
-    "fund_type",
-    "tag",
-    "trading_rule",
-    "limit_20pct",
-    "instrument",
-  ]) {
+  const fundType = fundTypeEdit ?? route.fields.get("fund_type") ?? "";
+  if (fundType) params.set("fund_type", fundType);
+  // Preserve exact legacy predicates until switching into or out of subscription.
+  for (const key of ["tag", "trading_rule", "limit_20pct", "instrument"]) {
     const value = route.fields.get(key);
-    if (value) params.set(key, value);
+    if (value && (useLinkedTradingFilters || key === "instrument"))
+      params.set(key, value);
   }
   const draft = prefix + "/query?" + params;
   const validation = !valid
@@ -250,6 +253,26 @@ function Query({ transport, generation, route }: FamilyProps) {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+  const subscription = scope === "subscription";
+  const publishedSubscriptionTypes = subscriptionTypes.filter((type) =>
+    metadata.data?.options.fund_type?.includes(type),
+  );
+  const visibleFundType =
+    fundType === legacyOpenSubscriptionType &&
+    publishedSubscriptionTypes.includes(openSubscriptionType)
+      ? openSubscriptionType
+      : fundType;
+  function changeScope(value: string) {
+    if (value === scope) return;
+    if (subscription || value === "subscription") {
+      setFundTypeEdit("");
+      setUseLinkedTradingFilters(false);
+      setGroup("all");
+      setT0("all");
+      setLimit20("all");
+    }
+    setScope(value);
+  }
   const publication = result ?? metadata.data;
   const choices = (key: string) => [
     "all",
@@ -274,24 +297,45 @@ function Query({ transport, generation, route }: FamilyProps) {
           </label>
           <label>
             基金范围
-            <select value={scope} onChange={(e) => setScope(e.target.value)}>
+            <select value={scope} onChange={(e) => changeScope(e.target.value)}>
               <option value="listed">上市交易</option>
               <option value="subscription">仅场内申赎</option>
               <option value="unknown">未核实</option>
               <option value="all">全部</option>
             </select>
           </label>
-          <label>
-            产品分类
-            <select value={group} onChange={(e) => setGroup(e.target.value)}>
-              <option value="all">全部</option>
-              {Object.entries(groups).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
+          {subscription ? (
+            <label>
+              申赎基金类别
+              <select
+                value={visibleFundType}
+                onChange={(e) => setFundTypeEdit(e.target.value)}
+              >
+                <option value="">全部申赎基金</option>
+                {publishedSubscriptionTypes.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+                {visibleFundType &&
+                  !publishedSubscriptionTypes.includes(visibleFundType) && (
+                    <option value={visibleFundType}>{visibleFundType}</option>
+                  )}
+              </select>
+            </label>
+          ) : (
+            <label>
+              产品分类
+              <select value={group} onChange={(e) => setGroup(e.target.value)}>
+                <option value="all">全部</option>
+                {Object.entries(groups).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             管理方式
             <select value={style} onChange={(e) => setStyle(e.target.value)}>
@@ -328,29 +372,33 @@ function Query({ transport, generation, route }: FamilyProps) {
               ))}
             </select>
           </label>
-          <label>
-            当日回转
-            <select value={t0} onChange={(e) => setT0(e.target.value)}>
-              <option value="all">全部</option>
-              <option value="yes">可当日回转</option>
-              <option value="no">不可当日回转</option>
-              <option value="unknown">未核实</option>
-              <option value="not_applicable">不适用</option>
-            </select>
-          </label>
-          <label>
-            20%涨跌幅
-            <select
-              value={limit20}
-              onChange={(e) => setLimit20(e.target.value)}
-            >
-              <option value="all">全部</option>
-              <option value="applies">适用</option>
-              <option value="not_applies">不适用20%</option>
-              <option value="unknown">未核实</option>
-              <option value="not_applicable">不适用</option>
-            </select>
-          </label>
+          {!subscription && (
+            <>
+              <label>
+                当日回转
+                <select value={t0} onChange={(e) => setT0(e.target.value)}>
+                  <option value="all">全部</option>
+                  <option value="yes">可当日回转</option>
+                  <option value="no">不可当日回转</option>
+                  <option value="unknown">未核实</option>
+                  <option value="not_applicable">不适用</option>
+                </select>
+              </label>
+              <label>
+                20%涨跌幅
+                <select
+                  value={limit20}
+                  onChange={(e) => setLimit20(e.target.value)}
+                >
+                  <option value="all">全部</option>
+                  <option value="applies">适用</option>
+                  <option value="not_applies">不适用20%</option>
+                  <option value="unknown">未核实</option>
+                  <option value="not_applicable">不适用</option>
+                </select>
+              </label>
+            </>
+          )}
           <label>
             代码或名称
             <input
@@ -452,7 +500,11 @@ function Query({ transport, generation, route }: FamilyProps) {
               cells: [
                 row.instrument,
                 row.full_name || row.name,
-                groups[row.product_group ?? ""] || "未核实",
+                row.access_scope === "subscription" &&
+                row.fund_type &&
+                subscriptionTypes.includes(row.fund_type)
+                  ? row.fund_type
+                  : groups[row.product_group ?? ""] || "未核实",
                 [
                   ...row.management_style,
                   ...row.investment_direction,

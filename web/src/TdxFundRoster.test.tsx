@@ -31,9 +31,13 @@ const publication = {
   as_of: "2026-05-11T10:00:00.123456Z",
   available_at: "2026-05-11T09:00:00Z",
 };
+const openSubscriptionType = "挂牌开放式基金（仅申赎）";
+const moneySubscriptionType = "实时申赎货币基金";
+const legacyOpenSubscriptionType = "类型待核（官方类型20）";
 const metadata = {
   ...publication,
   options: {
+    fund_type: ["ETF", openSubscriptionType, moneySubscriptionType],
     management_style: ["主动", "被动", "指数增强"],
     investment_direction: ["股票型"],
     investment_scope: ["跨市场"],
@@ -159,6 +163,63 @@ it("uses the normal query form, preserves unknowns and benchmark, and pins both 
   expect(screen.getByText("HTTP 状态").nextElementSibling?.textContent).toBe(
     "200",
   );
+});
+
+it("queries subscription categories on the server and clears listed filters when changing scope", async () => {
+  const queries: URL[] = [];
+  setup(
+    transportFixture(queries),
+    new URLSearchParams({
+      access_scope: "subscription",
+      fund_type: legacyOpenSubscriptionType,
+      version: publication.version,
+      index_snapshot_id: publication.index_snapshot_id,
+      as_of: publication.as_of,
+    }),
+  );
+  const scope = screen.getByRole("combobox", { name: "基金范围" });
+  const category = screen.getByRole<HTMLSelectElement>("combobox", {
+    name: "申赎基金类别",
+  });
+  await waitFor(() => expect(category.value).toBe(openSubscriptionType));
+  expect(within(category).queryByRole("option", { name: "ETF" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "20%涨跌幅" })).toBeNull();
+
+  async function query(at: number) {
+    await waitFor(() => expect(button().disabled).toBe(false));
+    fireEvent.click(button());
+    await screen.findByText("样本主动基金");
+    return queries[at].searchParams;
+  }
+
+  const fromLink = await query(0);
+  expect(fromLink.get("fund_type")).toBe(legacyOpenSubscriptionType);
+  expect(fromLink.get("access_scope")).toBe("subscription");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("样本增强LOF");
+  const nextPage = queries[1].searchParams;
+  expect(nextPage.get("fund_type")).toBe(legacyOpenSubscriptionType);
+  expect(nextPage.get("offset")).toBe("50");
+  expect(nextPage.get("version")).toBe(publication.version);
+
+  fireEvent.change(category, { target: { value: moneySubscriptionType } });
+  const money = await query(2);
+  expect(money.get("fund_type")).toBe(moneySubscriptionType);
+  expect(money.get("offset")).toBe("0");
+
+  fireEvent.change(scope, { target: { value: "listed" } });
+  const limit = screen.getByRole("combobox", { name: "20%涨跌幅" });
+  fireEvent.change(limit, { target: { value: "applies" } });
+  const listed = await query(3);
+  expect(listed.get("access_scope")).toBe("listed");
+  expect(listed.get("limit_20pct_status")).toBe("applies");
+  expect(listed.has("fund_type")).toBe(false);
+  fireEvent.change(scope, { target: { value: "subscription" } });
+  const subscription = await query(4);
+  expect(subscription.get("access_scope")).toBe("subscription");
+  expect(subscription.has("limit_20pct_status")).toBe(false);
+  expect(subscription.has("fund_type")).toBe(false);
+  expect(subscription.get("offset")).toBe("0");
 });
 
 it("keeps fractional Beijing cutoffs, cancels old results on edits, and starts an unpinned new query", async () => {
