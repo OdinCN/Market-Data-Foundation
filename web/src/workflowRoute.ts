@@ -7,8 +7,35 @@ export const menus = [
 ] as const;
 export type View = (typeof menus)[number][0] | "interfaces" | "services";
 export type Route = { view: View; fields: URLSearchParams; invalid: boolean };
+const etfLegacyFilters = new Map<string, (value: string) => boolean>([
+  [
+    "access_scope",
+    (value) => ["all", "listed", "subscription", "unknown"].includes(value),
+  ],
+  [
+    "limit_20pct_status",
+    (value) =>
+      ["applies", "not_applies", "unknown", "not_applicable"].includes(value),
+  ],
+  ["limit_20pct", (value) => ["true", "false", "unknown"].includes(value)],
+  [
+    "fund_type",
+    (value) =>
+      value.length > 0 &&
+      value.length <= 100 &&
+      !/[\u0000-\u001f\u007f]/.test(value),
+  ],
+]);
+
 export function route(): Route {
   const fields = new URLSearchParams(location.hash.slice(1));
+  const etfDirectory =
+    fields.get("ui") === "r5" &&
+    fields.get("view") === "assets" &&
+    fields.get("asset") === "mdf.market.tdx.etf.directory" &&
+    fields.get("asset_revision") === "r1" &&
+    !fields.has("operation") &&
+    !fields.has("tab");
   const known = [
     "ui",
     "view",
@@ -37,11 +64,16 @@ export function route(): Route {
     "mode",
   ];
   let invalid = [...fields.keys()].some(
-    (key) => !known.includes(key) || fields.getAll(key).length !== 1,
+    (key) =>
+      (!known.includes(key) && !(etfDirectory && etfLegacyFilters.has(key))) ||
+      fields.getAll(key).length !== 1,
   );
   for (const [key, value] of fields) {
     if (["ui", "view", "page"].includes(key)) continue;
-    if (key === "reference") invalid ||= !/^\d{4}-(0[1-9]|1[0-2])$/.test(value);
+    const fundFilter = etfDirectory ? etfLegacyFilters.get(key) : undefined;
+    if (fundFilter) invalid ||= !fundFilter(value);
+    else if (key === "reference")
+      invalid ||= !/^\d{4}-(0[1-9]|1[0-2])$/.test(value);
     else if (key === "as_of")
       invalid ||=
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(

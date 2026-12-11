@@ -31,9 +31,13 @@ const publication = {
   as_of: "2026-05-11T10:00:00.123456Z",
   available_at: "2026-05-11T09:00:00Z",
 };
+const openSubscriptionType = "挂牌开放式基金（仅申赎）";
+const moneySubscriptionType = "实时申赎货币基金";
+const legacyOpenSubscriptionType = "类型待核（官方类型20）";
 const metadata = {
   ...publication,
   options: {
+    fund_type: ["ETF", openSubscriptionType, moneySubscriptionType],
     management_style: ["主动", "被动", "指数增强"],
     investment_direction: ["股票型"],
     investment_scope: ["跨市场"],
@@ -160,6 +164,185 @@ it("uses the normal query form, preserves unknowns and benchmark, and pins both 
     "200",
   );
 });
+
+it("queries subscription categories on the server and clears listed filters when changing scope", async () => {
+  const queries: URL[] = [];
+  setup(
+    transportFixture(queries),
+    new URLSearchParams({
+      access_scope: "subscription",
+      fund_type: legacyOpenSubscriptionType,
+      version: publication.version,
+      index_snapshot_id: publication.index_snapshot_id,
+      as_of: publication.as_of,
+    }),
+  );
+  const scope = screen.getByRole("combobox", { name: "基金范围" });
+  const category = screen.getByRole<HTMLSelectElement>("combobox", {
+    name: "申赎基金类别",
+  });
+  await waitFor(() => expect(category.value).toBe(openSubscriptionType));
+  expect(within(category).queryByRole("option", { name: "ETF" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "20%涨跌幅" })).toBeNull();
+
+  async function query(at: number) {
+    await waitFor(() => expect(button().disabled).toBe(false));
+    fireEvent.click(button());
+    await screen.findByText("样本主动基金");
+    return queries[at].searchParams;
+  }
+
+  const fromLink = await query(0);
+  expect(fromLink.get("fund_type")).toBe(legacyOpenSubscriptionType);
+  expect(fromLink.get("access_scope")).toBe("subscription");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("样本增强LOF");
+  const nextPage = queries[1].searchParams;
+  expect(nextPage.get("fund_type")).toBe(legacyOpenSubscriptionType);
+  expect(nextPage.get("offset")).toBe("50");
+  expect(nextPage.get("version")).toBe(publication.version);
+
+  fireEvent.change(category, { target: { value: moneySubscriptionType } });
+  const money = await query(2);
+  expect(money.get("fund_type")).toBe(moneySubscriptionType);
+  expect(money.get("offset")).toBe("0");
+
+  fireEvent.change(scope, { target: { value: "listed" } });
+  const limit = screen.getByRole("combobox", { name: "20%涨跌幅" });
+  fireEvent.change(limit, { target: { value: "applies" } });
+  const listed = await query(3);
+  expect(listed.get("access_scope")).toBe("listed");
+  expect(listed.get("limit_20pct_status")).toBe("applies");
+  expect(listed.has("fund_type")).toBe(false);
+  fireEvent.change(scope, { target: { value: "subscription" } });
+  const subscription = await query(4);
+  expect(subscription.get("access_scope")).toBe("subscription");
+  expect(subscription.has("limit_20pct_status")).toBe(false);
+  expect(subscription.has("fund_type")).toBe(false);
+  expect(subscription.get("offset")).toBe("0");
+});
+
+const legacyFundRoute = {
+  ui: "r5",
+  view: "assets",
+  asset: TDX_FUND_ROSTER_READER.asset.identity,
+  asset_revision: TDX_FUND_ROSTER_READER.asset.revision,
+  version: publication.version,
+  index_snapshot_id: publication.index_snapshot_id,
+  as_of: publication.as_of,
+  access_scope: "subscription",
+  limit_20pct_status: "applies",
+  fund_type: legacyOpenSubscriptionType,
+};
+
+it("accepts the existing ETF directory filters and preserves exact values", () => {
+  const params = new URLSearchParams({
+    ...legacyFundRoute,
+    limit_20pct: "true",
+  });
+  location.hash = params.toString();
+  const route = readRoute();
+  expect(route.invalid).toBe(false);
+  for (const [key, value] of params) expect(route.fields.get(key)).toBe(value);
+});
+
+it.each([
+  ["asset", "mdf.market.tdx.stock.roster"],
+  ["asset_revision", "r2"],
+  ["view", "collection"],
+  ["tab", "local"],
+  ["operation", "collect"],
+  ["access_scope", "off-exchange"],
+  ["limit_20pct_status", "true"],
+  ["limit_20pct", "applies"],
+  ["fund_type", ""],
+  ["fund_type", "旧名称\u0000"],
+  ["fund_type", "名".repeat(101)],
+  ["fund_subtype", "equity"],
+  ["constructor", "listed"],
+])("rejects an ETF legacy route with invalid %s", (key, value) => {
+  const params = new URLSearchParams(legacyFundRoute);
+  // Isolate the filter gate from the separate index-snapshot route rule.
+  params.delete("index_snapshot_id");
+  params.set(key, value);
+  location.hash = params.toString();
+  expect(readRoute().invalid).toBe(true);
+});
+
+it("rejects repeated legacy ETF filters", () => {
+  const params = new URLSearchParams(legacyFundRoute);
+  params.append("access_scope", "listed");
+  location.hash = params.toString();
+  expect(readRoute().invalid).toBe(true);
+});
+
+it.each([
+  {
+    field: "limit_20pct_status",
+    value: "applies",
+    label: "20%涨跌幅状态 · 适用20%",
+    remove: "清除20%涨跌幅状态",
+  },
+  {
+    field: "limit_20pct",
+    value: "true",
+    label: "旧版20%涨跌幅 · 适用20%",
+    remove: "清除旧版20%涨跌幅条件",
+  },
+])(
+  "shows and clears the inherited $field without dropping other filters",
+  async (condition) => {
+    const queries: URL[] = [];
+    const pinned = {
+      version: publication.version,
+      index_snapshot_id: publication.index_snapshot_id,
+      as_of: publication.as_of,
+    };
+    const filters = {
+      access_scope: "subscription",
+      fund_type: legacyOpenSubscriptionType,
+      market: "1",
+      tag: "旧标签",
+    };
+    setup(
+      transportFixture(queries, (url) =>
+        Response.json(
+          url.searchParams.has(condition.field)
+            ? { ...result(), rows: [], total: 0, next_offset: null }
+            : { ...result(), total: 117 },
+        ),
+      ),
+      new URLSearchParams({
+        ...pinned,
+        ...filters,
+        [condition.field]: condition.value,
+      }),
+    );
+
+    const inherited = screen.getByRole("group", { name: "旧链接继承的条件" });
+    expect(within(inherited).getByText(condition.label)).toBeTruthy();
+    await waitFor(() => expect(button().disabled).toBe(false));
+    fireEvent.click(button());
+    await screen.findByText(/匹配 0 条基金/);
+    expect(queries[0].searchParams.get(condition.field)).toBe(condition.value);
+
+    fireEvent.click(
+      within(inherited).getByRole("button", { name: condition.remove }),
+    );
+    expect(
+      screen.queryByRole("group", { name: "旧链接继承的条件" }),
+    ).toBeNull();
+    expect(queries).toHaveLength(1);
+    fireEvent.click(button());
+    await screen.findByText(/匹配 117 条基金/);
+    expect(queries[1].searchParams.has(condition.field)).toBe(false);
+    for (const [field, value] of Object.entries({ ...pinned, ...filters })) {
+      expect(queries[1].searchParams.get(field)).toBe(
+        field === "as_of" ? queries[0].searchParams.get(field) : value,
+      );
+    }
+  },
+);
 
 it("keeps fractional Beijing cutoffs, cancels old results on edits, and starts an unpinned new query", async () => {
   const queries: URL[] = [];
@@ -432,6 +615,47 @@ it("opens an actual App historical link, pins pagination and updates the same as
     "2026-05-11T18:00:00.123457+08:00",
   );
   expect(filters.length).toBeGreaterThanOrEqual(2);
+
+  fields.set("access_scope", "subscription");
+  fields.set("fund_type", legacyOpenSubscriptionType);
+  fields.set("limit_20pct_status", "applies");
+  await act(async () => {
+    location.hash = fields.toString();
+    window.dispatchEvent(new Event("hashchange"));
+  });
+  const inherited = await screen.findByRole("group", {
+    name: "旧链接继承的条件",
+  });
+  await waitFor(() => expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries[3].searchParams.get("limit_20pct_status")).toBe("applies");
+  fireEvent.click(
+    within(inherited).getByRole("button", { name: "清除20%涨跌幅状态" }),
+  );
+  expect(screen.queryByRole("group", { name: "旧链接继承的条件" })).toBeNull();
+  fireEvent.click(button());
+  await screen.findByText("样本主动基金");
+  expect(queries[4].searchParams.has("limit_20pct_status")).toBe(false);
+  for (const key of [
+    "access_scope",
+    "fund_type",
+    "version",
+    "as_of",
+    "index_snapshot_id",
+  ])
+    expect(queries[4].searchParams.get(key)).toBe(
+      queries[3].searchParams.get(key),
+    );
+
+  fields.set("as_of", "2026-05-11T10:00:00.123458Z");
+  await act(async () => {
+    location.hash = fields.toString();
+    window.dispatchEvent(new Event("hashchange"));
+  });
+  expect(
+    await screen.findByRole("group", { name: "旧链接继承的条件" }),
+  ).toBeTruthy();
 });
 
 it.each(["mdf.market.tdx.index.roster", "mdf.market.tdx.stock.roster"])(
