@@ -176,3 +176,65 @@ def test_etf_and_board_modern_weekly_reads_prefer_daily_and_keep_native_route():
         assert raw["total"] == 1 and raw["rows"][0]["week_start"] == "2026-11-09"
         fixed = client.get(path, params=args | {"version": "raw"}).json()
         assert fixed["total"] == 1 and fixed["version"] == "raw"
+
+
+def test_modern_weekly_sections_read_ready_projection_and_label_stale_fallback():
+    payload = dict(
+        open=1000,
+        high=1004,
+        low=999,
+        close=1002,
+        volume=7,
+        amount=None,
+        available_at=AFTER_CLOSE,
+        week_start=MONDAY,
+        week_end=THROUGH,
+        source_trading_day=THROUGH,
+        is_complete=True,
+        source_mode="derived_daily",
+    )
+    ready = dict(
+        total=1,
+        version="derived-version",
+        source_cutoff=AFTER_CLOSE,
+        published_at=AFTER_CLOSE,
+        scope={"catalog_version": "directory"},
+    )
+
+    class ProjectedEtf(EtfStore):
+        def projected_week(self, week, params):
+            assert week == MONDAY and params["offset"] == 0
+            return dict(ready, rows=[etf_fields(payload)])
+
+    class StaleBoard(BoardStore):
+        def projected_week(self, week, cutoff, catalog, *, offset, limit):
+            assert week == MONDAY and cutoff == AFTER_CLOSE
+            return None
+
+    @contextmanager
+    def etf_session():
+        yield EtfKline(ProjectedEtf(), lambda: AFTER_CLOSE)
+
+    @contextmanager
+    def board_session():
+        yield BoardKline(StaleBoard(), lambda: AFTER_CLOSE)
+
+    app = FastAPI()
+    app.include_router(etf_kline_router(read_session=etf_session))
+    app.include_router(board_kline_router(read_session=board_session))
+    client = TestClient(app)
+    args = {"period": "1w", "start": "2026-11-16", "end": "2026-11-20"}
+    base = "/api/r5/tdx/"
+    etf_path, board_path = [
+        base + family + "/daily/query" for family in ("etf", "sector")
+    ]
+    etf = client.get(etf_path, params=args).json()
+    assert etf["projection_state"] == "ready"
+    assert etf["version"] is None and etf["projection_version"] == "derived-version"
+    assert etf["rows"][0]["prices"]["high"] == "1.004"
+    assert etf["provider_requests"] == 0
+    board = client.get(board_path, params=args).json()
+    assert board["projection_state"] == "missing_or_stale"
+    assert board["source_mode"] == "native_retained"
+    raw = client.get(etf_path, params=args | {"weekly_source": "native"}).json()
+    assert "projection_state" not in raw and raw["version"] == "raw"

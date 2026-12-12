@@ -82,7 +82,11 @@ type Bar = {
   source_mode?: "derived_daily" | "native_retained";
   is_final?: boolean | null;
 };
-type Result = Page<Bar> & { local_only: boolean };
+type Result = Page<Bar> & {
+  local_only: boolean;
+  projection_state?: "ready" | "missing_or_stale" | "unbound";
+  projection_version?: string;
+};
 
 function validDate(date: string) {
   return (
@@ -573,7 +577,11 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
             </div>
             <div>
               <dt>行情发布</dt>
-              <dd>{result.version || result.snapshot_id || "见逐行发布"}</dd>
+              <dd>
+                {result.projection_version
+                  ? `派生 ${result.projection_version}`
+                  : result.version || result.snapshot_id || "见逐行发布"}
+              </dd>
             </div>
             <div>
               <dt>查询截止</dt>
@@ -584,6 +592,12 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
               <dd>{result.provider_requests}</dd>
             </div>
           </dl>
+          {result.projection_state === "missing_or_stale" && (
+            <p role="status">本周预计算待刷新，当前显示原生留存。</p>
+          )}
+          {result.projection_state === "unbound" && (
+            <p role="status">预计算刷新尚未接入，当前显示原生留存。</p>
+          )}
           {!result.rows.length && <p role="status">本地无符合条件的 K 线</p>}
           {view === "table" && result.rows.length > 0 && (
             <BarTable data={result} />

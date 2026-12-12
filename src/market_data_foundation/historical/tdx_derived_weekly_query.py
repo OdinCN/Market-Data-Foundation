@@ -28,6 +28,14 @@ def week_bounds(start, end):
     )
 
 
+def cross_section_week(start, end):
+    if start is None or end is None:
+        return None
+    first = start - timedelta(days=start.weekday())
+    last = end - timedelta(days=end.weekday())
+    return first if first == last and first + timedelta(days=6) <= LAST else None
+
+
 def read_calendar(connection, start, end, cutoff):
     allowed = connection.execute(
         """SELECT has_schema_privilege(to_regnamespace('mdf_calendar'), 'USAGE')

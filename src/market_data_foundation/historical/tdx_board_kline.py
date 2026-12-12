@@ -8,6 +8,7 @@ from market_data_foundation.canonical.model import instant, require
 from market_data_foundation.historical.tdx_derived_weekly_query import (
     BAR_FIELDS,
     combined_weeks,
+    cross_section_week,
     derived_weeks,
     week_bounds,
 )
@@ -252,6 +253,21 @@ def derived_bar(item, basis):
     return row
 
 
+def projected_bar(row):
+    if "open" in row:
+        return derived_bar(row, dict(row, quote_code=row["code"]))
+    return dict(
+        row,
+        trading_day=row["week_end"],
+        period="1w",
+        quote_code=row["code"],
+        storage="derived",
+        version=None,
+        is_final=False,
+        **dict.fromkeys(BAR_FIELDS),
+    )
+
+
 def _scaled(value):
     return str(Decimal(str(value)) / 1000) if value is not None else None
 
@@ -273,6 +289,8 @@ class BoardKline:
         snapshot_id,
         version,
         sector_id,
+        *,
+        select_version=True,
     ):
         require(period in PERIODS, "tdx_board_kline_period")
         require(category in ("all", *CATEGORIES), "tdx_board_kline_category")
@@ -294,7 +312,11 @@ class BoardKline:
         params["catalog"] = catalog
         if sector_id:
             require(not self.store.is_statistics(params), "tdx_board_kline_identity")
-        params["version"] = self.store.selected_version(params, snapshot_id or version)
+        params["version"] = (
+            self.store.selected_version(params, snapshot_id or version)
+            if select_version
+            else None
+        )
         return params
 
     def page(self, params, response, offset, limit):
@@ -362,9 +384,49 @@ class BoardKline:
             and order in ("asc", "desc"),
             "tdx_board_kline_page",
         )
-        params = self.context(
-            period, category, as_of, day, board_version, snapshot_id, version, sector_id
+        week = (
+            cross_section_week(start, end)
+            if not legacy_weekly
+            and weekly_source == "auto"
+            and PERIODS.get(period) == "1w"
+            and sector_id is None
+            and category == "all"
+            and snapshot_id is None
+            and version is None
+            and hasattr(self.store, "projected_week")
+            else None
         )
+        params = self.context(
+            period,
+            category,
+            as_of,
+            day,
+            board_version,
+            snapshot_id,
+            version,
+            sector_id,
+            select_version=week is None,
+        )
+        if week is not None:
+            projection = self.store.projected_week(
+                week, params["cutoff"], board_version, offset=offset, limit=limit
+            )
+            if projection:
+                params.update(
+                    version=None, catalog=projection["scope"]["catalog_version"]
+                )
+                response = dict(
+                    rows=[projected_bar(row) for row in projection["rows"]],
+                    total=projection["total"],
+                    source_mode="derived_daily",
+                    projection_state="ready",
+                    projection_version=projection["version"],
+                    projection_published_at=projection["published_at"],
+                    projection_source_cutoff=projection["source_cutoff"],
+                    projection_scope=projection["scope"],
+                )
+                return self.page(params, response, offset, limit)
+            params["version"] = self.store.selected_version(params, None)
         can_derive = (
             not legacy_weekly
             and weekly_source == "auto"
@@ -437,10 +499,15 @@ class BoardKline:
                 public_bar(row, params["period"], params["category"])
                 for row in response["rows"]
             ]
-            if can_derive:
+            if can_derive or week is not None:
                 response["source_mode"] = "native_retained"
                 for row in response["rows"]:
                     row["source_mode"] = "native_retained"
+            if week is not None:
+                state = getattr(self.store, "projection_status", None)
+                response["projection_state"] = (
+                    "unbound" if state and state() == "unbound" else "missing_or_stale"
+                )
         return self.page(params, response, offset, limit)
 
     def instruments(

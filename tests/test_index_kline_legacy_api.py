@@ -448,6 +448,52 @@ def test_latest_modern_single_index_keeps_unknown_activity_and_partial_week(runt
     assert status == 400 and rejected["classification"] == "tdx_index_weekly_source"
 
 
+def test_modern_index_cross_section_reads_materialized_week_and_keeps_raw_opt_in(
+    runtime,
+):
+    router, reader = runtime
+
+    class Projection:
+        ready = True
+
+        def tracking_bound(self, family):
+            return family == "index"
+
+        def read_at(self, connection, family, week, cutoff, **pins):
+            assert family == "index" and week.weekday() == 0 and cutoff == NOW
+            assert pins["catalog_version"] == "directory-current"
+            assert pins["coverage_version"] == "coverage-current"
+            if not self.ready:
+                return None
+            return dict(
+                rows=[dict(week_start=week, week_end=FRI, source_mode="derived_daily")],
+                version="projected",
+                published_at=NOW,
+                source_cutoff=NOW - timedelta(microseconds=1),
+                total=1,
+                next_offset=None,
+                scope={"state": "LOCAL_OBSERVATIONS_ONLY"},
+            )
+
+    marker = Projection()
+    params = dict(period="1w", mode="cross-section", date=FRI, as_of=NOW.isoformat())
+    status, unbound = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and unbound["projection_state"] == "unbound"
+    reader.weekly_projection = marker
+    status, result = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and result["projection_state"] == "ready"
+    assert (
+        result["projection_version"] == "projected" and result["provider_requests"] == 0
+    )
+    status, original = invoke(
+        router, PREFIX + "/query", params | dict(weekly_source="native")
+    )
+    assert status == 200 and "projection_state" not in original
+    marker.ready = False
+    status, fallback = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and fallback["projection_state"] == "missing_or_stale"
+
+
 @pytest.mark.parametrize(
     ("path", "parameters", "classification"),
     [

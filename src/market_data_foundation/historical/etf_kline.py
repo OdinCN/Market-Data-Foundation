@@ -10,6 +10,7 @@ from market_data_foundation.historical.tdx_derived_weekly_query import (
     FIRST,
     LAST,
     combined_weeks,
+    cross_section_week,
     derived_weeks,
     week_bounds,
 )
@@ -132,6 +133,20 @@ def derived_bar(item, basis):
     return row
 
 
+def projected_bar(row):
+    if "open" in row:
+        return derived_bar(row, row)
+    return dict(
+        row,
+        trading_day=row["week_end"],
+        period="1w",
+        storage="derived",
+        version=None,
+        is_final=False,
+        **dict.fromkeys(BAR_FIELDS),
+    )
+
+
 class EtfKline:
     def __init__(self, store, clock):
         self.store, self.clock = store, clock
@@ -242,6 +257,19 @@ class EtfKline:
             order=order,
         )
         derived = []
+        week = (
+            cross_section_week(start, end)
+            if period == "1w"
+            and weekly_source == "auto"
+            and instrument is None
+            and version is None
+            and local_only in ("true", "1")
+            and not search
+            and not include_retained_evidence
+            and hasattr(self.store, "projected_week")
+            else None
+        )
+        projection = self.store.projected_week(week, args) if week is not None else None
         can_derive = (
             weekly_source == "auto"
             and period == "1w"
@@ -259,7 +287,19 @@ class EtfKline:
                 derived_bar(row, by_day[row["source_trading_day"].isoformat()])
                 for row in derived_weeks(daily, trading, cutoff)
             ]
-        if derived:
+        if projection:
+            result = dict(
+                rows=[projected_bar(row) for row in projection["rows"]],
+                total=projection["total"],
+                version=None,
+                source_mode="derived_daily",
+                projection_state="ready",
+                projection_version=projection["version"],
+                projection_published_at=projection["published_at"],
+                projection_source_cutoff=projection["source_cutoff"],
+                projection_scope=projection["scope"],
+            )
+        elif derived:
             result = self.store.page(
                 **(args | {"offset": 0, "limit": (upper - lower).days // 7 + 2})
             )
@@ -280,10 +320,15 @@ class EtfKline:
                 public_bar(row, period, legacy=include_retained_evidence)
                 for row in items
             ]
-            if can_derive:
+            if can_derive or week is not None:
                 result["source_mode"] = "native_retained"
                 for row in result["rows"]:
                     row["source_mode"] = "native_retained"
+            if week is not None:
+                state = getattr(self.store, "projection_status", None)
+                result["projection_state"] = (
+                    "unbound" if state and state() == "unbound" else "missing_or_stale"
+                )
         schedule = (
             self.store.schedule(start, end, cutoff, period) if start and end else None
         )

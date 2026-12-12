@@ -32,6 +32,34 @@ NATIVE = """
 
 
 class PostgresEtfKlineStore(PostgresFundStore):
+    def __init__(
+        self, connection, public_schema, index_schema=None, *, weekly_projection=None
+    ):
+        super().__init__(connection, public_schema, index_schema)
+        self.weekly_projection = weekly_projection
+
+    def projected_week(self, week, params):
+        if self.weekly_projection is None:
+            return None
+        return self.weekly_projection.read_at(
+            self.connection,
+            "etf",
+            week,
+            params["cutoff"],
+            catalog_version=params["catalog"],
+            market=params["market"],
+            offset=params["offset"],
+            limit=params["limit"],
+            require_tracking=True,
+        )
+
+    def projection_status(self):
+        return (
+            "missing_or_stale"
+            if self.weekly_projection and self.weekly_projection.tracking_bound("etf")
+            else "unbound"
+        )
+
     def weekly_daily_inputs(self, params, start, end):
         daily = self.page(
             **(
@@ -254,7 +282,7 @@ class PostgresEtfKlineStore(PostgresFundStore):
         )[0]
 
 
-def etf_kline_session(public_schema, *, connector=None):
+def etf_kline_session(public_schema, *, connector=None, weekly_projection=None):
     from market_data_foundation.historical.fund_roster_postgres import public_namespace
 
     public_namespace(public_schema)
@@ -272,7 +300,10 @@ def etf_kline_session(public_schema, *, connector=None):
             connection.execute("SET LOCAL statement_timeout = '15s'")
             now = connection.execute("SELECT transaction_timestamp()").fetchone()[0]
             yield EtfKline(
-                PostgresEtfKlineStore(connection, public_schema), lambda: now
+                PostgresEtfKlineStore(
+                    connection, public_schema, weekly_projection=weekly_projection
+                ),
+                lambda: now,
             )
 
     return read

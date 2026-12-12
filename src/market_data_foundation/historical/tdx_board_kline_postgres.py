@@ -2,6 +2,7 @@
 
 import re
 from contextlib import contextmanager
+from datetime import timedelta
 
 from psycopg import sql
 from psycopg.rows import dict_row
@@ -14,6 +15,7 @@ from market_data_foundation.historical.tdx_board_kline import (
     weekly_row_key,
 )
 from market_data_foundation.historical.tdx_derived_weekly_query import (
+    read_calendar,
     read_input_calendar,
 )
 
@@ -84,9 +86,12 @@ WEEKLY = """
 
 
 class PostgresBoardKlineStore:
-    def __init__(self, connection, schema, *, canonical_schema=None):
+    def __init__(
+        self, connection, schema, *, canonical_schema=None, weekly_projection=None
+    ):
         self.connection, self.schema = connection, sql.Identifier(schema)
         self.canonical = sql.Identifier(canonical_schema) if canonical_schema else None
+        self.weekly_projection = weekly_projection
 
     def fetch(self, statement, params):
         with self.connection.cursor(row_factory=dict_row) as cursor:
@@ -94,6 +99,35 @@ class PostgresBoardKlineStore:
 
     def sql(self, statement):
         return sql.SQL(statement).format(schema=self.schema)
+
+    def projected_week(self, week, cutoff, catalog, *, offset, limit):
+        if self.weekly_projection is None:
+            return None
+        calendar = read_calendar(
+            self.connection, week, week + timedelta(days=6), cutoff
+        )
+        sessions = [day for day, opened in calendar.items() if opened is True]
+        if not sessions:
+            return None
+        selected = self.catalog(cutoff, max(sessions), catalog)
+        return self.weekly_projection.read_at(
+            self.connection,
+            "sector",
+            week,
+            cutoff,
+            catalog_version=selected,
+            offset=offset,
+            limit=limit,
+            require_tracking=True,
+        )
+
+    def projection_status(self):
+        return (
+            "missing_or_stale"
+            if self.weekly_projection
+            and self.weekly_projection.tracking_bound("sector")
+            else "unbound"
+        )
 
     def weekly_daily_inputs(self, params, start, end):
         rows = self.bars(
@@ -350,7 +384,9 @@ class PostgresBoardKlineStore:
         )[0]
 
 
-def board_kline_session(public_schema, *, canonical_schema=None, connector=None):
+def board_kline_session(
+    public_schema, *, canonical_schema=None, connector=None, weekly_projection=None
+):
     require(
         isinstance(public_schema, str)
         and len(public_schema) <= 63
@@ -381,7 +417,10 @@ def board_kline_session(public_schema, *, canonical_schema=None, connector=None)
             now = connection.execute("SELECT transaction_timestamp()").fetchone()[0]
             yield BoardKline(
                 PostgresBoardKlineStore(
-                    connection, public_schema, canonical_schema=canonical_schema
+                    connection,
+                    public_schema,
+                    canonical_schema=canonical_schema,
+                    weekly_projection=weekly_projection,
                 ),
                 lambda: now,
             )

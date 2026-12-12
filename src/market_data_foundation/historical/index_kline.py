@@ -131,12 +131,13 @@ class Selection:
 
 
 class IndexKline:
-    def __init__(self, conn, store, head, calendar=None):
+    def __init__(self, conn, store, head, calendar=None, *, weekly_projection=None):
         self.conn = conn
         self.store = store
         self.head = head
         self.catalog = RelationalIndexCatalogReader(PostgresLedger(conn, store.schema))
         self.calendar = calendar.trading_calendar if calendar else self.read_calendar
+        self.weekly_projection = weekly_projection
 
     def has_data(self):
         return self.store.has_data(self.conn, self.head)
@@ -400,6 +401,19 @@ class IndexKline:
             and mode != "cross-section"
             and weekly_source == "auto"
         )
+        cross = (
+            period == "1w"
+            and mode == "cross-section"
+            and weekly_source == "auto"
+            and identity is None
+            and limit <= 1000
+        )
+        projection_reader = getattr(self, "weekly_projection", None)
+        bound = (
+            cross
+            and projection_reader is not None
+            and projection_reader.tracking_bound("index")
+        )
         exact = bool(identity and SID.fullmatch(identity))
         if derived:
             state, daily = self.derived_weekly_inputs(
@@ -416,6 +430,51 @@ class IndexKline:
             )
         else:
             state = self.selection(period, identity, as_of, snapshot_id, upper)
+            if bound:
+                projection = projection_reader.read_at(
+                    self.conn,
+                    "index",
+                    monday(day),
+                    state.cutoff,
+                    catalog_version=state.snapshot,
+                    coverage_version=state.coverage,
+                    offset=offset,
+                    limit=limit,
+                    require_tracking=True,
+                )
+                if projection:
+                    rows = [
+                        dict(
+                            row,
+                            date=row["week_end"],
+                            source_date=row.get("source_trading_day"),
+                            version=None,
+                            raw_sha256=None,
+                        )
+                        for row in projection["rows"]
+                    ]
+                    return dict(
+                        **state.pins(),
+                        rows=rows,
+                        total=projection["total"],
+                        limit=limit,
+                        offset=offset,
+                        next_offset=projection["next_offset"],
+                        period=period,
+                        coverage_status="partial",
+                        coverage_reason=projection["scope"]["state"],
+                        coverage_start=None,
+                        coverage_end=None,
+                        missing_windows=[],
+                        provider_requests=0,
+                        provider_requests_complete=True,
+                        source_mode="derived_daily",
+                        projection_state="ready",
+                        projection_version=projection["version"],
+                        projection_published_at=projection["published_at"],
+                        projection_source_cutoff=projection["source_cutoff"],
+                        projection_scope=projection["scope"],
+                    )
             args = dict(
                 state.read_filters(),
                 period=period,
@@ -456,6 +515,14 @@ class IndexKline:
             period=period,
             provider_requests=0,
             provider_requests_complete=True,
+            **(
+                dict(
+                    projection_state="missing_or_stale" if bound else "unbound",
+                    source_mode="native_retained",
+                )
+                if cross
+                else {}
+            ),
         )
 
     def range_coverage(self, period, start, end, cutoff, page):
@@ -503,7 +570,9 @@ class IndexKline:
         return dict(**state.pins(), rows=rows, period=period, provider_requests=0)
 
 
-def index_kline_session(schema, *, connector=None, calendar=None):
+def index_kline_session(
+    schema, *, connector=None, calendar=None, weekly_projection=None
+):
     """Use the same local connection binding as the official index directory."""
     store = Store(schema)
     if connector is None:
@@ -532,7 +601,13 @@ def index_kline_session(schema, *, connector=None, calendar=None):
                         "SELECT pg_advisory_unlock_shared(hashtextextended(%s,0))", key
                     )
                     released = True
-                    yield IndexKline(connection, store, now, calendar)
+                    yield IndexKline(
+                        connection,
+                        store,
+                        now,
+                        calendar,
+                        weekly_projection=weekly_projection,
+                    )
             finally:
                 if not released:
                     with connection.transaction():

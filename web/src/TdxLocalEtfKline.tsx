@@ -89,6 +89,8 @@ type Result = Pins & {
   provider_requests: number;
   local_only: boolean;
   readthrough?: Readthrough;
+  projection_state?: "ready" | "missing_or_stale" | "unbound";
+  projection_version?: string;
   provider_requests_complete?: boolean;
   calendar: {
     open_sessions: number;
@@ -571,13 +573,19 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
       {result && view === "table" && (
         <>
           <p role="status">
-            {result.readthrough
-              ? sourceStatus(result.readthrough)
-              : sourceEnabled
-                ? "本次按本地返回"
-                : result.rows.length
-                  ? "本地留存观测；范围完整性未核实"
-                  : "本地缺口：没有符合条件的已发布行情"}{" "}
+            {result.projection_state === "ready"
+              ? "本地派生周截面"
+              : result.projection_state === "missing_or_stale"
+                ? "本周预计算待刷新，当前显示原生留存"
+                : result.projection_state === "unbound"
+                  ? "预计算刷新尚未接入，当前显示原生留存"
+                  : result.readthrough
+                    ? sourceStatus(result.readthrough)
+                    : sourceEnabled
+                      ? "本次按本地返回"
+                      : result.rows.length
+                        ? "本地留存观测；范围完整性未核实"
+                        : "本地缺口：没有符合条件的已发布行情"}{" "}
             · 来源请求{" "}
             {result.provider_requests_complete === false
               ? result.provider_requests > 0
@@ -591,7 +599,8 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
             <code>{result.catalog_version}</code> ·{" "}
             {period === "1w" ? "本地周发布版本" : "限定发布版本"}{" "}
             <code>
-              {result.version ??
+              {result.projection_version ??
+                result.version ??
                 (period === "1w" ? "未发布" : "跨发布，见逐行版本")}
             </code>
           </p>

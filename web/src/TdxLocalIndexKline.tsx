@@ -75,6 +75,8 @@ type Result = Publication & {
   coverage_start?: string | null;
   coverage_end?: string | null;
   missing_windows?: { start: string; end: string; slots: number }[];
+  projection_state?: "ready" | "missing_or_stale" | "unbound";
+  projection_version?: string;
 };
 
 const coverageStatuses: Record<string, string> = {
@@ -87,6 +89,8 @@ const coverageReasons: Record<string, string> = {
   session_not_closed: "交易时段尚未结束",
   uncovered_slots: "部分交易时段缺少本地行情",
   verified_empty: "已核实范围内无符合条件的行情",
+  LOCAL_OBSERVATIONS_ONLY: "仅覆盖当时已准入的行情路线",
+  PARTIAL: "部分已准入路线日线不完整",
 };
 
 function publicationMatches(
@@ -126,6 +130,12 @@ function ResultFacts({ data }: { data: Result }) {
           data.coverage_end &&
           ` · 覆盖日期 ${data.coverage_start} 至 ${data.coverage_end}`}
       </p>
+      {data.projection_state === "missing_or_stale" && (
+        <p role="status">本周预计算待刷新，当前显示原生留存。</p>
+      )}
+      {data.projection_state === "unbound" && (
+        <p role="status">预计算刷新尚未接入，当前显示原生留存。</p>
+      )}
       <dl>
         <dt>目录快照</dt>
         <dd>{data.snapshot_id ? <code>{data.snapshot_id}</code> : "未提供"}</dd>
@@ -137,6 +147,14 @@ function ResultFacts({ data }: { data: Result }) {
         <dd>{formatBeijingTime(data.as_of)}</dd>
         <dt>来源请求</dt>
         <dd>{data.provider_requests}</dd>
+        {data.projection_version && (
+          <>
+            <dt>派生周线版</dt>
+            <dd>
+              <code>{data.projection_version}</code>
+            </dd>
+          </>
+        )}
       </dl>
       {data.missing_windows && data.missing_windows.length > 0 && (
         <details>
