@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { Transport } from "./api";
 import { formatBeijingTime } from "./beijingTime";
 import {
@@ -24,7 +24,12 @@ import {
   type RecordReadError,
   type RuntimeFamily,
 } from "./RuntimeFamily";
-import { StrategySwitch } from "./StrategySwitch";
+import {
+  liveTdxStrategyIntent,
+  TdxPeriodicData,
+  TdxPeriodicRunState,
+  TdxPeriodicStrategyControl,
+} from "./TdxPeriodicStrategyControl";
 import { TDX_FUND_ROSTER_READER } from "./TdxFundRoster";
 import { useCollectionSubmit } from "./useCollectionSubmit";
 import { useTdxPendingJob } from "./useTdxPendingJob";
@@ -47,6 +52,7 @@ type Job = {
   finished_at?: string;
   origin?: string;
   strategy_id?: string;
+  clock_controlled?: boolean | null;
   scheduled_for?: string;
   provider_requests?: number;
   provider_requests_complete?: boolean;
@@ -64,10 +70,16 @@ type Strategy = {
   configured_enabled: boolean;
   capability_enabled?: boolean;
   worker_online?: boolean;
+  calendar_state?: string | null;
   write_eligible?: boolean;
   schedule: string;
   latest_data_period?: string;
   last_successful_collection_at?: string;
+  next_scheduled_at?: string;
+  latest_periodic_execution?: Pick<
+    Job,
+    "request_id" | "state" | "origin" | "strategy_id" | "clock_controlled"
+  > | null;
 };
 
 const get = <T,>(transport: Transport, path: string, signal?: AbortSignal) =>
@@ -417,83 +429,6 @@ async function readStrategy(transport: Transport, signal?: AbortSignal) {
   return policy;
 }
 
-function PolicySwitch({
-  policy,
-  props,
-  refresh,
-}: {
-  policy: Strategy;
-  props: FamilyProps;
-  refresh: () => void;
-}) {
-  const { transport, generation, stale } = props;
-  const action = useRef<AbortController | null>(null);
-  const [sending, setSending] = useState(false);
-  const [observation, setObservation] = useState<{
-    basis: Strategy;
-    actual: Strategy | null;
-    requested: boolean;
-  }>();
-  useEffect(() => {
-    setSending(false);
-    setObservation(undefined);
-    return () => {
-      action.current?.abort();
-      action.current = null;
-    };
-  }, [transport, generation, policy.id]);
-  const current = observation?.basis === policy ? observation : undefined;
-  const facts = current?.actual ?? policy;
-  const uncertain = current?.actual === null;
-  const enabled = facts.configured_enabled;
-  const writable =
-    facts.write_eligible === true &&
-    (enabled || facts.capability_enabled === true) &&
-    !stale;
-  async function toggle() {
-    if (!writable || uncertain || action.current) return;
-    const controller = new AbortController();
-    action.current = controller;
-    setSending(true);
-    const requested = !enabled;
-    await post(
-      transport,
-      "/strategy",
-      { enabled: requested },
-      controller.signal,
-    ).catch(() => {});
-    if (controller.signal.aborted) return;
-    const actual = await readStrategy(transport, controller.signal).catch(
-      () => null,
-    );
-    if (controller.signal.aborted) return;
-    setObservation({ basis: policy, actual, requested });
-    action.current = null;
-    setSending(false);
-    refresh();
-  }
-  return (
-    <>
-      <StrategySwitch
-        asset={title}
-        enabled={enabled}
-        saving={sending}
-        uncertain={uncertain}
-        disabled={!writable || sending || uncertain}
-        onToggle={() => void toggle()}
-      />
-      {uncertain && (
-        <button type="button" onClick={refresh}>
-          核实策略
-        </button>
-      )}
-      {current?.actual && current.requested !== enabled && (
-        <p role="status">独立回读显示策略状态未变更，可重新操作。</p>
-      )}
-    </>
-  );
-}
-
 export const TDX_ETF_LIST_FAMILY: RuntimeFamily = {
   ...TDX_FUND_ROSTER_READER,
   collection: {
@@ -515,7 +450,9 @@ export const TDX_ETF_LIST_FAMILY: RuntimeFamily = {
         scope: title,
         result: result(job),
         schedule:
-          job.origin === "periodic" && job.strategy_id === strategyId
+          job.origin === "periodic" &&
+          job.strategy_id === strategyId &&
+          !job.clock_controlled
             ? strategyId
             : undefined,
         facts: job,
@@ -538,33 +475,90 @@ export const TDX_ETF_LIST_FAMILY: RuntimeFamily = {
   },
   periodic: (data, props, refresh) => {
     const policy = data as Strategy;
+    const job = policy.latest_periodic_execution;
     return {
       row: {
         id: strategyId,
         search: title,
         cells: [
-          title,
-          <PolicySwitch policy={policy} props={props} refresh={refresh} />,
-          policy.latest_data_period ?? "待核实",
+          <span className="strategy-target">{title}</span>,
+          <span className="strategy-control">
+            <TdxPeriodicStrategyControl
+              title={title}
+              path={strategyPath}
+              policy={policy}
+              intent={liveTdxStrategyIntent(policy)}
+              props={props}
+              observe={async (transport, signal) =>
+                liveTdxStrategyIntent(await readStrategy(transport, signal))
+              }
+              refresh={refresh}
+            >
+              {(configured) => (
+                <TdxPeriodicRunState
+                  configured={configured}
+                  effective={policy.enabled}
+                  workerOnline={policy.worker_online}
+                  calendarState={policy.calendar_state}
+                  nextAt={policy.next_scheduled_at}
+                />
+              )}
+            </TdxPeriodicStrategyControl>
+          </span>,
+          <TdxPeriodicData
+            period={policy.latest_data_period}
+            lastSuccess={policy.last_successful_collection_at}
+          />,
         ],
       },
       detail: (
-        <dl>
-          <Fact name="调度规则">{policy.schedule}</Fact>
-          <Fact name="执行器">
-            {policy.worker_online == null
-              ? "待核实"
-              : policy.worker_online
-                ? "在线"
-                : "离线"}
-          </Fact>
-          <Fact name="最近发布目录观测日">
-            {policy.latest_data_period ?? "待核实"}
-          </Fact>
-          <Fact name="最近成功采集">
-            {formatBeijingTime(policy.last_successful_collection_at, "待核实")}
-          </Fact>
-        </dl>
+        <>
+          <dl>
+            <Fact name="调度规则">{policy.schedule}</Fact>
+            <Fact name="执行器">
+              {policy.worker_online == null
+                ? "待核实"
+                : policy.worker_online
+                  ? "在线"
+                  : "离线"}
+            </Fact>
+            <Fact name="最近发布目录观测日">
+              {policy.latest_data_period ?? "待核实"}
+            </Fact>
+            <Fact name="最近成功采集">
+              {formatBeijingTime(
+                policy.last_successful_collection_at,
+                "待核实",
+              )}
+            </Fact>
+          </dl>
+          {job &&
+            job.origin === "periodic" &&
+            job.strategy_id === strategyId &&
+            !job.clock_controlled &&
+            uuidValid(job.request_id) && (
+              <p>
+                最近周期执行：{states[job.state] ?? job.state}{" "}
+                <button
+                  type="button"
+                  onClick={() =>
+                    props.navigate("collection", {
+                      asset: asset.identity,
+                      asset_revision: asset.revision,
+                      operation: null,
+                      tab: "executions",
+                      execution_asset: assetKey,
+                      execution_schedule: strategyId,
+                      schedule: null,
+                      job: job.request_id,
+                    })
+                  }
+                >
+                  查看原执行 {job.request_id}
+                </button>
+              </p>
+            )}
+        </>
       ),
       refresh,
     };

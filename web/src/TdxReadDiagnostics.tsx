@@ -14,6 +14,7 @@ export function readableTdxJobs(
 }
 export type TdxStrategy = {
   enabled: boolean;
+  configured_enabled?: boolean;
   worker_online: boolean;
   heartbeat_at?: string;
   calendar_state?: string;
@@ -21,6 +22,7 @@ export type TdxStrategy = {
   latest_data_period?: string;
   last_successful_collection_at?: string;
   roster_facts?: {
+    capability_enabled?: boolean;
     next_scheduled_at?: string;
     latest_data_period?: string;
     last_successful_collection_at?: string;

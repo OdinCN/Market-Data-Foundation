@@ -18,7 +18,6 @@ import { recordsWithReadErrors, RecordReadErrors } from "./RuntimeFamily";
 import {
   TdxStrategyBlock,
   readableTdxJobs,
-  type TdxStrategy,
   type TdxJobList,
 } from "./TdxReadDiagnostics";
 import { DateField } from "./DateField";
@@ -35,7 +34,12 @@ import { WorkflowTable } from "./WorkflowTable";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { beijingInputToIso, formatBeijingTime } from "./beijingTime";
 import { tdxCall, tdxStateLabel, type TdxJob } from "./TdxDailyWorkbench";
-import { TdxExecutionDetail } from "./TdxDailyFamily";
+import {
+  readStockPeriodicStrategy,
+  TdxExecutionDetail,
+  TdxStockPeriodicControl,
+} from "./TdxDailyFamily";
+import { TdxPeriodicData } from "./TdxPeriodicStrategyControl";
 import { TdxApiDocumentation } from "./TdxApiDocumentation";
 import { requestId } from "./CpiTimeSeriesCollection";
 import { tdxJobOrigin, rosterJobScope, tdxBriefs } from "./tdxJobPresentation";
@@ -584,44 +588,39 @@ export const TDX_ROSTER_FAMILY: RuntimeFamily = {
       data.read_errors,
     );
   },
-  async readPeriodic(transport, signal) {
-    const value = await tdxCall<TdxStrategy>(transport, "/strategy", signal);
-    if (
-      typeof value.enabled !== "boolean" ||
-      typeof value.worker_online !== "boolean"
-    )
-      throw Error("strategy_unverified");
-    return value;
-  },
+  readPeriodic: readStockPeriodicStrategy,
   periodic(value, props, refresh) {
-    const data = value as TdxStrategy;
+    const data = value as Awaited<ReturnType<typeof readStockPeriodicStrategy>>;
+    const { strategy } = data;
     return {
       title: `${title} · 盘前目录刷新`,
       row: {
         id: "tdx-roster-auto",
         search: `${title} 09:00`,
         cells: [
-          title,
-          <span>
-            复用日线策略：{data.enabled ? "已开启" : "已暂停"}；执行器
-            {data.worker_online ? "在线" : "离线"}
-          </span>,
-          <span>
-            {data.roster_facts?.latest_data_period ?? "待核实"}
-            <br />
-            下次计划：
-            {formatBeijingTime(data.roster_facts?.next_scheduled_at, "未核实")}
-          </span>,
+          <span className="strategy-target">{title}</span>,
+          <TdxStockPeriodicControl
+            data={data}
+            props={props}
+            refresh={refresh}
+            assetTitle={title}
+            nextAt={strategy.roster_facts?.next_scheduled_at}
+            assetCapability={strategy.roster_facts?.capability_enabled}
+          />,
+          <TdxPeriodicData
+            period={strategy.roster_facts?.latest_data_period}
+            lastSuccess={strategy.roster_facts?.last_successful_collection_at}
+          />,
         ],
       },
       refresh,
       detail: (
         <section aria-label="TDX 名册 周期详情">
-          <TdxStrategyBlock strategy={data} />
+          <TdxStrategyBlock strategy={strategy} />
           <p>
             最近成功采集：
             {formatBeijingTime(
-              data.roster_facts?.last_successful_collection_at,
+              strategy.roster_facts?.last_successful_collection_at,
               "未核实",
             )}
           </p>

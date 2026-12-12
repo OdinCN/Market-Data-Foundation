@@ -14,6 +14,12 @@ import type {
   RuntimeAssetReader,
   RuntimeFamily,
 } from "./RuntimeFamily";
+import {
+  liveTdxStrategyIntent,
+  TdxPeriodicData,
+  TdxPeriodicRunState,
+  TdxPeriodicStrategyControl,
+} from "./TdxPeriodicStrategyControl";
 import { tdxStateLabel } from "./TdxDailyWorkbench";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { Fact } from "./WorkflowTable";
@@ -46,8 +52,11 @@ type Policy = {
   id: string;
   exists: boolean;
   configured_enabled: boolean;
+  write_eligible?: boolean;
+  capability_enabled?: boolean;
   enabled: boolean | null;
   worker_online: boolean | null;
+  calendar_state?: string | null;
   schedule: string;
   next_scheduled_at?: string;
   latest_data_period?: string;
@@ -62,6 +71,7 @@ export function tdxLivePeriodicRead(
 ): RuntimeFamily {
   const { asset, title } = reader;
   const prefix = `/api/r5/tdx/live-workbench/${kind}`;
+  const strategyPath = prefix + "/strategy";
   const id = `tdx-live-${kind}`;
   const fields = {
     asset: asset.identity,
@@ -75,6 +85,26 @@ export function tdxLivePeriodicRead(
   const isJob = (job: Job | undefined, expected: string) =>
     job?.kind === kind && job.request_id === expected && uuidValid(expected);
   const result = (job: Job) => tdxStateLabel[job.state] ?? job.state;
+
+  async function readStrategy(
+    transport: FamilyProps["transport"],
+    signal: AbortSignal,
+  ) {
+    const policy = await requestCpiJson<Policy>(
+      transport,
+      strategyPath,
+      { signal },
+      60000,
+    );
+    if (
+      policy?.id !== id ||
+      policy.exists !== true ||
+      typeof policy.configured_enabled !== "boolean" ||
+      typeof policy.schedule !== "string"
+    )
+      throw Error("tdx_live_strategy_unverified");
+    return policy;
+  }
 
   function Detail(props: FamilyProps) {
     const { transport, route, generation, execution } = props;
@@ -136,8 +166,8 @@ export function tdxLivePeriodicRead(
   return {
     ...reader,
     collection: null,
-    periodicStrategy: { id, path: prefix + "/strategy" },
-    Collection: () => <p>当前接入仅提供策略和原执行回读。</p>,
+    periodicStrategy: { id, path: strategyPath },
+    Collection: () => <p>自动采集开关和原执行记录见周期任务。</p>,
     ExecutionDetail: Detail,
     async readExecutions(transport, signal) {
       try {
@@ -176,20 +206,7 @@ export function tdxLivePeriodicRead(
     },
     async readPeriodic(transport, signal) {
       try {
-        const policy = await requestCpiJson<Policy>(
-          transport,
-          prefix + "/strategy",
-          { signal },
-          60000,
-        );
-        if (
-          policy?.id !== id ||
-          policy.exists !== true ||
-          typeof policy.configured_enabled !== "boolean" ||
-          typeof policy.schedule !== "string"
-        )
-          throw Error("tdx_live_strategy_unverified");
-        return policy;
+        return await readStrategy(transport, signal);
       } catch (error) {
         if (
           error instanceof CpiServiceFailure &&
@@ -214,25 +231,53 @@ export function tdxLivePeriodicRead(
           : policy.worker_online === false
             ? "离线"
             : "待核实";
-      const next = formatBeijingTime(policy.next_scheduled_at, "未核实");
+      const next = !policy.configured_enabled
+        ? "已暂停"
+        : policy.enabled === true && policy.worker_online === true
+          ? formatBeijingTime(policy.next_scheduled_at, "未核实")
+          : "尚未核实";
       const job = policy.latest_periodic_execution;
       return {
         row: {
           id,
           search: `${title} ${policy.schedule}`,
           cells: [
-            title,
-            <span>
-              策略{enabled}；执行器{worker}
-              <br />
-              下次计划：{next}
+            <span className="strategy-target">{title}</span>,
+            <span className="strategy-control">
+              <TdxPeriodicStrategyControl
+                title={title}
+                path={strategyPath}
+                policy={policy}
+                intent={liveTdxStrategyIntent(policy)}
+                props={props}
+                observe={async (transport, signal) =>
+                  liveTdxStrategyIntent(await readStrategy(transport, signal))
+                }
+                refresh={refresh}
+              >
+                {(configured) => (
+                  <TdxPeriodicRunState
+                    configured={configured}
+                    effective={policy.enabled}
+                    workerOnline={policy.worker_online}
+                    calendarState={policy.calendar_state}
+                    nextAt={policy.next_scheduled_at}
+                  />
+                )}
+              </TdxPeriodicStrategyControl>
             </span>,
-            policy.latest_data_period ?? "待核实",
+            <TdxPeriodicData
+              period={policy.latest_data_period}
+              lastSuccess={policy.last_successful_collection_at}
+            />,
           ],
         },
         detail: (
           <>
             <dl>
+              <Fact name="自动采集意图">
+                {policy.configured_enabled ? "已启用" : "已暂停"}
+              </Fact>
               <Fact name="策略">{enabled}</Fact>
               <Fact name="执行器">{worker}</Fact>
               <Fact name="调度规则">{policy.schedule}</Fact>
