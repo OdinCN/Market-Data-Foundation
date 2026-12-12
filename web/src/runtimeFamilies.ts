@@ -17,12 +17,20 @@ export const RUNTIME_FAMILIES: readonly RuntimeFamily[] = [
   TDX_ROSTER_FAMILY,
   TRADING_CALENDAR_FAMILY,
   TDX_ETF_LIST_FAMILY,
-  tdxLivePeriodicRead(TDX_BOARD_ROSTER_READER, "sector-list"),
-  tdxLivePeriodicRead(TDX_LOCAL_BOARD_KLINE_READER, "sector-daily"),
-  tdxLivePeriodicRead(TDX_OFFICIAL_INDEX_READER, "index-list"),
-  tdxLivePeriodicRead(TDX_LOCAL_INDEX_KLINE_READER, "index-daily"),
-  tdxLivePeriodicRead(TDX_LOCAL_ETF_KLINE_READER, "etf-daily"),
 ];
 
+const TDX_READERS_WITH_PERIODIC = [
+  [TDX_BOARD_ROSTER_READER, "sector-list"],
+  [TDX_LOCAL_BOARD_KLINE_READER, "sector-daily"],
+  [TDX_LOCAL_ETF_KLINE_READER, "etf-daily"],
+  [TDX_OFFICIAL_INDEX_READER, "index-list"],
+  [TDX_LOCAL_INDEX_KLINE_READER, "index-daily"],
+] as const;
+
 export const READ_ONLY_RUNTIME_ASSET_READERS: readonly RuntimeAssetReader[] =
-  [];
+  TDX_READERS_WITH_PERIODIC.map(([reader]) => reader);
+
+export const PERIODIC_READ_FAMILIES: readonly RuntimeFamily[] =
+  TDX_READERS_WITH_PERIODIC.map(([reader, kind]) =>
+    tdxLivePeriodicRead(reader, kind),
+  );
