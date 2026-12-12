@@ -5,6 +5,12 @@ from datetime import date
 from decimal import Decimal
 
 from market_data_foundation.canonical.model import instant, require
+from market_data_foundation.historical.tdx_derived_weekly_query import (
+    BAR_FIELDS,
+    combined_weeks,
+    derived_weeks,
+    week_bounds,
+)
 
 PERIODS = {"1d": "1d", "day": "1d", "1w": "1w", "week": "1w"}
 CATEGORIES = ("industry", "concept", "style", "region")
@@ -224,6 +230,28 @@ def weekly_row_key(row):
     return row["version_identity"], row["ordinal"]
 
 
+def derived_bar(item, basis):
+    row = public_bar(
+        {
+            **basis,
+            **{field + "_native": item[field] for field in BAR_FIELDS},
+            "categories": [basis["category"]] if basis.get("category") else [],
+            "version_identity": None,
+            "content_digest": None,
+            "trading_day": item["week_end"],
+            "is_final": item["is_complete"],
+            "first_available_at": item["available_at"],
+            "source_native_day": None,
+        },
+        "1w",
+        basis.get("category"),
+    )
+    row.update(item, storage="derived")
+    if row["economic_units"] == "go-v1.0.0-native-board-r1":
+        row["economic_units"] = "daily-derived-r1"
+    return row
+
+
 def _scaled(value):
     return str(Decimal(str(value)) / 1000) if value is not None else None
 
@@ -304,8 +332,10 @@ class BoardKline:
         order="desc",
         local_only="true",
         legacy_weekly=False,
+        weekly_source="auto",
     ):
         require(local_only in ("true", "false", "0", "1"), "tdx_board_kline_local_only")
+        require(weekly_source in ("auto", "native"), "tdx_board_weekly_source")
         if day is not None and PERIODS.get(period) == "1w":
             require(
                 all(value in (None, day) for value in (start, end)),
@@ -335,6 +365,59 @@ class BoardKline:
         params = self.context(
             period, category, as_of, day, board_version, snapshot_id, version, sector_id
         )
+        can_derive = (
+            not legacy_weekly
+            and weekly_source == "auto"
+            and params["period"] == "1w"
+            and params["sector_id"] is not None
+            and snapshot_id is None
+            and version is None
+            and hasattr(self.store, "weekly_daily_inputs")
+        )
+        derived = []
+        if can_derive:
+            daily_args = params | {"period": "1d", "version": None}
+            derive_start, derive_end = start, end
+            if derive_start is None:
+                latest = self.store.bars(
+                    daily_args, start=None, end=None, offset=0, limit=1, order="desc"
+                )["rows"]
+                if latest:
+                    day_value = latest[0]["trading_day"]
+                    derive_start = derive_end = (
+                        date.fromisoformat(day_value)
+                        if isinstance(day_value, str)
+                        else day_value
+                    )
+            if derive_start is not None:
+                lower, upper = week_bounds(derive_start, derive_end)
+                daily, trading = self.store.weekly_daily_inputs(
+                    daily_args, lower, upper
+                )
+                by_day = {str(row["trading_day"]): row for row in daily}
+                derived = [
+                    derived_bar(row, by_day[row["source_trading_day"].isoformat()])
+                    for row in derived_weeks(daily, trading, params["cutoff"])
+                ]
+        if derived:
+            native = self.store.bars(
+                params,
+                start=derive_start,
+                end=derive_end,
+                offset=0,
+                limit=(upper - lower).days // 7 + 2,
+                order=order,
+            )
+            response = combined_weeks(
+                derived,
+                [public_bar(row, "1w", params["category"]) for row in native["rows"]],
+                order=order,
+                offset=offset,
+                limit=limit,
+            )
+            params["version"] = None
+            return self.page(params, response, offset, limit)
+
         response = self.store.bars(
             params, start=start, end=end, offset=offset, limit=limit, order=order
         )
@@ -354,6 +437,10 @@ class BoardKline:
                 public_bar(row, params["period"], params["category"])
                 for row in response["rows"]
             ]
+            if can_derive:
+                response["source_mode"] = "native_retained"
+                for row in response["rows"]:
+                    row["source_mode"] = "native_retained"
         return self.page(params, response, offset, limit)
 
     def instruments(

@@ -61,7 +61,8 @@ type Bar = Member & {
   native_price_unit?: string | null;
   native_volume_unit?: string | null;
   native_amount_unit?: string | null;
-  storage?: "temporary" | "local" | "published";
+  storage?: "temporary" | "local" | "published" | "persisted" | "derived";
+  source_mode?: "derived_daily" | "native_retained";
   version: string | null;
   available_at: string | null;
   snapshot_available_at?: string | null;
@@ -108,10 +109,10 @@ function matches(data: Pins, params: URLSearchParams) {
     (!params.has("version") || data.version === params.get("version"))
   );
 }
-function pin(params: URLSearchParams, data: Pins) {
+function pin(params: URLSearchParams, data: Pins, includeVersion = true) {
   params.set("as_of", data.as_of);
   params.set("catalog_version", data.catalog_version);
-  if (data.version) params.set("version", data.version);
+  if (includeVersion && data.version) params.set("version", data.version);
 }
 function validDate(value: string) {
   return (
@@ -238,7 +239,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   if (member && picker) {
     params.set("market", String(member.market));
     params.set("instrument", member.instrument);
-    if (!sourceEnabled) pin(params, picker);
+    if (!sourceEnabled) pin(params, picker, period !== "1w" || !!routeVersion);
   }
   if (mode === "range") {
     params.set("start", start);
@@ -646,7 +647,11 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
                         : row.is_final === false
                           ? "未收周"
                           : "待核实",
-                      row.storage === "temporary" ? "临时回源" : "本地留存",
+                      row.source_mode === "derived_daily"
+                        ? "日 K 合成"
+                        : row.storage === "temporary"
+                          ? "临时回源"
+                          : "原生周 K",
                     ]
                   : [row.trading_day]),
                 ...["open", "high", "low", "close"].map(

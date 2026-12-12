@@ -385,6 +385,69 @@ def test_market_cross_section_and_pinned_page_do_not_switch_snapshot(runtime):
     assert status == 200 and [r["security_id"] for r in day["rows"]] == [SZ]
 
 
+def test_modern_index_week_derives_visible_day_rows_and_preserves_native_pin(runtime):
+    router, reader = runtime
+    reader.store.rows += [
+        dict(row(MON), open=Decimal("100.000"), low=Decimal("99.000")),
+        row(MON + timedelta(days=1)),
+    ]
+    params = dict(
+        period="1w", official_id=SSE, start=MON - timedelta(days=7), end=FRI, limit=1
+    )
+    status, first = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and first["total"] == 2 and first["next_offset"] == 1
+    (bar,) = first["rows"]
+    assert bar["source_mode"] == bar["source"] == "derived_daily"
+    assert (bar["week_start"], bar["week_end"], bar["source_date"]) == (
+        str(MON),
+        str(FRI),
+        str(FRI),
+    )
+    assert (bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"]) == (
+        100,
+        129,
+        99,
+        127.025,
+        505,
+    )
+    assert bar["is_complete"] is True
+    assert bar["version"] is bar["raw_sha256"] is bar["evidence_ref"] is None
+    assert bar["input_versions"] == ["v-new", "v-old"]
+
+    reader.head += timedelta(days=1)
+    reader.store.rows.append(dict(row(MON, available=reader.head), open=Decimal("90")))
+    fixed = dict(
+        as_of=first["as_of"],
+        catalog_snapshot_id=first["snapshot_id"],
+        coverage_snapshot_id=first["coverage_snapshot_id"],
+    )
+    status, replay = invoke(router, PREFIX + "/query", params | fixed)
+    assert status == 200 and replay == first
+    status, second = invoke(router, PREFIX + "/query", params | fixed | dict(offset=1))
+    assert status == 200 and second["total"] == 2 and second["next_offset"] is None
+    assert second["rows"][0]["source_mode"] == "native_retained"
+    status, native = invoke(
+        router, PREFIX + "/query", params | fixed | dict(weekly_source="native")
+    )
+    assert status == 200 and native["rows"][0]["raw_sha256"] == "a" * 64
+    assert native["rows"][0]["open"] == 123.041
+
+
+def test_latest_modern_single_index_keeps_unknown_activity_and_partial_week(runtime):
+    router, _ = runtime
+    params = dict(period="1w", mode="latest", official_id=CSI, as_of=NOW.isoformat())
+    status, latest = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and latest["coverage_status"] == "partial"
+    (bar,) = latest["rows"]
+    assert bar["source_mode"] == "derived_daily" and bar["is_complete"] is False
+    assert bar["volume"] is bar["amount"] is None
+    assert bar["source_date"] == str(WED)
+    status, rejected = invoke(
+        router, PREFIX + "/query", params | dict(weekly_source="anything")
+    )
+    assert status == 400 and rejected["classification"] == "tdx_index_weekly_source"
+
+
 @pytest.mark.parametrize(
     ("path", "parameters", "classification"),
     [

@@ -130,7 +130,7 @@ function fixture(
 }
 
 const visibleWeek = () =>
-  within(screen.getByRole("region", { name: "沪深北 A 股原生周 K 线" }));
+  within(screen.getByRole("region", { name: "沪深北 A 股周 K 线" }));
 const queryButton = () =>
   visibleWeek().getByRole<HTMLButtonElement>("button", { name: "查询数据" });
 const queries = (seen: URL[]) =>
@@ -148,7 +148,7 @@ it("keeps the existing day query as the default and preserves its stock when swi
   });
   expect(period.value).toBe("1d");
   expect(
-    screen.queryByRole("region", { name: "沪深北 A 股原生周 K 线" }),
+    screen.queryByRole("region", { name: "沪深北 A 股周 K 线" }),
   ).toBeNull();
   expect(seen.some((url) => url.pathname.startsWith(prefix))).toBe(false);
   const dayCode = screen.getByRole<HTMLInputElement>("textbox", {
@@ -219,7 +219,7 @@ it("picks a North Exchange identity and keeps the microsecond cutoff without pin
   );
   expect(queries(seen)[0].searchParams.has("version")).toBe(false);
   fireEvent.click(
-    within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
+    within(screen.getByLabelText("沪深北 A 股周 K 线 结果分页")).getByRole(
       "button",
       { name: "下一页" },
     ),
@@ -340,7 +340,7 @@ it("keeps the edited cross-section day and completes the independently pinned re
   expect(first.get("as_of")).toBe("2026-11-30T14:00:00.123456+08:00");
   expect(first.has("version")).toBe(false);
   fireEvent.click(
-    within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
+    within(screen.getByLabelText("沪深北 A 股周 K 线 结果分页")).getByRole(
       "button",
       { name: "下一页" },
     ),
@@ -411,7 +411,7 @@ it("pages through different weekly releases without fixing the result to one rel
   expect(queries(seen)[0].searchParams.has("version")).toBe(false);
 
   fireEvent.click(
-    within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
+    within(screen.getByLabelText("沪深北 A 股周 K 线 结果分页")).getByRole(
       "button",
       { name: "下一页" },
     ),
@@ -428,12 +428,13 @@ it("honors an explicitly linked weekly release in the picker and both result pag
   render(<TdxStockWeeklyQuery {...props(fixture(seen), asOf, version)} />);
   await waitFor(() => expect(queryButton().disabled).toBe(false));
   expect(seen[0].searchParams.get("version")).toBe(version);
+  expect(seen[0].searchParams.has("source")).toBe(false);
   fireEvent.click(queryButton());
   await screen.findByRole("table", { name: "股票周K结果" });
   expect(queries(seen)[0].searchParams.get("version")).toBe(version);
 
   fireEvent.click(
-    within(screen.getByLabelText("沪深北 A 股原生周 K 线 结果分页")).getByRole(
+    within(screen.getByLabelText("沪深北 A 股周 K 线 结果分页")).getByRole(
       "button",
       { name: "下一页" },
     ),
@@ -442,6 +443,55 @@ it("honors an explicitly linked weekly release in the picker and both result pag
   const expected = new URLSearchParams(queries(seen)[0].searchParams);
   expected.set("offset", "50");
   expect(queries(seen)[1].searchParams.toString()).toBe(expected.toString());
+});
+
+it("uses the daily directory for synthesis and can switch to retained native weeks", async () => {
+  const seen: URL[] = [];
+  const transport = fixture(seen, (url) => {
+    if (url.pathname !== main + "/query") return undefined;
+    const native = url.searchParams.get("weekly_source") === "native";
+    return Response.json({
+      as_of: url.searchParams.get("as_of"),
+      version: native ? version : null,
+      period: "1w",
+      offset: 0,
+      limit: 50,
+      next_offset: null,
+      total: 1,
+      provider_requests: 0,
+      local_only: true,
+      rows: [
+        {
+          ...identities[0],
+          trading_day: "2026-11-30",
+          source: native ? "native_weekly_retained" : "derived_daily",
+          coverage_state: native ? undefined : "MISSING_DAILY_SESSIONS",
+        },
+      ],
+    });
+  });
+  render(<TdxStockWeeklyQuery {...props(transport)} />);
+  await waitFor(() => expect(queryButton().disabled).toBe(false));
+  expect(seen[0].searchParams.get("source")).toBe("daily");
+  fireEvent.click(queryButton());
+  let table = await screen.findByRole("table", { name: "股票周K结果" });
+  expect(within(table).getByText("本地日 K 合成")).toBeTruthy();
+  expect(within(table).getByText("日 K 有缺口")).toBeTruthy();
+
+  fireEvent.change(visibleWeek().getByRole("combobox", { name: "周 K 来源" }), {
+    target: { value: "native" },
+  });
+  await waitFor(() => expect(queryButton().disabled).toBe(false));
+  fireEvent.click(queryButton());
+  table = await screen.findByRole("table", { name: "股票周K结果" });
+  expect(within(table).getByText("留存原生周 K")).toBeTruthy();
+  const pickers = seen.filter(
+    (url) => url.pathname === prefix + "/instruments",
+  );
+  expect(pickers.at(-1)?.searchParams.has("source")).toBe(false);
+  expect(queries(seen).at(-1)?.searchParams.get("weekly_source")).toBe(
+    "native",
+  );
 });
 
 it("reads the weekly help separately and lists the unified primary query", async () => {

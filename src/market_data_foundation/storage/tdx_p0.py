@@ -4,7 +4,7 @@ import json
 import re
 import threading
 import tomllib
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 
@@ -265,6 +265,19 @@ class PgStore:
         if connection is not None:
             connection.close()
             self.writers.connection = None
+
+    def refresh_derived_weeks(self, day):
+        from market_data_foundation.storage.tdx_stock_weekly_derived import (
+            StockWeeklyProjector,
+            installed,
+        )
+
+        with self.connector() as conn:
+            if not installed(conn):
+                return
+        projector = StockWeeklyProjector(self)
+        projector.refresh(day - timedelta(days=day.weekday()))
+        projector.drain(limit=1)
 
     def write(self, batch):
         conn = getattr(self.writers, "connection", None)
@@ -591,7 +604,13 @@ class PgStore:
         }
 
     def universe(
-        self, snapshot_id=None, as_of=None, *, day=None, prefer_directory=False
+        self,
+        snapshot_id=None,
+        as_of=None,
+        *,
+        day=None,
+        prefer_directory=False,
+        with_members=True,
     ):
         # Only the base roster opts into dated directory selection. Daily
         # acquisition and coverage retain the qualified census-day selection.
@@ -642,8 +661,8 @@ class PgStore:
                 + (day_value,),
             )
             snapshot = cur.fetchone()
-            if snapshot is None:
-                return None
+            if snapshot is None or not with_members:
+                return snapshot
             cur.execute(
                 (
                     "SELECT market,instrument,name,evidence FROM mdf_tdx_daily.p0_mem"
@@ -762,6 +781,134 @@ class PgStore:
                 {"day": day, "cutoff": as_of, "snapshot": None},
             )
             return set(rows.fetchall())
+
+    def weekly_daily_inputs(self, *, market, instrument, start, end, as_of):
+        """Read visible day bars and retained no-trade evidence for one identity."""
+        params = dict(
+            market=market,
+            instrument=instrument,
+            start=start,
+            end=end,
+            cutoff=as_of,
+            snapshot=None,
+        )
+        scope = (
+            "market=%(market)s AND instrument=%(instrument)s "
+            "AND trading_day BETWEEN %(start)s AND %(end)s"
+        )
+        with (
+            self.connector() as conn,
+            conn.transaction(),
+            conn.cursor(row_factory=dict_row) as cur,
+        ):
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            bars = cur.execute(
+                visible_versions(scope)
+                + " SELECT * FROM versions ORDER BY trading_day",
+                params,
+            ).fetchall()
+            statuses = cur.execute(
+                """SELECT event AS evidence FROM mdf_tdx_daily.p0_universes u
+                CROSS JOIN LATERAL jsonb_array_elements(CASE
+                  WHEN jsonb_typeof(u.details->'suspensions')='array'
+                  THEN u.details->'suspensions' ELSE '[]'::jsonb END) AS event
+                WHERE u.available_at <= %(cutoff)s
+                  AND event->>'market' = %(market)s::text
+                  AND event->>'instrument' = %(instrument)s
+                  AND event->>'start' <= %(end)s::text
+                  AND event->>'end' >= %(start)s::text""",
+                params,
+            ).fetchall()
+            lifecycle = cur.execute(
+                """SELECT m.evidence FROM mdf_tdx_daily.p0_members m
+                JOIN mdf_tdx_daily.p0_universes u USING (snapshot_id)
+                WHERE (m.market,m.instrument)=(%(market)s,%(instrument)s)
+                  AND u.available_at <= %(cutoff)s
+                  AND u.details->>'roster_kind'='exchange_lifecycle'
+                  AND (m.evidence->>'listing_date' IS NOT NULL
+                       OR m.evidence->>'delist_date' IS NOT NULL)
+                  AND (m.evidence->>'sha256' ~ '^[0-9a-f]{64}$'
+                       OR m.evidence#>>'{listing_evidence,sha256}' ~ '^[0-9a-f]{64}$')
+                ORDER BY u.available_at DESC,u.snapshot_id DESC LIMIT 1""",
+                params,
+            ).fetchone()
+        return dict(
+            rows=bars,
+            calendar=self.trading_calendar(as_of=as_of, start=start, end=end),
+            suspensions=[row["evidence"] for row in statuses],
+            lifecycle=lifecycle["evidence"] if lifecycle else None,
+        )
+
+    def weekly_daily_instruments(self, *, market, search, as_of, offset, limit):
+        """Page the published directory and find visible daily bounds per member."""
+        snapshot = self.universe(as_of=as_of)
+        members = [
+            row
+            for row in (snapshot or {}).get("members", ())
+            if (market is None or row["market"] == market)
+            and re.fullmatch(PATTERNS[row["market"]], row["instrument"])
+            and search in ("sz", "sh", "bj")[row["market"]] + row["instrument"]
+        ]
+        page = members[offset : offset + limit]
+        if page:
+            with (
+                self.connector() as conn,
+                conn.transaction(),
+                conn.cursor(row_factory=dict_row) as cur,
+            ):
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                bounds = cur.execute(
+                    """WITH page AS (
+                        SELECT * FROM unnest(%(markets)s::smallint[],
+                            %(instruments)s::text[]) AS key(market,instrument)
+                    ) SELECT k.market,k.instrument,known.start,known."end"
+                    FROM page AS k LEFT JOIN LATERAL (
+                        SELECT min(trading_day) AS start,max(trading_day) AS "end"
+                        FROM (
+                          (SELECT b.trading_day FROM mdf_tdx_daily.bars_daily_current b
+                           JOIN mdf_tdx_daily.p0_visible_batch_publications p
+                             ON (p.source,p.batch_id)=(b.value_source,b.batch_id)
+                           WHERE (b.market,b.instrument)=(k.market,k.instrument)
+                             AND b.period='1d' AND b.basis='native_projection'
+                             AND p.available_at<=%(cutoff)s
+                           ORDER BY b.trading_day LIMIT 1)
+                          UNION ALL
+                          (SELECT b.trading_day FROM mdf_tdx_daily.bars_daily_current b
+                           JOIN mdf_tdx_daily.p0_visible_batch_publications p
+                             ON (p.source,p.batch_id)=(b.value_source,b.batch_id)
+                           WHERE (b.market,b.instrument)=(k.market,k.instrument)
+                             AND b.period='1d' AND b.basis='native_projection'
+                             AND p.available_at<=%(cutoff)s
+                           ORDER BY b.trading_day DESC LIMIT 1)
+                          UNION ALL
+                          SELECT b.trading_day
+                          FROM mdf_tdx_daily.bars_daily_corrections b
+                          JOIN mdf_tdx_daily.p0_visible_batch_publications p
+                            ON (p.source,p.batch_id)=(b.old_source,b.old_batch_id)
+                          WHERE (b.market,b.instrument)=(k.market,k.instrument)
+                            AND b.period='1d' AND b.basis='native_projection'
+                            AND p.available_at<=%(cutoff)s
+                        ) AS days
+                    ) AS known ON true""",
+                    dict(
+                        markets=[row["market"] for row in page],
+                        instruments=[row["instrument"] for row in page],
+                        cutoff=as_of,
+                    ),
+                ).fetchall()
+            dates = {(row["market"], row["instrument"]): row for row in bounds}
+        else:
+            dates = {}
+        return dict(
+            total=len(members),
+            rows=[
+                {
+                    **dates[(row["market"], row["instrument"])],
+                    "name": row["name"],
+                }
+                for row in page
+            ],
+        )
 
     def market_trade_counts(self, *, as_of, start, end):
         """Aggregate published positive-volume cash-equity bars across markets."""

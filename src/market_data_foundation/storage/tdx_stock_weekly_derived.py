@@ -1,0 +1,383 @@
+"""Local stock weekly cross-sections derived from published daily versions."""
+
+import json
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from market_data_foundation.canonical.model import digest, require
+from market_data_foundation.historical.tdx_p0_roster import a_share
+from market_data_foundation.historical.tdx_stock_weekly_daily import (
+    SESSION_END,
+    confirmed_no_trade,
+    stock_expected_sessions,
+    stock_session_lifecycle,
+)
+from market_data_foundation.historical.tdx_weekly_aggregate import aggregate_week
+from market_data_foundation.storage import tdx_kline_visibility
+from market_data_foundation.storage.tdx_daily_pg import SQL_DIR
+from market_data_foundation.storage.tdx_p0 import (
+    P0_SCHEMA,
+    member_scope,
+    visible_versions,
+)
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+FAMILY = "stock-derived-weekly"
+TRACKING_VERSION = "change-tracking-v1"
+MIGRATION = SQL_DIR / "014_stock_derived_weekly.sql"
+RELATION_QUERY = "SELECT to_regclass('mdf_tdx_daily.stock_derived_weekly_generation')"
+
+# Compare all applicable batches, including corrections that committed while
+# a worker was building this projection. Unknown clocks are never accepted.
+CURRENT_GENERATION = """
+WITH sealed AS (
+    SELECT max(available_at) AS available_at
+    FROM mdf_tdx_daily.stock_weekly_daily_changes
+    WHERE week_start=%(week)s AND available_at <= %(cutoff)s
+), pending AS (
+    SELECT max(COALESCE(p.available_at,%(cutoff)s::timestamptz)) AS available_at
+    FROM mdf_tdx_daily.stock_weekly_daily_changes d
+    JOIN mdf_tdx_daily.p0_batch_publications registered USING (source,batch_id)
+    JOIN mdf_tdx_daily.p0_visible_batch_publications p USING (source,batch_id)
+    WHERE d.week_start=%(week)s AND d.available_at IS NULL AND (
+        p.available_at <= %(cutoff)s OR
+        (p.available_at IS NULL AND registered.available_at <= %(cutoff)s)
+    )
+), latest_change AS MATERIALIZED (
+    SELECT GREATEST(sealed.available_at,pending.available_at) AS available_at
+    FROM sealed CROSS JOIN pending
+), candidates AS NOT MATERIALIZED (
+    SELECT g.*,mdf_tdx_daily.kline_visible_at(
+        'stock-derived-weekly',g.version,NULL) AS published_at
+    FROM mdf_tdx_daily.stock_derived_weekly_generation g CROSS JOIN latest_change c
+    WHERE g.week_start=%(week)s AND g.context_key=%(context)s
+      AND g.source_cutoff <= %(cutoff)s
+      AND g.source_cutoff >= mdf_tdx_daily.kline_visible_at(
+        'stock-derived-weekly','change-tracking-v1',NULL)
+      AND (c.available_at IS NULL OR g.source_cutoff >= c.available_at)
+)
+SELECT version,scope,source_cutoff,published_at FROM candidates
+WHERE published_at <= %(cutoff)s
+ORDER BY source_cutoff DESC,published_at DESC LIMIT 1
+"""
+
+
+def install(conn):
+    """Install a projection and its change trigger without modifying daily facts."""
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(721603,1)")
+        owner, ready = conn.execute(
+            """SELECT (SELECT pg_get_userbyid(nspowner)=current_user FROM pg_namespace
+                       WHERE nspname='mdf_tdx_daily'),
+                      current_setting('track_commit_timestamp')='on'
+                      AND to_regclass('mdf_tdx_daily.p0_visible_batch_publications')
+                          IS NOT NULL"""
+        ).fetchone()
+        require(owner and ready, "tdx_stock_derived_weekly_storage_precondition")
+        conn.execute(MIGRATION.read_text())
+    require(
+        tdx_kline_visibility.seal(conn, P0_SCHEMA, FAMILY, TRACKING_VERSION)
+        is not None,
+        "tdx_stock_derived_weekly_tracking_commit_missing",
+    )
+
+
+def installed(conn):
+    return conn.execute(RELATION_QUERY).fetchone()[0] is not None
+
+
+def _scope_clock(week_start, cutoff):
+    require(
+        type(week_start) is date
+        and week_start.weekday() == 0
+        and date(1990, 1, 1) <= week_start <= date(2100, 12, 27),
+        "tdx_week_start",
+    )
+    require(
+        isinstance(cutoff, datetime) and cutoff.utcoffset() is not None,
+        "tdx_weekly_cutoff",
+    )
+
+
+def _version(parts):
+    payload = json.dumps(parts, separators=(",", ":"), sort_keys=True)
+    return digest(payload.encode())
+
+
+def _stock_rows(snapshot, rows, *, week_start, sessions, pending, cutoff):
+    by_symbol = defaultdict(list)
+    for row in rows:
+        by_symbol[row["market"], row["instrument"]].append(row)
+    suspensions = defaultdict(list)
+    for event in snapshot["details"].get("suspensions", ()):
+        suspensions[event["market"], event["instrument"]].append(event)
+    for member in snapshot["members"]:
+        market, instrument = key = member["market"], member["instrument"]
+        if not a_share(*key):
+            continue
+        evidence = member.get("evidence")
+        expected = stock_expected_sessions(sessions, evidence)
+        if not expected:
+            continue
+        daily = by_symbol[key]
+        no_trade = confirmed_no_trade(expected, daily, suspensions[key], cutoff=cutoff)
+        evaluated = aggregate_week(
+            daily,
+            expected,
+            no_trade_sessions=no_trade,
+            pending_sessions=pending.intersection(expected).difference(no_trade),
+        )
+        if pending and evaluated["is_complete"]:
+            evaluated.update(state="WEEK_NOT_CLOSED", is_complete=False)
+        aggregate = evaluated.pop("aggregate")
+        yield dict(
+            market=market,
+            instrument=instrument,
+            week_start=week_start.isoformat(),
+            week_end=sessions[-1].isoformat(),
+            source_trading_day=(evaluated["priced_sessions"] or [None])[-1],
+            source="derived_weekly_projection",
+            membership_verified=all(
+                stock_session_lifecycle(day, evidence) == "ACTIVE" for day in expected
+            ),
+            **evaluated,
+            **(
+                aggregate
+                or dict.fromkeys(("open", "high", "low", "close", "volume", "amount"))
+            ),
+        )
+
+
+class StockWeeklyProjector:
+    def __init__(self, store):
+        self.store = store
+
+    def _context(self, week_start, cutoff, snapshot_id, *, with_members):
+        _scope_clock(week_start, cutoff)
+        through = week_start + timedelta(days=6)
+        calendar = self.store.trading_calendar(
+            as_of=cutoff, start=week_start, end=through
+        )
+        if len(calendar) != 7 or not all(type(v) is bool for v in calendar.values()):
+            return None
+        sessions = tuple(sorted(day for day, is_open in calendar.items() if is_open))
+        if not sessions:
+            return None
+        pending = {
+            day
+            for day in sessions
+            if datetime.combine(day, SESSION_END, SHANGHAI) > cutoff
+        }
+        snapshot = self.store.universe(
+            snapshot_id=snapshot_id,
+            as_of=cutoff,
+            day=sessions[-1],
+            with_members=with_members,
+        )
+        if snapshot is None:
+            return None
+        scope = dict(
+            sessions=[day.isoformat() for day in sessions],
+            pending_sessions=sorted(day.isoformat() for day in pending),
+            snapshot_id=snapshot["snapshot_id"],
+            historical_membership=snapshot["details"].get(
+                "historical_membership", "UNKNOWN_CURRENT_ROSTER_SURVIVOR_BIAS"
+            ),
+        )
+        return scope, snapshot, sessions, pending
+
+    @staticmethod
+    def _generation(cur, *, week_start, cutoff, scope):
+        return cur.execute(
+            CURRENT_GENERATION,
+            dict(week=week_start, context=_version([FAMILY, scope]), cutoff=cutoff),
+        ).fetchone()
+
+    def read(
+        self, week_start, cutoff, *, market=None, offset=0, limit=100, snapshot_id=None
+    ):
+        """Return a matching, complete projection revision or a missing/stale result."""
+        require(
+            market is None or type(market) is int and market in (0, 1, 2),
+            "tdx_weekly_market",
+        )
+        require(
+            type(offset) is int
+            and offset >= 0
+            and type(limit) is int
+            and 1 <= limit <= 1000,
+            "tdx_weekly_page",
+        )
+        with self.store.connector() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            if not installed(conn):
+                return None
+            context = self._context(week_start, cutoff, snapshot_id, with_members=False)
+            if context is None:
+                return None
+            with conn.cursor(row_factory=dict_row) as cur:
+                result = self._generation(
+                    cur, week_start=week_start, cutoff=cutoff, scope=context[0]
+                )
+                if result is None:
+                    return None
+                params = dict(
+                    version=result["version"], market=market, offset=offset, limit=limit
+                )
+                source = """FROM mdf_tdx_daily.stock_derived_weekly_bar
+                    WHERE version=%(version)s
+                      AND (%(market)s::smallint IS NULL OR market=%(market)s)
+                """
+                total = cur.execute(
+                    "SELECT count(*) AS total " + source, params
+                ).fetchone()["total"]
+                rows = cur.execute(
+                    "SELECT result "
+                    + source
+                    + " ORDER BY market,instrument OFFSET %(offset)s LIMIT %(limit)s",
+                    params,
+                ).fetchall()
+        return dict(
+            rows=[row["result"] for row in rows],
+            total=total,
+            scope=result["scope"],
+            version=result["version"],
+            source_cutoff=result["source_cutoff"],
+            published_at=result["published_at"],
+            offset=offset,
+            limit=limit,
+            next_offset=offset + len(rows) if offset + len(rows) < total else None,
+            provider_requests=0,
+        )
+
+    def refresh(self, week_start, *, source_cutoff=None, snapshot_id=None):
+        """Build one complete cross-section before publishing it atomically."""
+        with self.store.connector() as conn:
+            with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+                cutoff = (
+                    source_cutoff
+                    or cur.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+                )
+                _scope_clock(week_start, cutoff)
+                # This lock only serializes projected weeks, never daily writers.
+                cur.execute("SET LOCAL lock_timeout='5s'")
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(721606,%s)", (week_start.toordinal(),)
+                )
+                now = cur.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+                cutoff = (source_cutoff or now).astimezone(UTC)
+                require(cutoff <= now, "tdx_stock_derived_weekly_future_cutoff")
+                floor = cur.execute(
+                    "SELECT mdf_tdx_daily.kline_visible_at(%s,%s,NULL) AS floor",
+                    (FAMILY, TRACKING_VERSION),
+                ).fetchone()["floor"]
+                require(
+                    floor is not None and cutoff >= floor,
+                    "tdx_stock_derived_weekly_before_change_tracking",
+                )
+                context = self._context(
+                    week_start, cutoff, snapshot_id, with_members=True
+                )
+                if context is None:
+                    return None
+                scope, snapshot, sessions, pending = context
+                cached = self._generation(
+                    cur, week_start=week_start, cutoff=cutoff, scope=scope
+                )
+                if cached is not None:
+                    name, cutoff = cached["version"], cached["source_cutoff"]
+                else:
+                    name = self._publish(
+                        conn,
+                        cur,
+                        week_start,
+                        cutoff,
+                        scope,
+                        snapshot,
+                        sessions,
+                        pending,
+                    )
+            evidence = tdx_kline_visibility.seal(conn, P0_SCHEMA, FAMILY, name)
+            require(
+                evidence is not None, "tdx_stock_derived_weekly_commit_evidence_missing"
+            )
+        return dict(
+            version=name, source_cutoff=cutoff, published_at=evidence[0], scope=scope
+        )
+
+    def _publish(
+        self, conn, cur, week_start, cutoff, scope, snapshot, sessions, pending
+    ):
+        name = _version([FAMILY, week_start.isoformat(), scope, cutoff.isoformat()])
+        inserted = cur.execute(
+            """INSERT INTO mdf_tdx_daily.stock_derived_weekly_generation
+               (version,week_start,source_cutoff,context_key,scope)
+               VALUES (%s,%s,%s,%s,%s) ON CONFLICT (version) DO NOTHING
+               RETURNING version""",
+            (name, week_start, cutoff, _version([FAMILY, scope]), Jsonb(scope)),
+        ).fetchone()
+        if inserted is None:
+            return name
+        bounded = "trading_day BETWEEN %(start)s AND %(end)s AND " + member_scope()
+        inputs = cur.execute(
+            visible_versions(bounded, materialize_members=True)
+            + " SELECT * FROM versions",
+            dict(
+                start=sessions[0],
+                end=sessions[-1],
+                cutoff=cutoff,
+                snapshot=snapshot["snapshot_id"],
+            ),
+        ).fetchall()
+        results = _stock_rows(
+            snapshot,
+            inputs,
+            week_start=week_start,
+            sessions=sessions,
+            pending=pending,
+            cutoff=cutoff,
+        )
+        with cur.copy("""COPY mdf_tdx_daily.stock_derived_weekly_bar
+                     (version,market,instrument,result) FROM STDIN""") as copy:
+            for row in results:
+                copy.write_row((name, row["market"], row["instrument"], Jsonb(row)))
+        tdx_kline_visibility.register(conn, P0_SCHEMA, FAMILY, name)
+        return name
+
+    def drain(self, *, limit=4):
+        """Build a bounded batch of weeks invalidated by daily publications."""
+        require(type(limit) is int and 1 <= limit <= 20, "tdx_weekly_refresh_limit")
+        with self.store.connector() as conn:
+            weeks = conn.execute(
+                """WITH changed_clocks AS (
+                    SELECT week_start, available_at
+                    FROM mdf_tdx_daily.stock_weekly_daily_changes
+                    WHERE available_at IS NOT NULL
+                    UNION ALL
+                    SELECT d.week_start,p.available_at
+                    FROM mdf_tdx_daily.stock_weekly_daily_changes d
+                    JOIN mdf_tdx_daily.p0_visible_batch_publications p
+                      USING (source,batch_id)
+                    WHERE d.available_at IS NULL
+                ), changed AS (
+                    SELECT week_start,max(available_at) AS last_change
+                    FROM changed_clocks
+                    WHERE available_at <= statement_timestamp() GROUP BY week_start
+                )
+                SELECT c.week_start FROM changed c
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM mdf_tdx_daily.stock_derived_weekly_generation g
+                    WHERE g.week_start=c.week_start AND g.source_cutoff>=c.last_change
+                      AND mdf_tdx_daily.kline_visible_at(
+                        'stock-derived-weekly',g.version,NULL) IS NOT NULL
+                ) ORDER BY c.week_start DESC LIMIT %s""",
+                (limit,),
+            ).fetchall()
+        return [
+            dict(week_start=week.isoformat(), projection=self.refresh(week))
+            for (week,) in weeks
+        ]

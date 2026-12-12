@@ -9,8 +9,12 @@ from psycopg.types.json import Jsonb
 
 from market_data_foundation.canonical.model import require
 from market_data_foundation.historical.tdx_board_kline import (
+    CATEGORIES,
     BoardKline,
     weekly_row_key,
+)
+from market_data_foundation.historical.tdx_derived_weekly_query import (
+    read_input_calendar,
 )
 
 # Only the source's classified views are used for names and ordinary board identity.
@@ -90,6 +94,17 @@ class PostgresBoardKlineStore:
 
     def sql(self, statement):
         return sql.SQL(statement).format(schema=self.schema)
+
+    def weekly_daily_inputs(self, params, start, end):
+        rows = self.bars(
+            params,
+            start=start,
+            end=end,
+            offset=0,
+            limit=((end - start).days + 1) * len(CATEGORIES),
+            order="asc",
+        )["rows"]
+        return rows, read_input_calendar(self.connection, rows, params["cutoff"])
 
     def catalog(self, cutoff, day, fixed):
         rows = self.fetch(

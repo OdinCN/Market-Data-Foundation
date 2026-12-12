@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import logging
 import os
 import re
 import threading
@@ -711,7 +712,20 @@ class DailyJobs:
                         source.close()
                     record["finished_at"] = now()
                     self.save(record)
-                return record
+            if (
+                record.get("origin") == "periodic"
+                and record["command"]["action"] == "update"
+            ):
+                refresh = getattr(self.store, "refresh_derived_weeks", None)
+                if refresh is not None:
+                    try:
+                        refresh(date.fromisoformat(record["command"]["end"]))
+                    except Exception as error:
+                        logging.getLogger(__name__).warning(
+                            "Stock weekly projection pending retry (%s)",
+                            classify(error),
+                        )
+            return record
         except TdxError as error:
             if error.classification != "job_running":
                 raise

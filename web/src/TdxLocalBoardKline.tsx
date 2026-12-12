@@ -78,6 +78,8 @@ type Bar = {
   week_start?: string | null;
   week_end?: string | null;
   source_native_day?: string | null;
+  source_trading_day?: string | null;
+  source_mode?: "derived_daily" | "native_retained";
   is_final?: boolean | null;
 };
 type Result = Page<Bar> & { local_only: boolean };
@@ -121,7 +123,9 @@ function BarTable({ data }: { data: Result }) {
       headers={[
         "板块",
         "原生行情代码",
-        ...(weekly ? ["周开始", "周结束", "来源日期", "周线状态"] : ["交易日"]),
+        ...(weekly
+          ? ["周开始", "周结束", "来源日期", "周线状态", "数据来源"]
+          : ["交易日"]),
         "开盘（点）",
         "最高（点）",
         "最低（点）",
@@ -140,8 +144,11 @@ function BarTable({ data }: { data: Result }) {
           ? [
               row.week_start ?? "—",
               row.week_end ?? "—",
-              row.source_native_day ?? row.trading_day,
+              row.source_trading_day ??
+                row.source_native_day ??
+                row.trading_day,
               row.is_final === false ? "未完成" : row.is_final ? "已完成" : "—",
+              row.source_mode === "derived_daily" ? "日 K 合成" : "原生周 K",
             ]
           : [row.trading_day]),
         row.prices?.open ?? "—",

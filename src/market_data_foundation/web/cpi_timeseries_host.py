@@ -1745,20 +1745,35 @@ def create_timeseries_preview(
 
     app.include_router(financial_router(financial_options))
     from market_data_foundation.web.tdx_daily_api import admitted_tdx_write, tdx_router
+    from market_data_foundation.web.tdx_stock_weekly_api import (
+        PREFIX as STOCK_WEEKLY_PREFIX,
+    )
+    from market_data_foundation.web.tdx_stock_weekly_api import (
+        daily_weekly_store,
+        stock_weekly_router,
+    )
+
+    stock_weekly_materialized = None
+    if (daily_store := daily_weekly_store(tdx_runtime)) is not None:
+        from market_data_foundation.storage.tdx_stock_weekly_derived import (
+            StockWeeklyProjector,
+        )
+
+        stock_weekly_materialized = StockWeeklyProjector(daily_store).read
 
     app.include_router(
         tdx_router(
             tdx_runtime,
             stock_weekly_read_session=stock_weekly_read_session,
+            stock_weekly_materialized=stock_weekly_materialized,
             readonly_profile=full_workbench_read_only,
         )
     )
-    from market_data_foundation.web.tdx_stock_weekly_api import (
-        PREFIX as STOCK_WEEKLY_PREFIX,
+    app.include_router(
+        stock_weekly_router(
+            read_session=stock_weekly_read_session, daily_runtime=tdx_runtime
+        )
     )
-    from market_data_foundation.web.tdx_stock_weekly_api import stock_weekly_router
-
-    app.include_router(stock_weekly_router(read_session=stock_weekly_read_session))
     from market_data_foundation.web.tdx_roster_api import roster_router
 
     app.include_router(

@@ -5,6 +5,14 @@ from datetime import date
 from decimal import Decimal
 
 from market_data_foundation.canonical.model import instant, require
+from market_data_foundation.historical.tdx_derived_weekly_query import (
+    BAR_FIELDS,
+    FIRST,
+    LAST,
+    combined_weeks,
+    derived_weeks,
+    week_bounds,
+)
 from market_data_foundation.historical.tdx_stock_weekly import retained_weekly_fields
 
 PERIODS = {"1d": "1d", "day": "1d", "1w": "1w", "week": "1w"}
@@ -101,6 +109,29 @@ def public_bar(item, period, *, legacy=False):
     return row
 
 
+def derived_bar(item, basis):
+    row = public_bar(
+        {
+            **basis,
+            **{field + "_native": item[field] for field in BAR_FIELDS},
+            "version_identity": None,
+            "content_digest": None,
+            "source_event_time": None,
+            "sdk": None,
+            "trading_day": item["week_end"],
+            "is_final": item["is_complete"],
+            "available_at": item["available_at"],
+            "first_available_at": item["available_at"],
+            "source_native_day": None,
+        },
+        "1w",
+    )
+    row.update(item, storage="derived")
+    if row["economic_units"] != "UNVERIFIED":
+        row["economic_units"] = "daily-derived-r1"
+    return row
+
+
 class EtfKline:
     def __init__(self, store, clock):
         self.store, self.clock = store, clock
@@ -140,9 +171,11 @@ class EtfKline:
         missing_offset=0,
         missing_limit=100,
         include_retained_evidence=False,
+        weekly_source="auto",
     ):
         require(period in PERIODS, "tdx_etf_period")
         period = PERIODS[period]
+        require(weekly_source in ("auto", "native"), "tdx_etf_weekly_source")
         require(latest == "false", "tdx_weekly_latest")
         require(security_type == "etf" and basis == "native", "tdx_etf_kind")
         require(local_only in ("true", "false", "0", "1"), "tdx_etf_local_only")
@@ -194,7 +227,7 @@ class EtfKline:
             "tdx_etf_version_unavailable",
         )
         cutoff, catalog = self.context(as_of, catalog_version)
-        result = self.store.page(
+        args = dict(
             period=period,
             cutoff=cutoff,
             version=version,
@@ -208,24 +241,58 @@ class EtfKline:
             search=search,
             order=order,
         )
-        items = result.pop("rows")
-        if period == "1w" and include_retained_evidence and items:
-            items = self.store.weekly_evidence(items)
-        rows = [
-            public_bar(row, period, legacy=include_retained_evidence) for row in items
-        ]
-        selected_version = result.pop("version")
+        derived = []
+        can_derive = (
+            weekly_source == "auto"
+            and period == "1w"
+            and instrument is not None
+            and version is None
+            and local_only in ("true", "1")
+            and not include_retained_evidence
+            and hasattr(self.store, "weekly_daily_inputs")
+        )
+        if can_derive:
+            lower, upper = week_bounds(start or FIRST, end or LAST)
+            daily, trading = self.store.weekly_daily_inputs(args, lower, upper)
+            by_day = {str(row["trading_day"]): row for row in daily}
+            derived = [
+                derived_bar(row, by_day[row["source_trading_day"].isoformat()])
+                for row in derived_weeks(daily, trading, cutoff)
+            ]
+        if derived:
+            result = self.store.page(
+                **(args | {"offset": 0, "limit": (upper - lower).days // 7 + 2})
+            )
+            page = combined_weeks(
+                derived,
+                [public_bar(row, period) for row in result["rows"]],
+                order=order,
+                offset=offset,
+                limit=limit,
+            )
+            result.update(page, version=None)
+        else:
+            result = self.store.page(**args)
+            items = result["rows"]
+            if period == "1w" and include_retained_evidence and items:
+                items = self.store.weekly_evidence(items)
+            result["rows"] = [
+                public_bar(row, period, legacy=include_retained_evidence)
+                for row in items
+            ]
+            if can_derive:
+                result["source_mode"] = "native_retained"
+                for row in result["rows"]:
+                    row["source_mode"] = "native_retained"
         schedule = (
             self.store.schedule(start, end, cutoff, period) if start and end else None
         )
         return dict(
             result,
-            rows=rows,
             offset=offset,
             limit=limit,
             next_offset=offset + limit if offset + limit < result["total"] else None,
             as_of=cutoff,
-            version=selected_version,
             period=period,
             catalog_version=catalog,
             provider_requests=0,
