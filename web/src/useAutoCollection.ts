@@ -21,7 +21,8 @@ export type WorkerObservation = {
   reason: string;
   process_id: number | null;
   service_state: string;
-  expires_at?: string;
+  mode?: string;
+  expires_at?: string | null;
   worker: { state: string; last_heartbeat_at: string | null };
 };
 function checked(value: WorkerObservation) {

@@ -127,6 +127,30 @@ function fixture(initial: Partial<CpiStrategy> = {}) {
 function select() {
   fireEvent.click(screen.getByRole("button", { name: /^选择 / }));
 }
+it("shows standing DEV in the strategy's technical details", async () => {
+  const h = fixture();
+  const transport: Transport = (input, init) =>
+    String(input).endsWith("/worker")
+      ? Promise.resolve(
+          response({
+            ...onlineWorkerFixture,
+            mode: "standing_dev",
+            expires_at: null,
+          }),
+        )
+      : h.transport(input, init);
+  render(
+    <CpiTimeSeriesStrategy transport={transport} availability={availability} />,
+  );
+  await flush();
+  select();
+  const detail = within(
+    screen.getByRole("complementary", { name: "周期任务详情" }),
+  );
+  expect(await detail.findByText("常驻 DEV")).toBeTruthy();
+  expect(detail.queryByText("DEV绝对截止")).toBeNull();
+});
+
 it("has one preset row and one inline toggle; detail has no create, history editor, duplicate toggle or JSON policy", async () => {
   const h = fixture();
   render(

@@ -46,7 +46,8 @@ type Strategy = {
     registered: boolean;
     reason: string;
     process_id?: number;
-    expires_at?: string;
+    mode?: string;
+    expires_at?: string | null;
     code_commit?: string;
   };
   schedule_semantics: string;
@@ -548,9 +549,14 @@ export function useFinancialPeriodic(
             {formatBeijingTime(data?.worker.last_heartbeat_at, "未记录")}
           </Fact>
           <Fact name="固定版本">{data?.control.code_commit ?? "未核实"}</Fact>
-          <Fact name="DEV 绝对截止（北京时间）">
-            {formatBeijingTime(data?.control.expires_at, "未核实")}
-          </Fact>
+          {data?.control.mode === "standing_dev" &&
+          data.control.expires_at === null ? (
+            <Fact name="DEV 运行方式">常驻 DEV</Fact>
+          ) : (
+            <Fact name="DEV 绝对截止（北京时间）">
+              {formatBeijingTime(data?.control.expires_at, "未核实")}
+            </Fact>
+          )}
         </dl>
       </details>
     </>

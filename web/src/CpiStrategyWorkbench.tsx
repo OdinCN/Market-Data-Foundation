@@ -1247,9 +1247,14 @@ function CpiStrategyWorkbenchContent({
                 <Fact name="心跳（北京时间）">
                   {formatBeijingTime(data.worker.last_heartbeat_at, "未记录")}
                 </Fact>
-                <Fact name="DEV绝对截止">
-                  {formatBeijingTime(data.control?.expires_at, "未核实")}
-                </Fact>
+                {data.control?.mode === "standing_dev" &&
+                data.control.expires_at === null ? (
+                  <Fact name="DEV 运行方式">常驻 DEV</Fact>
+                ) : (
+                  <Fact name="DEV绝对截止">
+                    {formatBeijingTime(data.control?.expires_at, "未核实")}
+                  </Fact>
+                )}
                 <Fact name="后台维护时间（非官方日历时间）">
                   {formatBeijingTime(data.next_due, "未记录")}
                 </Fact>
