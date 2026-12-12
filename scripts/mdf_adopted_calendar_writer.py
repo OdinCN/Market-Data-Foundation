@@ -36,9 +36,17 @@ def main():
 
     stop = Event()
 
+    def timer_active():
+        observation = binding.timer()
+        return (
+            observation is not None
+            and observation.timer_state == "active"
+            and observation.timer_substate in {"waiting", "running"}
+        )
+
     def drain():
         while not stop.is_set():
-            if binding.timer() is not None:
+            if timer_active():
                 binding.jobs.run_next()
             stop.wait(1)
 
@@ -55,11 +63,11 @@ def main():
             args.state_file,
             connector=connect,
             get=get,
-            worker_online=lambda: worker.is_alive() and binding.timer() is not None,
+            worker_online=lambda: worker.is_alive() and timer_active(),
             timer_unit=args.timer_unit,
             service_unit=args.service_unit,
         )
-        require(binding.timer() is not None, "calendar_not_authorized")
+        require(timer_active(), "calendar_not_authorized")
         if args.mode == "periodic":
             result = binding.jobs.run_periodic()
             return 0 if result["state"] in {"COMPLETE", "PAUSED", "PARTIAL"} else 1
