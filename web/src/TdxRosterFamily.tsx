@@ -606,13 +606,25 @@ export const TDX_ROSTER_FAMILY: RuntimeFamily = {
             复用日线策略：{data.enabled ? "已开启" : "已暂停"}；执行器
             {data.worker_online ? "在线" : "离线"}
           </span>,
-          formatBeijingTime(data.heartbeat_at, "未记录"),
+          <span>
+            {data.roster_facts?.latest_data_period ?? "待核实"}
+            <br />
+            下次计划：
+            {formatBeijingTime(data.roster_facts?.next_scheduled_at, "未核实")}
+          </span>,
         ],
       },
       refresh,
       detail: (
         <section aria-label="TDX 名册 周期详情">
           <TdxStrategyBlock strategy={data} />
+          <p>
+            最近成功采集：
+            {formatBeijingTime(
+              data.roster_facts?.last_successful_collection_at,
+              "未核实",
+            )}
+          </p>
           <p>
             09:00 Asia/Shanghai 刷新三市行情目录。15:35
             日线复用当日已完成的目录作业；错过早盘时先补目录。上市、停牌和正式更名以交易所对应日期的证据为准。

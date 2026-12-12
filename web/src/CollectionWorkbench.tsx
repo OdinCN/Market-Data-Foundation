@@ -14,6 +14,7 @@ import {
   collectionRegistrations,
   collectionTargets,
   legacyCollection,
+  periodicRegistrations,
   readonlyCollections,
 } from "./collectionRegistry";
 import { MACRO_PROFILES } from "./macroTimeSeriesProfile";
@@ -2188,8 +2189,8 @@ export function CollectionWorkbench({
           (filter === keyOf(CONSUMPTION) && consumptionAvailability)) ? (
         <CpiStrategyWorkbench
           navigation={(id) => {
-            const candidates = collectionRegistrations(families).filter(
-              (r) => r.strategy?.id === id,
+            const candidates = periodicRegistrations(families).filter(
+              (r) => r.strategy.id === id,
             );
             const registration =
               candidates.length === 1 ? candidates[0] : undefined;
@@ -2310,8 +2311,8 @@ export function CollectionWorkbench({
               );
               return;
             }
-            const candidates = collectionRegistrations(families).filter(
-              (r) => r.strategy?.id === id,
+            const candidates = periodicRegistrations(families).filter(
+              (r) => r.strategy.id === id,
             );
             const target =
               candidates.length === 1 ? candidates[0].asset : undefined;

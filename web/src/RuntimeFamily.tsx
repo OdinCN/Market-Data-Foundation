@@ -78,6 +78,8 @@ export type RuntimeFamily = {
   title: string;
   historyCutoff?: boolean;
   collection: CollectionContract | null;
+  /** An existing readable policy can be present without a collection form. */
+  periodicStrategy?: NonNullable<CollectionContract["strategy"]>;
   Query: ComponentType<FamilyProps>;
   ApiHelp: ComponentType<FamilyProps>;
   Collection: ComponentType<FamilyProps>;

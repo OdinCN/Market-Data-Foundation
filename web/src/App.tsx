@@ -617,7 +617,7 @@ export default function App({
     sameKey(f.asset, family?.asset),
   );
   const registeredCollection = registeredFamily?.collection;
-  const readerOnly = !!family && !registeredFamily;
+  const readerOnly = !!family && !registeredCollection;
   const familyCollectionEntry =
     !registeredCollection?.requireCatalogBinding ||
     packages.data?.packages.some((p) =>

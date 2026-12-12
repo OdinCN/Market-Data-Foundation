@@ -135,6 +135,16 @@ export function collectionTargets(families: readonly RuntimeFamily[]) {
     ).values(),
   ];
 }
+export function periodicRegistrations(families: readonly RuntimeFamily[]) {
+  return [
+    ...collectionRegistrations(families).flatMap(({ asset, strategy }) =>
+      strategy ? [{ asset, strategy }] : [],
+    ),
+    ...families.flatMap(({ asset, periodicStrategy }) =>
+      periodicStrategy ? [{ asset, strategy: periodicStrategy }] : [],
+    ),
+  ];
+}
 export function legacyCollection(
   asset: Key | undefined,
   variant: string,

@@ -906,9 +906,10 @@ export const TDX_FAMILY: RuntimeFamily = {
           <span className="strategy-target">{title}</span>,
           <TdxStrategySwitch data={data} props={props} refresh={refresh} />,
           <span>
-            最近心跳（北京时间）：
+            {data.strategy.latest_data_period ?? "待核实"}
             <br />
-            {formatBeijingTime(data.strategy.heartbeat_at, "未记录")}
+            下次计划：
+            {formatBeijingTime(data.strategy.next_scheduled_at, "未核实")}
           </span>,
         ],
       },
@@ -916,6 +917,14 @@ export const TDX_FAMILY: RuntimeFamily = {
       detail: (
         <section aria-label="TDX 周期任务详情">
           <TdxStrategyBlock strategy={data.strategy} />
+          <dl>
+            <Fact name="最近成功采集">
+              {formatBeijingTime(
+                data.strategy.last_successful_collection_at,
+                "未核实",
+              )}
+            </Fact>
+          </dl>
           <p>
             策略{data.strategy.enabled ? "已启用" : "已暂停"}；执行器
             {data.strategy.worker_online ? "在线" : "离线"}。交易日北京时间
