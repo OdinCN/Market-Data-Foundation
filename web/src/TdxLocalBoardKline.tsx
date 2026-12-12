@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   CompactTable,
   HttpExchangePanel,
@@ -293,7 +293,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
         (mode === "latest" ||
           (validDate(start) && validDate(end) && start <= end)));
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     active.current?.abort();
     setBusy(false);
     setError("");
