@@ -389,3 +389,85 @@ it("keeps Claims rolling budget and the actual material timeout as distinct curr
   expect(issue?.next).toContain("2026-11-13");
   expect(issue?.kind).toBe("retry");
 });
+
+it("keeps an older Claims readback gap visible when a later report is verified", () => {
+  const failedReport = {
+    event_id: "dol-claims-2026-12-03",
+    release_at: "2026-12-03T13:30:00Z",
+    target: {
+      state: "pending_exhausted",
+      attempts: 8,
+      result: {
+        material: { actual_weeks: { ICSA: "2026-11-28" } },
+        readback: { actuals_verified: false },
+      },
+    },
+    history: { state: "pending" },
+  };
+  const actualWeeks = {
+    ICSA: "2026-12-05",
+    ICNSA: "2026-12-05",
+    IC4WSA: "2026-12-05",
+    CCSA: "2026-11-28",
+    CCNSA: "2026-11-28",
+    CC4WSA: "2026-11-28",
+  };
+  const verifiedReport = {
+    event_id: "dol-claims-2026-12-10",
+    release_at: "2026-12-10T13:30:00Z",
+    target: {
+      state: "complete",
+      result: {
+        material: {
+          event_id: "dol-claims-2026-12-10",
+          status: "available",
+          readback_verified: true,
+          actual_weeks: actualWeeks,
+        },
+        readback: {
+          as_of_basis: "available",
+          verified: true,
+          actuals_verified: true,
+          actual_weeks: actualWeeks,
+        },
+      },
+    },
+  };
+  const upcoming = {
+    event_id: "dol-claims-2026-12-17",
+    release_at: "2026-12-17T13:30:00Z",
+    target: { state: "pending" },
+  };
+  const at = Date.parse("2026-12-12T15:19:00Z");
+  const input = entry();
+  const schedule = input.data!.schedule!;
+  schedule.targets = [failedReport, verifiedReport, upcoming];
+  const diagnosis = autoCollectionDiagnosis(input, at);
+  expect(diagnosis.state).toBe("待发布；历史需处理");
+  expect(diagnosis.issues).toHaveLength(1);
+  expect(diagnosis.issues[0]).toMatchObject({
+    code: "claims_current_actuals_missing",
+    kind: "failed",
+    historical: true,
+  });
+  expect(diagnosis.listReason).toContain("历史事项：发布 2026-12-03");
+  expect(failedReport.target.state).toBe("pending_exhausted");
+  expect(failedReport.target.result.readback.actuals_verified).toBe(false);
+
+  schedule.targets = [failedReport, upcoming];
+  expect(autoCollectionDiagnosis(input, at).state).toBe("需处理");
+  schedule.targets = [
+    failedReport,
+    { ...verifiedReport, event_id: "dol-claims-2026-12-11" },
+    upcoming,
+  ];
+  expect(autoCollectionDiagnosis(input, at).state).toBe("需处理");
+  schedule.targets = [
+    verifiedReport,
+    { ...failedReport, release_at: "2026-12-11T13:30:00Z" },
+    upcoming,
+  ];
+  const latestFailure = autoCollectionDiagnosis(input, at);
+  expect(latestFailure.state).toBe("需处理");
+  expect(latestFailure.issues[0].historical).toBe(false);
+});
