@@ -25,14 +25,18 @@ from market_data_foundation.historical.tdx_trading_calendar import (
     SHANGHAI,
     scheduled_years,
 )
+from market_data_foundation.storage.tdx_p0 import P0_SCHEMA, PgStore
 from market_data_foundation.web.ashare_calendar_read import (
     CalendarJsonJobs,
     CalendarReadUnavailable,
 )
+from market_data_foundation.web.package_store import Snapshot
 from market_data_foundation.web.pce_dev_host import FULL_WORKBENCH_READ_ORIGIN
 
 TIMER = "mdf-tdx-live-calendar-isolated.timer"
 PENDING = {"QUEUED", "RUNNING"}
+ADOPTED_WRITE_LISTENER = ("127.0.0.1", 18840)
+ADOPTED_WRITE_ORIGIN = "http://{}:{}".format(*ADOPTED_WRITE_LISTENER)
 
 
 @contextmanager
@@ -550,3 +554,46 @@ def _execution_brief(job):
             "clock_controlled",
         )
     }
+
+
+def bind_adopted_calendar_writer(
+    state_file: Path, *, connector, get, worker_online, timer_unit, service_unit
+) -> CalendarWriteBinding:
+    """Compose the legacy-adopted calendar with its explicit write services."""
+    require(
+        state_file.is_absolute() and state_file.name == "state.json",
+        "calendar_adopted_state_path",
+    )
+    state = state_file.resolve(strict=True)
+    journal = state.parent / "calendar-jobs"
+    require(journal.resolve(strict=True) == journal, "calendar_adopted_journal_path")
+    require((journal / "refresh.lock").is_file(), "calendar_adopted_journal_missing")
+    schema = json.loads(state.read_bytes())["calendar_schema"]
+    require(
+        isinstance(schema, str) and schema != P0_SCHEMA,
+        "tdx_live_calendar_namespace",
+    )
+
+    def capability_enabled():
+        try:
+            locator = json.loads((journal / "configuration.json").read_bytes())
+            root = Path(locator["package_store_directory"])
+            if not root.is_absolute():
+                return False
+            config = (root / "tdx-workbench-capabilities-v2.json").read_bytes()
+            snapshot = Snapshot.model_validate_json(config)
+            record = snapshot.record(locator["environment_id"], "tdx")
+            return bool(
+                record
+                and not record.credential_refs
+                and "trading_calendar" in record.enabled_capability_ids
+            )
+        except OSError, ValueError, KeyError, TypeError:
+            return False
+
+    store = PgStore(connector, calendar_schema=schema)
+    timer = SystemdCalendarTimerObserver(
+        timer_unit=timer_unit, service_unit=service_unit, journal=journal
+    )
+    jobs = CalendarJobs(journal, store, get=get, capability_enabled=capability_enabled)
+    return CalendarWriteBinding(ADOPTED_WRITE_ORIGIN, jobs, worker_online, timer)
