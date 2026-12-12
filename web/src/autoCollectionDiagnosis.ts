@@ -37,6 +37,7 @@ export type PlanIssue = {
   next: string;
   targetKey?: string;
   historical?: boolean;
+  awaitingPrimaryCalendar?: boolean;
   code?: string;
 };
 export function planTargetKey(target: RecordValue): string {
@@ -75,6 +76,8 @@ const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
 const obj = (v: unknown): RecordValue =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as RecordValue) : {};
 const reasons: Record<string, string> = {
+  calendar_primary_not_covered:
+    "滚动官方 ICS 尚未覆盖该期，保留网页时间等待主日历核实",
   calendar_fallback_not_covered: "官方备用日历未覆盖该期，主日历尚待确认",
   calendar_fallback_conflict: "官方备用日历与已保留的该期状态或发布时间不一致",
   calendar_cancelled_after_completion:
@@ -322,6 +325,28 @@ export function autoCollectionDiagnosis(
       (String(target.publication_status).toUpperCase() === "TBA" ||
         target.calendar_validation === "calendar_fallback_not_covered");
     const releaseAt = Date.parse(text(target.release_at) ?? "");
+    const referenceEvidence = obj(target.reference_month_evidence);
+    const primaryCalendar = data.schedule.calendar;
+    const awaitingPrimaryCalendar =
+      code === "calendar_primary_not_covered" &&
+      target.fallback_validation === "awaiting_primary_coverage" &&
+      target.calendar_execution_blocked === true &&
+      target.absent_from_latest_calendar === true &&
+      !target.calendar_release_at &&
+      target.state === "pending" &&
+      obj(target.target).state === "pending" &&
+      target.attempts === 0 &&
+      obj(target.auto).actual_http === 0 &&
+      !anyAttempt &&
+      releaseAt > now &&
+      data.schedule.calendar_status === "fresh" &&
+      primaryCalendar?.format === "ics" &&
+      primaryCalendar.refresh_mode === "primary" &&
+      Date.parse(text(primaryCalendar.cache_valid_until) ?? "") > now &&
+      referenceEvidence.source ===
+        "https://www.bls.gov/schedule/news_release/cpi.htm" &&
+      referenceEvidence.reference_month === target.reference_month &&
+      Date.parse(text(referenceEvidence.release_at) ?? "") === releaseAt;
     const historical =
       releaseAt < now &&
       (String(target.event_id ?? "").startsWith("dol-claims-")
@@ -351,10 +376,13 @@ export function autoCollectionDiagnosis(
         stage: "官方日历",
         targetKey,
         historical: !farTba && historical,
+        ...(awaitingPrimaryCalendar ? { awaitingPrimaryCalendar: true } : {}),
         code,
-        summary: farTba
-          ? `${period}发布时间待定，不影响${current}计划`
-          : `${historical ? "历史事项：" : ""}${period}官方日历阻塞：${reason}`,
+        summary: awaitingPrimaryCalendar
+          ? `${period}网页排期：${formatBeijingTime(String(target.release_at), "时间未确认")}；${reason}，该期暂不可执行`
+          : farTba
+            ? `${period}发布时间待定，不影响${current}计划`
+            : `${historical ? "历史事项：" : ""}${period}官方日历阻塞：${reason}`,
         reason,
         impact: farTba
           ? `仅${period}等待官方确认，不影响${current}的发布计划。`
@@ -488,11 +516,20 @@ export function autoCollectionDiagnosis(
         : items.some((i) => i.kind === "retry")
           ? "重试中"
           : null;
-  const currentState = severity(active);
+  const currentState = severity(
+    active.filter((i) => !i.awaitingPrimaryCalendar),
+  );
+  const waitingCalendar = active.find((i) => i.awaitingPrimaryCalendar);
   const historicalState = severity(issues.filter((i) => i.historical));
   const state =
     currentState ??
-    (running ? "采集中" : nextAt ? "待发布" : "待核实（下次发布未确认）");
+    (running
+      ? "采集中"
+      : waitingCalendar
+        ? "待日历核实"
+        : nextAt
+          ? "待发布"
+          : "待核实（下次发布未确认）");
   if (!nextAt && !issues.length)
     issues.push({
       kind: "unknown",
@@ -504,7 +541,11 @@ export function autoCollectionDiagnosis(
       next: "等待官方日历公布或刷新；使用页面刷新核实。",
     });
   // Current issues are actionable first; old unresolved work stays explicitly visible.
-  issues.sort((a, b) => Number(!!a.historical) - Number(!!b.historical));
+  issues.sort(
+    (a, b) =>
+      Number(!!a.historical) - Number(!!b.historical) ||
+      Number(!!a.awaitingPrimaryCalendar) - Number(!!b.awaitingPrimaryCalendar),
+  );
   return finish(
     !data.enabled
       ? "已暂停"
@@ -515,6 +556,8 @@ export function autoCollectionDiagnosis(
       ? `后续自动触发已暂停，当前任务正常收尾；官方计划：${normal}`
       : currentState
         ? `最近官方发布计划：${current} · ${formatBeijingTime(nextAt, "时间未确认")}；自动采集当前${currentState}，影响期次如下。`
-        : normal,
+        : state === "待日历核实"
+          ? (waitingCalendar?.summary ?? normal)
+          : normal,
   );
 }

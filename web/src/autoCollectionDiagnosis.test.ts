@@ -39,6 +39,128 @@ function entry(targets: Record<string, unknown>[] = []): DiagnosisEntry {
     resource: { stale: false },
   };
 }
+const cpiCalendarNow = Date.parse("2026-12-12T16:24:00Z");
+const cpiCalendarRelease = "2027-01-13T13:30:00Z";
+function cpiCalendarEntry(
+  targetChanges: Record<string, unknown> = {},
+  otherTargets: Record<string, unknown>[] = [],
+): DiagnosisEntry {
+  const v = entry();
+  v.data!.next_release_at = null;
+  v.data!.schedule = {
+    calendar_status: "fresh",
+    calendar: {
+      format: "ics",
+      refresh_mode: "primary",
+      cache_valid_until: "2026-12-13T12:53:06Z",
+    },
+    targets: [
+      {
+        reference_month: "2026-12",
+        release_at: cpiCalendarRelease,
+        calendar_validation: "calendar_primary_not_covered",
+        fallback_validation: "awaiting_primary_coverage",
+        calendar_execution_blocked: true,
+        absent_from_latest_calendar: true,
+        state: "pending",
+        attempts: 0,
+        auto: { state: "pending", actual_http: 0 },
+        target: { state: "pending", attempts: 0 },
+        history: { state: "blocked", attempts: 0 },
+        reference_month_evidence: {
+          source: "https://www.bls.gov/schedule/news_release/cpi.htm",
+          reference_month: "2026-12",
+          release_at: cpiCalendarRelease,
+        },
+        ...targetChanges,
+      },
+      ...otherTargets,
+    ],
+  };
+  return v;
+}
+
+it("shows the future CPI webpage time pending primary confirmation while preserving the calendar block", () => {
+  const d = autoCollectionDiagnosis(cpiCalendarEntry(), cpiCalendarNow);
+  expect(d.state).toBe("待日历核实");
+  expect(d.summary).toContain("2026-12网页排期");
+  expect(d.summary).toContain("2027-01-13 21:30:00");
+  expect(d.summary).toContain("该期暂不可执行");
+  expect(d.issues[0]).toMatchObject({
+    kind: "blocked",
+    period: "2026-12",
+    code: "calendar_primary_not_covered",
+  });
+  expect(d.listReason).toBe(d.issues[0].summary);
+});
+
+it.each([
+  { calendar_validation: "calendar_fallback_conflict" },
+  { calendar_cancelled_after_completion: true },
+  { target: { state: "pending", attempts: 1 } },
+  { reference_month_evidence: { reference_month: "2026-11" } },
+])(
+  "keeps a CPI blocker actionable when the confirmation evidence diverges: %j",
+  (target) => {
+    const d = autoCollectionDiagnosis(cpiCalendarEntry(target), cpiCalendarNow);
+    expect(d.state).toBe("需处理");
+    expect(d.issues[0].kind).toBe("blocked");
+  },
+);
+
+it("keeps overdue or expired CPI calendar blockers actionable", () => {
+  const v = cpiCalendarEntry();
+  const calendar = v.data!.schedule!.calendar!;
+  expect(
+    autoCollectionDiagnosis(v, Date.parse(String(calendar.cache_valid_until)))
+      .state,
+  ).toBe("需处理");
+  calendar.cache_valid_until = "2027-01-14T12:53:06Z";
+  expect(autoCollectionDiagnosis(v, Date.parse(cpiCalendarRelease)).state).toBe(
+    "需处理",
+  );
+  v.data!.schedule!.calendar_status = "expired";
+  expect(autoCollectionDiagnosis(v, cpiCalendarNow).listReason).toContain(
+    "当前官方日历已过期",
+  );
+});
+
+it("distinguishes an older CPI failure from a current calendar confirmation", () => {
+  const d = autoCollectionDiagnosis(
+    cpiCalendarEntry({}, [
+      {
+        reference_month: "2026-11",
+        release_at: "2026-12-10T13:30:00Z",
+        target: { state: "failed", attempts: 1 },
+      },
+    ]),
+    cpiCalendarNow,
+  );
+  expect(d.state).toBe("待日历核实；历史需处理");
+  expect(d.issues[1]).toMatchObject({
+    period: "2026-11",
+    historical: true,
+    kind: "failed",
+  });
+});
+
+it("prioritizes a concurrent explicit CPI calendar conflict", () => {
+  const d = autoCollectionDiagnosis(
+    cpiCalendarEntry({}, [
+      {
+        reference_month: "2027-01",
+        release_at: "2027-02-11T13:30:00Z",
+        calendar_execution_blocked: true,
+        calendar_validation: "calendar_fallback_conflict",
+      },
+    ]),
+    cpiCalendarNow,
+  );
+  expect(d.state).toBe("需处理");
+  expect(d.listReason).toContain("2027-01官方日历阻塞");
+  expect(d.issues[1].code).toBe("calendar_primary_not_covered");
+});
+
 it("keeps the real retail far TBA isolated from current release and does not use manual success as a diagnosis", () => {
   const v = entry([
     {
