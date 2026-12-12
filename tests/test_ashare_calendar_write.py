@@ -6,7 +6,7 @@ import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -32,13 +32,14 @@ from market_data_foundation.web.ashare_calendar_write import (
     CalendarTimerObservation,
     CalendarWriteBinding,
     SystemdCalendarTimerObserver,
+    bind_adopted_calendar_writer,
 )
 from market_data_foundation.web.pce_dev_host import (
     CANDIDATE_ORIGIN,
     FULL_WORKBENCH_READ_ORIGIN,
 )
 from tests.test_cpi_timeseries_web_host import setup
-from tests.test_tdx_calendar_publication import CalendarStore
+from tests.test_tdx_calendar_publication import CalendarSQL, CalendarStore
 from tests.test_tdx_trading_calendar import GOV_URL, SSE_URL, YEAR, index, notice
 
 ORIGIN = "http://127.0.0.1:18840"
@@ -86,6 +87,90 @@ def official_bytes(url):
 class FixtureCalendarStore(CalendarStore):
     def published_calendar_years(self, *, as_of):
         return sorted({row[0] for row in self.sql.rows if row[2] <= as_of})
+
+
+def test_adopted_writer_reuses_calendar_namespace_lock_and_capability(tmp_path):
+    state = tmp_path / "state.json"
+    schema = "mdf_tdx_p0_test_a123bc456def"
+    state.write_text(json.dumps({"calendar_schema": schema}))
+    journal = tmp_path / "calendar-jobs"
+    journal.mkdir()
+    lock = journal / "refresh.lock"
+    lock.touch()
+    original_inode = lock.stat().st_ino
+    config = tmp_path / "tdx-workbench-capabilities-v2.json"
+    (journal / "configuration.json").write_text(
+        json.dumps(
+            {"package_store_directory": str(tmp_path), "environment_id": "mdf-dev"}
+        )
+    )
+    executed = []
+
+    class ScopedSQL(CalendarSQL):
+        def execute(self, sql, params=()):
+            executed.append(sql)
+            if "p0_trading_calendar" in sql:
+                assert f"{schema}.p0_trading_calendar" in sql
+            return super().execute(sql.replace(schema, "mdf_tdx_daily"), params)
+
+    connection = ScopedSQL()
+
+    def bind():
+        return bind_adopted_calendar_writer(
+            state,
+            connector=lambda: connection,
+            get=official_bytes,
+            worker_online=lambda: True,
+            timer_unit="mdf-tdx-live-calendar-isolated.timer",
+            service_unit="mdf-tdx-live-calendar-isolated.service",
+        )
+
+    writer = bind()
+    assert writer.origin == ORIGIN
+    assert writer.jobs.directory == writer.observe_timer.journal == journal
+    assert not executed
+    assert writer.jobs.capability_enabled() is False
+    config.write_text(
+        json.dumps(
+            {
+                "schema_revision": "d01-local-v1",
+                "records": [
+                    {
+                        "environment_id": "mdf-dev",
+                        "package_id": "tdx",
+                        "revision": "r1",
+                        "enabled_capability_ids": ["trading_calendar"],
+                    }
+                ],
+            }
+        )
+    )
+    assert writer.jobs.capability_enabled() is True
+    assert writer.jobs.submit(COMMAND)["state"] == "QUEUED"
+    job = writer.jobs.run_next()
+    assert job["state"] == "COMPLETE"
+    assert job["request_id"] == JOB_ID
+    assert lock.stat().st_ino == original_inode
+    assert executed[0] == "SELECT pg_advisory_xact_lock(41681332,%s)"
+    (published,) = connection.rows
+    assert published[0] == YEAR and published[1][0] == date(YEAR, 1, 1)
+    store = writer.jobs.store
+    assert (
+        store.trading_calendar_publication(
+            YEAR, as_of=published[2] - timedelta(microseconds=1)
+        )
+        is None
+    )
+    assert (
+        store.trading_calendar_publication(YEAR, as_of=published[2])["available_at"]
+        == published[2]
+    )
+    assert writer.jobs.run(JOB_ID) == job and connection.rows == [published]
+    config.unlink()
+    assert writer.jobs.capability_enabled() is False
+    state.write_text(json.dumps({"calendar_schema": "mdf_tdx_daily"}))
+    with pytest.raises(ContractError, match="tdx_live_calendar_namespace"):
+        bind()
 
 
 @pytest.fixture

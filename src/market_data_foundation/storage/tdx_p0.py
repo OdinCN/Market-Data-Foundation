@@ -1,6 +1,7 @@
 "DEV TDX storage composition over B1; local queries never construct a source."
 
 import json
+import re
 import threading
 import tomllib
 from datetime import UTC, date, datetime
@@ -243,8 +244,18 @@ FROM instruments GROUP BY market ORDER BY market
 
 
 class PgStore:
-    def __init__(self, connector=connect):
+    def __init__(self, connector=connect, *, calendar_schema=P0_SCHEMA):
+        adopted = re.fullmatch(r"mdf_tdx_p0_test_([a-f0-9]{12})", calendar_schema)
+        require(
+            calendar_schema == P0_SCHEMA or adopted is not None,
+            "tdx_live_calendar_namespace",
+        )
         self.connector = connector
+        self._calendar_table = f"{calendar_schema}.p0_trading_calendar"
+        self._calendar_lock = (
+            10_000_000 + 3 * int(adopted[1][:6], 16) if adopted else 721603
+        )
+        self._calendar_snapshot_fallback = adopted is None
         self.writers = threading.local()
         self._summary_lock = threading.Lock()
         self._summary_cache = None
@@ -403,10 +414,12 @@ class PgStore:
             )
         incoming = evidence.get("supplements", ())
         with self.connector() as conn, conn.transaction():
-            conn.execute("SELECT pg_advisory_xact_lock(721603,%s)", (year,))
+            conn.execute(
+                f"SELECT pg_advisory_xact_lock({self._calendar_lock},%s)", (year,)
+            )
             previous = conn.execute(
                 "SELECT holidays,available_at,evidence "
-                "FROM mdf_tdx_daily.p0_trading_calendar "
+                f"FROM {self._calendar_table} "
                 "WHERE year=%s ORDER BY available_at DESC LIMIT 1",
                 (year,),
             ).fetchone()
@@ -468,7 +481,7 @@ class PgStore:
             ):
                 return previous[1], False
             row = conn.execute(
-                "INSERT INTO mdf_tdx_daily.p0_trading_calendar "
+                f"INSERT INTO {self._calendar_table} "
                 "(year,holidays,evidence) "
                 "VALUES (%s,%s,%s) RETURNING available_at",
                 (year, holidays, Jsonb(evidence)),
@@ -480,7 +493,7 @@ class PgStore:
             return [
                 r[0]
                 for r in conn.execute(
-                    "SELECT DISTINCT year FROM mdf_tdx_daily.p0_trading_calendar "
+                    f"SELECT DISTINCT year FROM {self._calendar_table} "
                     "WHERE available_at <= %s AND evidence->>'source' IN "
                     "('state_council_holiday_notice','sse_annual_notice') "
                     "ORDER BY year",
@@ -492,7 +505,7 @@ class PgStore:
         with self.connector() as conn:
             row = conn.execute(
                 "SELECT holidays,available_at,evidence "
-                "FROM mdf_tdx_daily.p0_trading_calendar "
+                f"FROM {self._calendar_table} "
                 "WHERE year=%s AND available_at <= %s "
                 "ORDER BY available_at DESC LIMIT 1",
                 (year, as_of),
@@ -510,7 +523,7 @@ class PgStore:
             with self.connector() as conn:
                 rows = conn.execute(
                     "SELECT DISTINCT ON (year) year,holidays,evidence "
-                    "FROM mdf_tdx_daily.p0_trading_calendar WHERE "
+                    f"FROM {self._calendar_table} WHERE "
                     "year BETWEEN %s AND %s AND available_at <= %s "
                     "AND (evidence->>'source') IS DISTINCT FROM 'timor_holiday_api' "
                     "ORDER BY year,available_at DESC",
@@ -531,7 +544,9 @@ class PgStore:
             for year, _, evidence in rows
             if CALENDAR_AUTHORITIES.get(evidence.get("source"), 4) >= exchange_authority
         }
-        if any(year not in confirmed_years for year in range(start.year, end.year + 1)):
+        if self._calendar_snapshot_fallback and any(
+            year not in confirmed_years for year in range(start.year, end.year + 1)
+        ):
             days.update(
                 (day, opened)
                 for day, opened in self._legacy_trading_calendar(
