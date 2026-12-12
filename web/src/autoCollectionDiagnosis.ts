@@ -1,4 +1,4 @@
-import { claimsPlanPeriod } from "./claimsPeriod";
+import { claimsActualsVerified, claimsPlanPeriod } from "./claimsPeriod";
 import { formatBeijingTime } from "./beijingTime";
 import type { CpiStrategy, CpiAvailability } from "./cpiTimeSeriesApi";
 import type { WorkerObservation } from "./useAutoCollection";
@@ -230,6 +230,26 @@ export function autoCollectionDiagnosis(
       "待核实（计划读取未确认）",
     );
   const targets = data.schedule.targets;
+  // Claims has separate initial and continuing reference weeks. An older
+  // unresolved report stays visible after a later, independently verified
+  // release, without promoting the old report to complete.
+  const latestVerifiedClaimsRelease = targets.reduce((latest, target) => {
+    const releaseAt = Date.parse(text(target.release_at) ?? "");
+    const stage = obj(target.target);
+    const material = obj(obj(stage.result).material);
+    if (
+      releaseAt > latest &&
+      releaseAt <= now &&
+      !target.calendar_execution_blocked &&
+      target.state !== "calendar_removed" &&
+      !target.cancellation_evidence &&
+      stage.state === "complete" &&
+      material.event_id === target.event_id &&
+      claimsActualsVerified(stage)
+    )
+      return releaseAt;
+    return latest;
+  }, -Infinity);
   const upcoming = targets
     .filter((t) => text(t.release_at) && Date.parse(String(t.release_at)) > now)
     .sort(
@@ -301,17 +321,19 @@ export function autoCollectionDiagnosis(
       !explicitCalendarProblem &&
       (String(target.publication_status).toUpperCase() === "TBA" ||
         target.calendar_validation === "calendar_fallback_not_covered");
+    const releaseAt = Date.parse(text(target.release_at) ?? "");
     const historical =
-      !!target.release_at &&
-      Date.parse(String(target.release_at)) < now &&
-      !!upcoming &&
-      reference <
-        String(
-          upcoming.reference_month ??
-            upcoming.reference_quarter ??
-            upcoming.reference_week ??
-            "",
-        );
+      releaseAt < now &&
+      (String(target.event_id ?? "").startsWith("dol-claims-")
+        ? releaseAt < latestVerifiedClaimsRelease
+        : !!upcoming &&
+          reference <
+            String(
+              upcoming.reference_month ??
+                upcoming.reference_quarter ??
+                upcoming.reference_week ??
+                "",
+            ));
     if (
       target.calendar_execution_blocked ||
       explicitCalendarProblem ||
