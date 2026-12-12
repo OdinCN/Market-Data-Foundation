@@ -19,6 +19,7 @@ import {
   TdxStrategyBlock,
   readableTdxJobs,
   type TdxJobList,
+  type TdxStrategy,
 } from "./TdxReadDiagnostics";
 import { DateField } from "./DateField";
 import {
@@ -590,7 +591,11 @@ export const TDX_ROSTER_FAMILY: RuntimeFamily = {
   },
   readPeriodic: readStockPeriodicStrategy,
   periodic(value, props, refresh) {
-    const data = value as Awaited<ReturnType<typeof readStockPeriodicStrategy>>;
+    const facts = value as
+      | Awaited<ReturnType<typeof readStockPeriodicStrategy>>
+      | TdxStrategy;
+    const data =
+      "strategy" in facts ? facts : { strategy: facts, status: null };
     const { strategy } = data;
     return {
       title: `${title} · 盘前目录刷新`,

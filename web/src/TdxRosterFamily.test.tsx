@@ -315,6 +315,21 @@ it("keeps the roster periodic domain detail free of duplicate collection navigat
   expect(navigate).not.toHaveBeenCalled();
 });
 
+it("keeps the legacy roster strategy facts readable without admitting a write", () => {
+  const { calls, transport } = fixture();
+  const entry = TDX_ROSTER_FAMILY.periodic(
+    { enabled: true, worker_online: true },
+    { ...props, transport },
+    vi.fn(),
+  );
+  render(<>{entry.row.cells[1]}</>);
+  const toggle = screen.getByRole<HTMLButtonElement>("switch");
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(toggle.disabled).toBe(true);
+  fireEvent.click(toggle);
+  expect(calls).toEqual([]);
+});
+
 it("uses recorded markets for historical roster jobs instead of the shared daily date window", async () => {
   const jobs = [
     {
