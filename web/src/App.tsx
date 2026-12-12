@@ -4,6 +4,7 @@ import {
   type RuntimeAssetReader,
 } from "./RuntimeFamily";
 import {
+  PERIODIC_READ_FAMILIES,
   READ_ONLY_RUNTIME_ASSET_READERS,
   RUNTIME_FAMILIES,
 } from "./runtimeFamilies";
@@ -110,6 +111,12 @@ export default function App({
   runtimeFamilies?: readonly RuntimeFamily[];
 }) {
   const assetReaders = [...runtimeFamilies, ...READ_ONLY_RUNTIME_ASSET_READERS];
+  const workbenchFamilies = [
+    ...runtimeFamilies,
+    ...PERIODIC_READ_FAMILIES.filter(
+      (reader) => !runtimeFamilies.some((f) => sameKey(f.asset, reader.asset)),
+    ),
+  ];
   const [page, setPage] = useState(() => appRoute(assetReaders));
   const [collapsed, setCollapsed] = useState(false);
   const [dark, setDark] = useState(false);
@@ -630,7 +637,7 @@ export default function App({
         ),
       ),
     );
-  const registeredFamilies = runtimeFamilies.filter((f) =>
+  const registeredFamilies = workbenchFamilies.filter((f) =>
     packages.data?.packages.some((p) =>
       p.assets.some((a) =>
         a.revisions.some((r) => sameKey(r.definition_ref, f.asset)),
@@ -641,6 +648,12 @@ export default function App({
     identity === FINANCIAL.identity &&
     (!revision || revision === FINANCIAL.revision) &&
     !operation;
+  const routeFamilies =
+    page.view === "assets"
+      ? assetReaders
+      : page.view === "collection"
+        ? workbenchFamilies
+        : runtimeFamilies;
   const invalidIdentity = !!(
     directory.data &&
     ((operation && !source) ||
@@ -657,9 +670,7 @@ export default function App({
           !sameKey(key, JOLTS) &&
           !sameKey(key, CLAIMS) &&
           !sameKey(key, FINANCIAL) &&
-          !(page.view === "assets" ? assetReaders : runtimeFamilies).some((f) =>
-            sameKey(key, f.asset),
-          )) ||
+          !routeFamilies.some((f) => sameKey(key, f.asset))) ||
           (!revision &&
             (page.view !== "assets" ||
               !!operation ||

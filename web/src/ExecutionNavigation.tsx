@@ -40,7 +40,9 @@ export function ExecutionNavigation({
 }) {
   const strategy = sameKey(asset, registration?.asset)
     ? registration?.strategy
-    : null;
+    : sameKey(asset, family?.asset)
+      ? family?.periodicStrategy
+      : null;
   const read = useVisiblePolling(
     async (signal) => {
       if (family && sameKey(family.asset, asset)) {

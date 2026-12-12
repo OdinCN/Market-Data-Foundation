@@ -17,6 +17,14 @@ export type TdxStrategy = {
   worker_online: boolean;
   heartbeat_at?: string;
   calendar_state?: string;
+  next_scheduled_at?: string;
+  latest_data_period?: string;
+  last_successful_collection_at?: string;
+  roster_facts?: {
+    next_scheduled_at?: string;
+    latest_data_period?: string;
+    last_successful_collection_at?: string;
+  };
   blocked?: {
     day: string;
     request_id: string;
