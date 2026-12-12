@@ -288,7 +288,7 @@ it("offers no write without explicit authorization and separates executor livene
   expect(calls.some((call) => call.method === "POST")).toBe(false);
 });
 
-it("lets the roster and stock daily rows pause the same policy without parallel writes", async () => {
+function showStock(capability = true) {
   const strategyPath = "/api/r5/tdx/daily/strategy";
   const writes: unknown[] = [];
   let enabled = true;
@@ -311,7 +311,7 @@ it("lets the roster and stock daily rows pause the same policy without parallel 
         ],
       });
     if (path === "/api/r5/tdx/daily/status")
-      return Response.json({ collect: true });
+      return Response.json({ collect: capability });
     if (path === strategyPath) {
       if (init?.method === "POST") {
         const body = JSON.parse(String(init.body));
@@ -322,7 +322,7 @@ it("lets the roster and stock daily rows pause the same policy without parallel 
         enabled = body.enabled;
       }
       return Response.json({
-        enabled,
+        enabled: enabled && capability,
         configured_enabled: enabled,
         worker_online: true,
         latest_data_period: "2026-12-11",
@@ -340,6 +340,11 @@ it("lets the roster and stock daily rows pause the same policy without parallel 
   };
   location.hash = "ui=r5&view=collection&tab=periodic";
   render(<App transport={transport} />);
+  return { writes, complete: () => complete?.() };
+}
+
+it("lets the roster and stock daily rows pause the same policy without parallel writes", async () => {
+  const { writes, complete } = showStock();
   const roster = await screen.findByRole<HTMLButtonElement>("switch", {
     name: /基础名册自动采集策略/,
   });
@@ -353,10 +358,30 @@ it("lets the roster and stock daily rows pause the same policy without parallel 
   expect(daily.disabled).toBe(true);
   fireEvent.click(daily);
   expect(writes).toEqual([{ enabled: false }]);
-  complete?.();
+  complete();
   await waitFor(() => {
     expect(daily.getAttribute("aria-checked")).toBe("false");
     expect(roster.getAttribute("aria-checked")).toBe("false");
   });
   expect(daily.closest("tr")?.textContent).not.toContain("下次计划");
+});
+
+it("distinguishes an enabled stock strategy intent from unavailable execution in its detail", async () => {
+  const { writes } = showStock(false);
+  const daily = await screen.findByRole<HTMLButtonElement>("switch", {
+    name: /原生日线自动采集策略/,
+  });
+  expect(daily.getAttribute("aria-checked")).toBe("true");
+  expect(daily.disabled).toBe(true);
+  fireEvent.click(within(daily.closest("tr")!).getByRole("button"));
+  const detail = within(
+    await screen.findByRole("region", { name: "TDX 周期任务详情" }),
+  );
+  expect(detail.getByText("自动采集意图").nextElementSibling?.textContent).toBe(
+    "已开启",
+  );
+  expect(detail.getByText("策略是否生效").nextElementSibling?.textContent).toBe(
+    "未生效",
+  );
+  expect(writes).toEqual([]);
 });

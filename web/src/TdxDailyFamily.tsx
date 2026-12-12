@@ -934,6 +934,14 @@ export const TDX_FAMILY: RuntimeFamily = {
         <section aria-label="TDX 周期任务详情">
           <TdxStrategyBlock strategy={data.strategy} />
           <dl>
+            <Fact name="自动采集意图">
+              {(data.strategy.configured_enabled ?? data.strategy.enabled)
+                ? "已开启"
+                : "已暂停"}
+            </Fact>
+            <Fact name="策略是否生效">
+              {data.strategy.enabled ? "已生效" : "未生效"}
+            </Fact>
             <Fact name="最近成功采集">
               {formatBeijingTime(
                 data.strategy.last_successful_collection_at,
@@ -942,7 +950,7 @@ export const TDX_FAMILY: RuntimeFamily = {
             </Fact>
           </dl>
           <p>
-            策略{data.strategy.enabled ? "已启用" : "已暂停"}；执行器
+            执行器
             {data.strategy.worker_online ? "在线" : "离线"}。交易日北京时间
             15:35
             复用本交易日已完成的晨间周期名册采集一次日线；同号续跑固定原名册作业及快照，手动刷新不替换绑定。当日目录尚未采集时先补目录。采集范围从交易日往前

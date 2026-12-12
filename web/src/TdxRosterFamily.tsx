@@ -30,7 +30,7 @@ import {
 } from "./DailyFormControls";
 import { RequestPreview, HttpExchangePanel } from "./CpiQueryDetails";
 import { requestCpiJson, type CpiHttpExchange } from "./cpiTimeSeriesApi";
-import { WorkflowTable } from "./WorkflowTable";
+import { Fact, WorkflowTable } from "./WorkflowTable";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { beijingInputToIso, formatBeijingTime } from "./beijingTime";
 import { tdxCall, tdxStateLabel, type TdxJob } from "./TdxDailyWorkbench";
@@ -617,6 +617,20 @@ export const TDX_ROSTER_FAMILY: RuntimeFamily = {
       detail: (
         <section aria-label="TDX 名册 周期详情">
           <TdxStrategyBlock strategy={strategy} />
+          <dl>
+            <Fact name="共用策略自动采集意图">
+              {(strategy.configured_enabled ?? strategy.enabled)
+                ? "已开启"
+                : "已暂停"}
+            </Fact>
+            <Fact name="名册采集能力">
+              {strategy.roster_facts?.capability_enabled === true
+                ? "已启用"
+                : strategy.roster_facts?.capability_enabled === false
+                  ? "未启用"
+                  : "待核实"}
+            </Fact>
+          </dl>
           <p>
             最近成功采集：
             {formatBeijingTime(
