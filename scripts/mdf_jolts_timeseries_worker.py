@@ -64,16 +64,16 @@ def main(argv=None):
         if args.window_state:
             from market_data_foundation.web.worker_control import read_window
 
-            deadline = datetime.fromisoformat(
-                read_window(args.window_state)["expires_at"]
-            )
+            window = read_window(args.window_state)
+            end = window["expires_at"]
+            deadline = datetime.fromisoformat(end) if end is not None else None
         else:
             deadline = (
                 datetime.fromisoformat(args.deadline)
                 if args.deadline
                 else now + timedelta(seconds=args.max_seconds)
             )
-        if (
+        if deadline is not None and (
             deadline.utcoffset() is None
             or not now < deadline
             or (not args.window_state and deadline > now + timedelta(hours=4))
@@ -81,7 +81,7 @@ def main(argv=None):
             raise ValueError
     except ValueError, TypeError:
         parser.error("deadline must be aware, future and within 4 hours")
-    max_seconds = (deadline - now).total_seconds()
+    max_seconds = (deadline - now).total_seconds() if deadline is not None else None
     if any(
         not p.is_absolute() or ".." in p.parts
         for p in (args.runtime, args.secret, args.package_store, args.state_directory)
@@ -115,11 +115,16 @@ def main(argv=None):
         pid=os.getpid(),
         state="running",
         started_at=now.isoformat(),
-        deadline=deadline.isoformat(),
+        deadline=deadline.isoformat() if deadline is not None else None,
         source_request_budget=0 if args.no_upstream else None,
-        purpose="bounded JOLTS DEV maintenance"
-        if args.maintenance_only
-        else "bounded JOLTS DEV worker",
+        purpose=(
+            ("standing" if deadline is None else "bounded")
+            + (
+                " JOLTS DEV maintenance"
+                if args.maintenance_only
+                else " JOLTS DEV worker"
+            )
+        ),
     )
     path = args.state_directory / "jolts-worker.json"
     # Stable lock prevents two workers from publishing conflicting process status.
@@ -141,7 +146,9 @@ def main(argv=None):
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         try:
-            while not stopping.is_set() and datetime.now(UTC) < deadline:
+            while not stopping.is_set() and (
+                deadline is None or datetime.now(UTC) < deadline
+            ):
                 if args.no_upstream and host.auto_strategy.get()["enabled"]:
                     source_budget_guard(host, datetime.now(UTC))
                 result = host.auto_strategy.tick()
@@ -152,6 +159,9 @@ def main(argv=None):
                     raise CpiScheduleError("jolts_worker_source_budget_exhausted")
                 if args.once:
                     break
+                if deadline is None:
+                    stopping.wait(5)
+                    continue
                 remaining = min(
                     max_seconds - (time.monotonic() - started),
                     (deadline - datetime.now(UTC)).total_seconds(),

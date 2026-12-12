@@ -89,6 +89,34 @@ def test_expired_window_denies_before_systemctl(tmp_path):
     assert not calls
 
 
+def test_explicit_standing_window_keeps_worker_control_after_old_deadline(tmp_path):
+    control, host, _, active, worker = setup(tmp_path)
+    window = json.loads(control.window_path.read_text())
+    window.update(mode="standing_dev", expires_at=None)
+    control.window_path.write_text(json.dumps(window))
+    now = AT + timedelta(days=90)
+    control.clock = lambda: now
+    active[0] = True
+    worker["process"]["pid"] = 123
+    worker["last_heartbeat_at"] = now.isoformat()
+
+    status = control.inspect("cpi", host)
+    assert status["registered"] and status["online"]
+    assert status["mode"] == "standing_dev"
+    assert status["expires_at"] is None
+
+
+@pytest.mark.parametrize("mode", ["bounded_dev", "other"])
+def test_null_deadline_requires_explicit_standing_mode(tmp_path, mode):
+    control, host, calls, *_ = setup(tmp_path)
+    window = json.loads(control.window_path.read_text())
+    window.update(mode=mode, expires_at=None)
+    control.window_path.write_text(json.dumps(window))
+    with pytest.raises(WebError, match="dev_window_unavailable"):
+        control.inspect("cpi", host)
+    assert not calls
+
+
 def test_busy_jobs_and_unmanaged_processes_are_not_restarted(tmp_path):
     control, host, calls, active, worker = setup(tmp_path)
     host.journal.list = lambda: [{"state": "running"}]

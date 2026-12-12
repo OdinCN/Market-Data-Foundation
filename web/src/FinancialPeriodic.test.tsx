@@ -65,6 +65,18 @@ function Page({ transport }: { transport: Transport }) {
     </>
   );
 }
+it("shows standing DEV in the financial strategy's technical details", async () => {
+  const f = fixture();
+  const state = {
+    ...base,
+    control: { ...base.control, mode: "standing_dev", expires_at: null },
+  };
+  f.set(state);
+  render(<Page transport={f.transport} />);
+  expect(await screen.findByText("常驻 DEV")).toBeTruthy();
+  expect(screen.queryByText("DEV 绝对截止（北京时间）")).toBeNull();
+});
+
 it("read never starts; exact enable/pause leaves manual work independent", async () => {
   const f = fixture();
   render(<Page transport={f.transport} />);

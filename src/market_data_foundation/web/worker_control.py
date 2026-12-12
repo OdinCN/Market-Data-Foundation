@@ -45,16 +45,23 @@ def admitted_worker(request):
 def read_window(path, *, now=None):
     try:
         value = json.loads(Path(path).read_text())
-        start, end = (
-            datetime.fromisoformat(value[k]) for k in ("started_at", "expires_at")
-        )
-        if (
-            start.utcoffset() is None
-            or end.utcoffset() is None
-            or end - start != timedelta(days=45)
-        ):
+        start = datetime.fromisoformat(value["started_at"])
+        if start.utcoffset() is None:
             raise ValueError
-        if not start <= (now or datetime.now(UTC)) < end:
+        at = now or datetime.now(UTC)
+        mode = value.get("mode", "bounded_dev")
+        if mode == "standing_dev":
+            if value["expires_at"] is not None:
+                raise ValueError
+            if at < start:
+                raise WebError("dev_window_expired", 409)
+            return value
+        if mode != "bounded_dev":
+            raise ValueError
+        end = datetime.fromisoformat(value["expires_at"])
+        if end.utcoffset() is None or end - start != timedelta(days=45):
+            raise ValueError
+        if not start <= at < end:
             raise WebError("dev_window_expired", 409)
         return value
     except WebError:
@@ -186,6 +193,7 @@ class DevWorkerControl:
             "service_state": service.get("ActiveState", "unknown"),
             "process_id": pid or None,
             "worker": worker,
+            "mode": window.get("mode", "bounded_dev"),
             "expires_at": window["expires_at"],
             "code_commit": expected_commit,
             "code_snapshot": expected_snapshot,

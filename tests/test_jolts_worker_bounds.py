@@ -1,7 +1,8 @@
 """Deterministic deadline and zero-source DEV worker checks; no provider I/O."""
 
 import importlib.util
-from datetime import timedelta
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,3 +70,66 @@ def test_deadline_rejected_before_host_or_credential_access(deadline):
             ]
         )
     assert error.value.code == 2
+
+
+def test_standing_worker_ticks_and_stops_with_no_deadline(tmp_path, monkeypatch):
+    window = tmp_path / "standing.json"
+    window.write_text(
+        json.dumps(
+            {
+                "mode": "standing_dev",
+                "started_at": (datetime.now(UTC) - timedelta(days=90)).isoformat(),
+                "expires_at": None,
+            }
+        )
+    )
+    waits, ticks, heartbeats = [], [], []
+
+    def tick():
+        ticks.append(True)
+        return {}
+
+    host = SimpleNamespace(
+        scheduler=SimpleNamespace(),
+        auto_strategy=SimpleNamespace(
+            get=lambda: {"enabled": False}, tick=tick, heartbeat=heartbeats.append
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "create_jolts_app",
+        lambda **_: SimpleNamespace(state=SimpleNamespace(jolts_host=host)),
+    )
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(
+        worker,
+        "Event",
+        lambda: SimpleNamespace(is_set=lambda: bool(waits), wait=waits.append),
+    )
+
+    assert (
+        worker.main(
+            [
+                "--runtime",
+                str(tmp_path / "runtime"),
+                "--secret",
+                str(tmp_path / "secret"),
+                "--package-store",
+                str(tmp_path / "packages"),
+                "--state-directory",
+                str(tmp_path),
+                "--environment-id",
+                "fixture",
+                "--opt-in-jolts-worker",
+                "--allow-collect",
+                "--window-state",
+                str(window),
+                "--no-upstream",
+            ]
+        )
+        == 0
+    )
+    assert ticks == [True] and waits == [5] and heartbeats == ["paused"]
+    lifecycle = json.loads((tmp_path / "jolts-worker.json").read_text())
+    assert lifecycle["deadline"] is None and lifecycle["state"] == "stopped"
+    assert lifecycle["source_request_budget"] == 0
