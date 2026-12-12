@@ -1,5 +1,12 @@
 import type { CollectionContract } from "./collectionRegistry";
-import { useRef, useState, type ComponentType, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import { Tabs, Technical } from "./WorkflowTable";
 import type { Transport } from "./api";
 import type { Navigate, Route } from "./workflowRoute";
@@ -7,6 +14,7 @@ import type { Row } from "./WorkflowTable";
 import { keyOf, sameKey } from "./workflowModel";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { collectionReadScope } from "./collectionReadScope";
+import { PeriodicStrategyControls } from "./TdxPeriodicStrategyControl";
 
 export type FamilyProps = {
   transport: Transport;
@@ -14,6 +22,7 @@ export type FamilyProps = {
   navigate: Navigate;
   generation: number;
   stale?: boolean;
+  strategyControls?: PeriodicStrategyControls;
   execution?: FamilyExecution;
 };
 export type FamilyExecution = {
@@ -111,6 +120,7 @@ function useFamilyRead<T>(
   type Entry = { family: RuntimeFamily; data: T };
   const signature = scope.map((f) => keyOf(f.asset)).join("|");
   const retained = useRef(new Map<string, Entry>());
+  const retainedFailures = useRef(new Set<string>());
   const owner = useRef({
     transport: props.transport,
     generation: props.generation,
@@ -120,6 +130,7 @@ function useFamilyRead<T>(
     owner.current.generation !== props.generation
   ) {
     retained.current.clear();
+    retainedFailures.current.clear();
     owner.current = {
       transport: props.transport,
       generation: props.generation,
@@ -132,7 +143,11 @@ function useFamilyRead<T>(
           scope.some((f) => keyOf(f.asset) === key),
         ),
       );
-      const failures = new Set<string>();
+      const failures = new Set(
+        [...retainedFailures.current].filter((key) =>
+          scope.some((family) => keyOf(family.asset) === key),
+        ),
+      );
       const snapshot = () => ({
         values: [...values.values()],
         failures: [...failures],
@@ -146,9 +161,12 @@ function useFamilyRead<T>(
             const entry = { family, data };
             values.set(key, entry);
             retained.current.set(key, entry);
+            failures.delete(key);
+            retainedFailures.current.delete(key);
           } catch {
             if (signal.aborted) return;
             failures.add(key);
+            retainedFailures.current.add(key);
           }
           publish(snapshot());
         }),
@@ -169,6 +187,8 @@ function useFamilyRead<T>(
       resource.failure ??
       (resource.data?.failures.length ? "family_read_failed" : null),
     stale: resource.stale || !!resource.data?.failures.length,
+    staleFor: (family: RuntimeFamily) =>
+      resource.stale || !!resource.data?.failures.includes(keyOf(family.asset)),
   };
 }
 export function useFamilyRecords(
@@ -177,6 +197,11 @@ export function useFamilyRecords(
   invalid: boolean,
 ) {
   const tab = props.route.fields.get("tab");
+  const strategyControls = useMemo(
+    () => new PeriodicStrategyControls(),
+    [props.transport, props.generation, tab],
+  );
+  useEffect(() => () => strategyControls.dispose(), [strategyControls]);
   const readScope = collectionReadScope(props.route, invalid);
   const selected = invalid
     ? undefined
@@ -230,7 +255,11 @@ export function useFamilyRecords(
                 title: family.title,
                 ...family.periodic(
                   data,
-                  { ...props, stale: periodic.stale },
+                  {
+                    ...props,
+                    stale: periodic.staleFor(family),
+                    strategyControls,
+                  },
                   periodic.refresh,
                 ),
               },

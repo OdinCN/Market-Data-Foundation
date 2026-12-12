@@ -41,7 +41,11 @@ import { formatBeijingTime, beijingToday } from "./beijingTime";
 import { keyOf } from "./workflowModel";
 import { useVisiblePolling } from "./useVisiblePolling";
 import { Fact, Technical, WorkflowTable } from "./WorkflowTable";
-import { StrategySwitch } from "./StrategySwitch";
+import {
+  TdxPeriodicData,
+  TdxPeriodicRunState,
+  TdxPeriodicStrategyControl,
+} from "./TdxPeriodicStrategyControl";
 import { TdxStockWeeklyHelp, TdxStockWeeklyQuery } from "./TdxStockWeekly";
 const title = "沪深北 A 股原生日线";
 const exchanges = ["深市", "沪市", "北交所"];
@@ -770,52 +774,71 @@ function TdxStepTable({
     </>
   );
 }
-function TdxStrategySwitch({
+export async function readStockPeriodicStrategy(
+  transport: FamilyProps["transport"],
+  signal: AbortSignal,
+) {
+  const [strategy, status] = await Promise.all([
+    tdxCall<Strategy>(transport, "/strategy", signal),
+    tdxCall<Status>(transport, "/status", signal).catch(() => null),
+  ]);
+  if (
+    typeof strategy?.enabled !== "boolean" ||
+    typeof strategy.worker_online !== "boolean" ||
+    (strategy.configured_enabled !== undefined &&
+      typeof strategy.configured_enabled !== "boolean")
+  )
+    throw Error("strategy_unverified");
+  return { strategy, status };
+}
+
+export function TdxStockPeriodicControl({
   data,
   props,
   refresh,
+  assetTitle,
+  nextAt,
+  assetCapability,
 }: {
-  data: { strategy: Strategy; status: Status };
+  data: Awaited<ReturnType<typeof readStockPeriodicStrategy>>;
   props: FamilyProps;
   refresh: () => void;
+  assetTitle: string;
+  nextAt?: string;
+  assetCapability?: boolean;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
-  const writing = useRef(false);
-  useEffect(() => setUncertain(false), [data.strategy]);
+  const intent = (observed: typeof data) => ({
+    enabled: observed.strategy.configured_enabled ?? observed.strategy.enabled,
+    writable: observed.status?.collect === true,
+  });
   return (
     <span className="strategy-control">
-      <span className="auto-control-line">
-        <span className="small">自动采集</span>
-        <StrategySwitch
-          asset={title}
-          enabled={data.strategy.enabled}
-          saving={busy}
-          uncertain={uncertain}
-          disabled={
-            busy || uncertain || props.stale === true || !data.status.collect
-          }
-          onToggle={() => {
-            if (writing.current) return;
-            writing.current = true;
-            setBusy(true);
-            void tdxCall(props.transport, "/strategy", undefined, {
-              enabled: !data.strategy.enabled,
-            })
-              .catch(() => setUncertain(true))
-              .finally(() => {
-                writing.current = false;
-                setBusy(false);
-                refresh();
-              });
-          }}
-        />
-      </span>
-      <span>
-        运行情况：{data.strategy.worker_online ? "执行器在线" : "执行器离线"}
-      </span>
-      {uncertain && (
-        <span role="alert">策略回执未核实，请刷新核对当前状态。</span>
+      <TdxPeriodicStrategyControl
+        title={assetTitle}
+        path="/api/r5/tdx/daily/strategy"
+        policy={data}
+        intent={intent(data)}
+        props={props}
+        observe={async (transport, signal) =>
+          intent(await readStockPeriodicStrategy(transport, signal))
+        }
+        refresh={refresh}
+      >
+        {(configured) => (
+          <TdxPeriodicRunState
+            configured={configured}
+            effective={
+              assetCapability === false ? false : data.strategy.enabled
+            }
+            workerOnline={data.strategy.worker_online}
+            calendarState={data.strategy.calendar_state}
+            nextAt={nextAt}
+          />
+        )}
+      </TdxPeriodicStrategyControl>
+      <span className="small">股票日线与 A 股名册共用此开关</span>
+      {assetCapability === false && (
+        <span className="small">当前名册采集能力未启用。</span>
       )}
     </span>
   );
@@ -883,20 +906,9 @@ export const TDX_FAMILY: RuntimeFamily = {
       data.read_errors,
     );
   },
-  async readPeriodic(transport, signal) {
-    const [strategy, status] = await Promise.all([
-      tdxCall<Strategy>(transport, "/strategy", signal),
-      tdxCall<Status>(transport, "/status", signal),
-    ]);
-    if (
-      typeof strategy.enabled !== "boolean" ||
-      typeof strategy.worker_online !== "boolean"
-    )
-      throw Error("strategy_unverified");
-    return { strategy, status };
-  },
+  readPeriodic: readStockPeriodicStrategy,
   periodic(value, props, refresh) {
-    const data = value as { strategy: Strategy; status: Status };
+    const data = value as Awaited<ReturnType<typeof readStockPeriodicStrategy>>;
     return {
       title: `${title} · 盘后自动采集`,
       row: {
@@ -904,13 +916,17 @@ export const TDX_FAMILY: RuntimeFamily = {
         search: `${title} 盘后自动采集`,
         cells: [
           <span className="strategy-target">{title}</span>,
-          <TdxStrategySwitch data={data} props={props} refresh={refresh} />,
-          <span>
-            {data.strategy.latest_data_period ?? "待核实"}
-            <br />
-            下次计划：
-            {formatBeijingTime(data.strategy.next_scheduled_at, "未核实")}
-          </span>,
+          <TdxStockPeriodicControl
+            data={data}
+            props={props}
+            refresh={refresh}
+            assetTitle={title}
+            nextAt={data.strategy.next_scheduled_at}
+          />,
+          <TdxPeriodicData
+            period={data.strategy.latest_data_period}
+            lastSuccess={data.strategy.last_successful_collection_at}
+          />,
         ],
       },
       refresh,
@@ -918,6 +934,14 @@ export const TDX_FAMILY: RuntimeFamily = {
         <section aria-label="TDX 周期任务详情">
           <TdxStrategyBlock strategy={data.strategy} />
           <dl>
+            <Fact name="自动采集意图">
+              {(data.strategy.configured_enabled ?? data.strategy.enabled)
+                ? "已开启"
+                : "已暂停"}
+            </Fact>
+            <Fact name="策略是否生效">
+              {data.strategy.enabled ? "已生效" : "未生效"}
+            </Fact>
             <Fact name="最近成功采集">
               {formatBeijingTime(
                 data.strategy.last_successful_collection_at,
@@ -926,7 +950,7 @@ export const TDX_FAMILY: RuntimeFamily = {
             </Fact>
           </dl>
           <p>
-            策略{data.strategy.enabled ? "已启用" : "已暂停"}；执行器
+            执行器
             {data.strategy.worker_online ? "在线" : "离线"}。交易日北京时间
             15:35
             复用本交易日已完成的晨间周期名册采集一次日线；同号续跑固定原名册作业及快照，手动刷新不替换绑定。当日目录尚未采集时先补目录。采集范围从交易日往前
