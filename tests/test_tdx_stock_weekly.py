@@ -2,7 +2,7 @@
 
 import socket
 from contextlib import contextmanager, nullcontext
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import psycopg
@@ -55,10 +55,18 @@ class WeeklyReader:
         return {"rows": [], "provider_requests": 0}
 
 
-def client_for(read_session=None, runtime=None):
+def client_for(read_session=None, runtime=None, *, materialized_read=None):
     app = FastAPI()
-    app.include_router(tdx_router(runtime, stock_weekly_read_session=read_session))
-    app.include_router(stock_weekly_router(read_session=read_session))
+    app.include_router(
+        tdx_router(
+            runtime,
+            stock_weekly_read_session=read_session,
+            stock_weekly_materialized=materialized_read,
+        )
+    )
+    app.include_router(
+        stock_weekly_router(read_session=read_session, daily_runtime=runtime)
+    )
     return TestClient(app)
 
 
@@ -86,6 +94,386 @@ def checked_json(response, status=200):
     result = response.json()
     assert result["provider_requests"] == 0
     return result
+
+
+STOCK_WEEK = date(2026, 11, 16)
+STOCK_WEEK_END = date(2026, 11, 20)
+STOCK_AS_OF = "2026-11-21T10:00:00+08:00"
+STOCK_SCOPE = {
+    "period": "1w",
+    "market": "1",
+    "instrument": "605255",
+    "day": "2026-11-19",
+    "as_of": STOCK_AS_OF,
+}
+STOCK_BARS = (
+    (16, 73820, 73820, 73820, 73820, 0, 0),
+    (17, 73820, 73820, 73820, 73820, 0, 0),
+    (18, 73820, 73820, 73820, 73820, 0, 0),
+    (19, 66440, 69980, 66440, 66440, 11950, 79793368000),
+    (20, 59800, 59800, 59800, 59800, 1412, 8443760000),
+)
+
+
+class DailyInputStore:
+    def __init__(self):
+        self.calls = []
+        self.rows = [
+            dict(
+                zip(
+                    ("trading_day", "open", "high", "low", "close", "volume", "amount"),
+                    (date(2026, 11, row[0]), *row[1:]),
+                    strict=True,
+                )
+            )
+            for row in STOCK_BARS
+        ]
+        self.suspensions = []
+
+    def weekly_daily_inputs(self, **scope):
+        self.calls.append(scope)
+        return dict(
+            rows=self.rows,
+            calendar={
+                STOCK_WEEK + timedelta(days=index): index < 5 for index in range(7)
+            },
+            suspensions=self.suspensions,
+        )
+
+    def weekly_daily_instruments(self, **scope):
+        self.calls.append(scope)
+        return dict(
+            rows=[
+                dict(
+                    market=1,
+                    instrument="605255",
+                    name="测试身份",
+                    start=STOCK_WEEK,
+                    end=STOCK_WEEK_END,
+                )
+            ],
+            total=1,
+        )
+
+
+def local_runtime(store):
+    return SimpleNamespace(store=store, options=SimpleNamespace(allow_read=True))
+
+
+def test_default_stock_week_uses_only_traded_days_in_605255_regression():
+    store = DailyInputStore()
+    native = WeeklyReader()
+    with client_for(native.session, local_runtime(store)) as client:
+        document = checked_json(client.get(DAILY, params=STOCK_SCOPE))
+    assert not native.calls
+    assert store.calls == [
+        dict(
+            market=1,
+            instrument="605255",
+            start=STOCK_WEEK,
+            end=date(2026, 11, 22),
+            as_of=datetime.fromisoformat(STOCK_AS_OF),
+        )
+    ]
+    result = document["rows"][0]
+    assert document["source"] == result["source"] == "derived_daily"
+    assert result["prices"] == dict(
+        open="66.44", high="69.98", low="59.8", close="59.8"
+    )
+    assert result["trading_day"] == result["source_trading_day"] == "2026-11-20"
+    assert result["volume_lots"] == 13362 and result["amount_yuan"] == "88237128"
+    assert result["is_complete"] is True and result["version"] is None
+    assert result["daily_reconciliation"]["no_trade_sessions"] == [
+        "2026-11-16",
+        "2026-11-17",
+        "2026-11-18",
+    ]
+
+
+def test_visible_suspension_is_distinct_from_missing_and_pending_days():
+    store = DailyInputStore()
+    store.rows = [store.rows[3]]
+    store.suspensions = [
+        dict(
+            start="2026-11-16",
+            end="2026-11-17",
+            available_at="2026-11-16T18:00:00+08:00",
+        ),
+        dict(
+            start="2026-11-18",
+            end="2026-11-18",
+            available_at="2026-11-21T18:00:00+08:00",
+        ),
+    ]
+    with client_for(runtime=local_runtime(store)) as client:
+        result = checked_json(
+            client.get(
+                DAILY, params=dict(STOCK_SCOPE, as_of="2026-11-19T18:00:00+08:00")
+            )
+        )
+    row = result["rows"][0]
+    assert row["is_complete"] is False
+    reconciliation = row["daily_reconciliation"]
+    assert reconciliation["no_trade_sessions"] == ["2026-11-16", "2026-11-17"]
+    assert reconciliation["missing_sessions"] == ["2026-11-18"]
+    assert reconciliation["pending_sessions"] == ["2026-11-20"]
+    assert result["missing"]["rows"][0]["classification"] == "daily_inputs_incomplete"
+
+
+def test_ipo_clips_expected_sessions_only_after_lifecycle_publication():
+    publication = datetime.fromisoformat("2026-11-24T20:00:00+08:00")
+
+    class IpoStore(DailyInputStore):
+        def weekly_daily_inputs(self, **scope):
+            data = super().weekly_daily_inputs(**scope)
+            data["rows"] = data["rows"][3:]
+            data["lifecycle"] = (
+                dict(listing_date="2026-11-19", valid_through="2026-11-24")
+                if scope["as_of"] >= publication
+                else None
+            )
+            return data
+
+    with client_for(runtime=local_runtime(IpoStore())) as client:
+        old = checked_json(client.get(DAILY, params=STOCK_SCOPE))
+        new = checked_json(
+            client.get(DAILY, params=dict(STOCK_SCOPE, as_of=publication.isoformat()))
+        )
+        replayed = checked_json(client.get(DAILY, params=STOCK_SCOPE))
+    assert old == replayed
+    assert old["rows"][0]["is_final"] is False
+    assert old["missing"]["rows"][0]["missing_sessions"] == [
+        "2026-11-16",
+        "2026-11-17",
+        "2026-11-18",
+    ]
+    ipo = new["rows"][0]
+    assert ipo["is_final"] is True
+    assert ipo["expected_sessions"] == ["2026-11-19", "2026-11-20"]
+    assert ipo["daily_reconciliation"]["excluded_lifecycle_sessions"] == [
+        "2026-11-16",
+        "2026-11-17",
+        "2026-11-18",
+    ]
+    assert new["missing"]["total"] == 0
+
+
+def test_visible_last_day_bar_is_kept_before_the_1505_close():
+    with client_for(runtime=local_runtime(DailyInputStore())) as client:
+        before, at_close = [
+            checked_json(
+                client.get(
+                    DAILY,
+                    params=dict(STOCK_SCOPE, as_of="2026-11-20T" + boundary + "+08:00"),
+                )
+            )["rows"][0]
+            for boundary in ("15:04:59", "15:05:00")
+        ]
+    assert (
+        before["source_trading_day"] == at_close["source_trading_day"] == "2026-11-20"
+    )
+    assert before["close"] == at_close["close"] == 59800
+    assert before["is_final"] is False and at_close["is_final"] is True
+
+
+def test_pending_no_trade_placeholder_stays_out_of_weekly_high():
+    store = DailyInputStore()
+    store.rows[-1] = dict(
+        trading_day=STOCK_WEEK_END,
+        open=73820,
+        high=73820,
+        low=73820,
+        close=73820,
+        volume=0,
+        amount=0,
+    )
+    with client_for(runtime=local_runtime(store)) as client:
+        row = checked_json(
+            client.get(
+                DAILY, params=dict(STOCK_SCOPE, as_of="2026-11-20T15:04:59+08:00")
+            )
+        )["rows"][0]
+    assert row["high"] == 69980 and row["close"] == 66440
+    assert row["source_trading_day"] == "2026-11-19"
+    assert row["coverage_state"] == "WEEK_NOT_CLOSED"
+    assert "2026-11-20" in row["daily_reconciliation"]["no_trade_sessions"]
+
+
+def test_latest_without_daily_rows_asks_for_one_native_row_at_the_cutoff():
+    store = DailyInputStore()
+    store.rows = []
+    requested = []
+
+    class Retained:
+        def query(self, **scope):
+            requested.append(scope)
+            return dict(
+                rows=[
+                    dict(
+                        week_start=STOCK_WEEK,
+                        version=VERSION,
+                        storage="persisted",
+                        is_final=True,
+                    )
+                ]
+            )
+
+    with client_for(lambda: nullcontext(Retained()), local_runtime(store)) as client:
+        result = checked_json(
+            client.get(
+                DAILY,
+                params=dict(
+                    period="1w",
+                    market=1,
+                    instrument="605255",
+                    latest="true",
+                    as_of=STOCK_AS_OF,
+                ),
+            )
+        )
+    assert requested == [
+        dict(
+            market=1,
+            instrument="605255",
+            as_of=datetime.fromisoformat(STOCK_AS_OF),
+            local_only="true",
+            order="desc",
+            limit=1,
+        )
+    ]
+    assert result["rows"][0]["source"] == "native_weekly_retained"
+    assert result["rows"][0]["version"] == VERSION
+
+
+def test_daily_picker_is_opt_in_and_legacy_native_queries_are_preserved():
+    store = DailyInputStore()
+    native = WeeklyReader()
+    pin = dict(as_of=STOCK_AS_OF, version=VERSION)
+    with client_for(native.session, local_runtime(store)) as client:
+        daily_picker = checked_json(
+            client.get(
+                WEEKLY + "/instruments", params=dict(source="daily", search="sh605255")
+            )
+        )
+        checked_json(
+            client.get(WEEKLY + "/instruments", params=dict(pin, source="daily"))
+        )
+        checked_json(
+            client.get(DAILY, params=dict(STOCK_SCOPE, weekly_source="native"))
+        )
+        checked_json(
+            client.get(DAILY, params=dict(STOCK_SCOPE, **{"version": VERSION}))
+        )
+        checked_json(client.get(WEEKLY + "/query", params=STOCK_SCOPE))
+    assert daily_picker["source"] == "daily" and daily_picker["version"] is None
+    assert daily_picker["rows"][0]["end"] == "2026-11-20"
+    assert len(store.calls) == 1 and store.calls[0]["search"] == "sh605255"
+    assert [method for method, _ in native.calls] == [
+        "instruments",
+        "query",
+        "query",
+        "query",
+    ]
+    assert native.calls[0][1]["version"] == native.calls[2][1]["version"] == VERSION
+
+
+def test_daily_gap_only_falls_back_to_retained_visible_native_week():
+    store = DailyInputStore()
+    store.rows = store.rows[:-1]
+    roster_pin = []
+
+    class Retained:
+        def query(self, **scope):
+            roster_pin.append(scope["as_of"])
+            return dict(
+                rows=[
+                    dict(
+                        week_start=STOCK_WEEK,
+                        trading_day=STOCK_WEEK_END,
+                        is_final=True,
+                        version=VERSION,
+                        storage="persisted",
+                        open=66440,
+                    )
+                ]
+                if scope["as_of"].date() > STOCK_WEEK_END
+                else [],
+                next_offset=None,
+            )
+
+    with client_for(lambda: nullcontext(Retained()), local_runtime(store)) as client:
+        original = checked_json(client.get(DAILY, params=STOCK_SCOPE))
+        historical = checked_json(
+            client.get(
+                DAILY, params=dict(STOCK_SCOPE, as_of="2026-11-20T18:00:00+08:00")
+            )
+        )
+    assert roster_pin == [
+        datetime.fromisoformat(value)
+        for value in (STOCK_AS_OF, "2026-11-20T18:00:00+08:00")
+    ]
+    row = original["rows"][0]
+    assert row["source"] == "native_weekly_retained"
+    assert row["version"] == VERSION and row["storage"] == "persisted"
+    assert historical["rows"][0]["source"] == "derived_daily"
+    assert historical["missing"]["total"] == 1
+
+
+def test_cross_section_uses_projection_and_reports_an_unbuilt_week():
+    native = WeeklyReader()
+    observed = []
+
+    def projection(week, cutoff, **page):
+        observed.append((week, cutoff, page))
+        if week != STOCK_WEEK:
+            return None
+        return dict(
+            rows=[
+                dict(
+                    market=1,
+                    instrument="605255",
+                    state="COMPLETE_DAILY_EVIDENCE",
+                    is_complete=True,
+                    week_end="2026-11-20",
+                    open=66440,
+                    high=69980,
+                    low=59800,
+                    close=59800,
+                    volume=13362,
+                    amount=88237128000,
+                )
+            ],
+            total=1,
+            scope={},
+            version="weekly-projection",
+            next_offset=None,
+            source_cutoff=cutoff,
+            published_at=cutoff,
+        )
+
+    with client_for(native.session, materialized_read=projection) as client:
+        query = {
+            "period": "1w",
+            "day": "2026-11-19",
+            "market": "1",
+            "as_of": STOCK_AS_OF,
+        }
+        ready = checked_json(client.get(DAILY, params=query))
+        absent = checked_json(client.get(DAILY, params=dict(query, day="2026-11-12")))
+    assert ready["rows"][0]["source"] == "derived_weekly_projection"
+    assert (
+        ready["version"] is None and ready["projection_version"] == "weekly-projection"
+    )
+    assert ready["missing"]["assessed"] is False
+    assert (
+        absent["rows"] == [] and absent["coverage"]["state"] == "PROJECTION_UNAVAILABLE"
+    )
+    assert not native.calls
+    assert observed[0] == (
+        STOCK_WEEK,
+        datetime.fromisoformat(STOCK_AS_OF),
+        dict(market=1, offset=0, limit=100),
+    )
 
 
 def test_legacy_daily_defaults_and_explicit_daily_keep_the_existing_query_path():

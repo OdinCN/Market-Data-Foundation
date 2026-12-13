@@ -401,7 +401,7 @@ function isSourceQuery(url: URL) {
   );
 }
 
-it("uses the current ETF identity without picker pins only after explicit opt-in and distinguishes temporary rows", async () => {
+it("uses daily-derived weeks without a raw picker version and distinguishes opt-in temporary rows", async () => {
   fixedRecentWeek();
   const urls: URL[] = [];
   setup(
@@ -443,7 +443,24 @@ it("uses the current ETF identity without picker pins only after explicit opt-in
               },
             ],
           })
-        : undefined,
+        : url.pathname.endsWith("/query")
+          ? Response.json({
+              ...weeklyResult(),
+              version: null,
+              provider_requests: 0,
+              local_only: true,
+              rows: [
+                {
+                  ...row,
+                  source_mode: "derived_daily",
+                  storage: "derived",
+                  week_start: "2026-05-11",
+                  week_end: "2026-05-15",
+                  version: null,
+                },
+              ],
+            })
+          : undefined,
     ),
   );
   change("周期", "1w");
@@ -456,8 +473,9 @@ it("uses the current ETF identity without picker pins only after explicit opt-in
   await screen.findByRole("table", { name: "ETF K线结果" });
   const local = urls.filter((url) => url.pathname.endsWith("/query"))[0];
   expect(local.searchParams.get("local_only")).toBe("true");
-  expect(local.searchParams.get("version")).toBe("synthetic-week-a");
+  expect(local.searchParams.has("version")).toBe(false);
   expect(local.searchParams.get("catalog_version")).toBe(pub.catalog_version);
+  expect(screen.getByText("日 K 合成")).toBeTruthy();
   await waitFor(() => expect(sourceOptIn().disabled).toBe(false));
   fireEvent.click(sourceOptIn());
   expect(urls.filter(isSourceQuery)).toHaveLength(0);
@@ -481,7 +499,7 @@ it("uses the current ETF identity without picker pins only after explicit opt-in
   const table = within(
     await screen.findByRole("table", { name: "ETF K线结果" }),
   );
-  expect(table.getByText("本地留存")).toBeTruthy();
+  expect(table.getByText("原生周 K")).toBeTruthy();
   expect(table.getByText("临时回源")).toBeTruthy();
   expect(table.getByText("临时，未发布")).toBeTruthy();
   expect(table.getByText("synthetic-retained-week")).toBeTruthy();

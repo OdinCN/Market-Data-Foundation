@@ -37,7 +37,7 @@ COMMON = {
     "limit",
     "local_only",
 }
-QUERY = COMMON | {"start", "end", "order"}
+QUERY = COMMON | {"start", "end", "order", "weekly_source"}
 INSTRUMENTS = COMMON | {"search", "selection"}
 HELP = dict(
     title=TITLE,
@@ -48,6 +48,7 @@ HELP = dict(
     },
     parameters=dict(
         period="1d/day（默认）或 1w/week。",
+        weekly_source="单标默认 auto，从可见日线合成；native 读取原生留存。",
         category="all（默认）、industry、concept、style 或 region。",
         sector_id="沪市板块身份，如 tdx:board:sh:880302；省略查询横截面。",
         start_end="起止日期同时提供；单日用于横截面。均省略时取最新留存日或所属周。",
@@ -63,7 +64,7 @@ HELP = dict(
     notes=[
         "行业、概念、风格和地区的原生行情独立于统计指数。",
         "关系支持的原生量纲为千分之一点、手和千分之一元；无证据的数值保持原生。",
-        "周线直接读取原生发布，同周任意日期查询同一周，保留未收周和接收时间。",
+        "同周任意日期查询同一周。派生行标记日线来源，原生留存保留原接收时间。",
         "名录、行情版本和行数来自本地留存；不推断全市场覆盖。",
         "无同版名录归属的普通行保留行情身份；名称留空，身份标记为 retained_identity。",
     ],

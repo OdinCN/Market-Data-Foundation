@@ -80,7 +80,7 @@ async function chooseIndex() {
   change("官方指数", officialId);
 }
 
-it("queries the chosen official index at a Beijing cutoff and preserves native weekly evidence and all page pins", async () => {
+it("queries the chosen official index at a Beijing cutoff and preserves weekly source and page pins", async () => {
   const urls: URL[] = [];
   setup(async (input, init) => {
     expect(init?.method ?? "GET").toBe("GET");
@@ -108,6 +108,7 @@ it("queries the chosen official index at a Beijing cutoff and preserves native w
             week_end: offset ? "2026-11-27" : "2026-12-04",
             source_date: offset ? "2026-11-27" : "2026-12-02",
             is_complete: offset !== 0,
+            source_mode: offset ? "native_retained" : "derived_daily",
           },
         ],
       },
@@ -134,6 +135,7 @@ it("queries the chosen official index at a Beijing cutoff and preserves native w
   expect(within(table).getByText("2026-12-04")).toBeTruthy();
   expect(within(table).getByText("2026-12-02")).toBeTruthy();
   expect(within(table).getByText("未完成")).toBeTruthy();
+  expect(within(table).getByText("日 K 合成")).toBeTruthy();
   expect(screen.getByText(/本地覆盖部分可用.*交易时段尚未结束/)).toBeTruthy();
   expect(screen.getByText("覆盖证据批次").nextElementSibling?.textContent).toBe(
     "未提供",
@@ -160,6 +162,7 @@ it("queries the chosen official index at a Beijing cutoff and preserves native w
   expect(Object.fromEntries(urls[1].searchParams)).toEqual(fields);
   fireEvent.click(screen.getByRole("button", { name: "下一页" }));
   await within(table).findByText("已完成");
+  expect(within(table).getByText("原生周 K")).toBeTruthy();
   expect(Object.fromEntries(urls[2].searchParams)).toEqual({
     ...fields,
     offset: "50",
