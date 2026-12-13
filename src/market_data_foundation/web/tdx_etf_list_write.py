@@ -75,6 +75,9 @@ class EtfListWriter:
         calendar,
         capability_enabled,
         enabled=False,
+        retained_contract=None,
+        journal=None,
+        periodic_enabled=True,
         clock=lambda: datetime.now(UTC),
     ):
         require(enabled is True, "tdx_etf_list_write_opt_in_required")
@@ -100,6 +103,9 @@ class EtfListWriter:
         self.namespace, self.ledger_scope = namespace, ledger_scope
         self.source, self.calendar = source, calendar
         self.capability_enabled, self.clock = capability_enabled, clock
+        self.retained_contract = retained_contract
+        require(type(periodic_enabled) is bool, "tdx_live_periodic_opt_in")
+        self.journal, self.periodic_enabled = journal, periodic_enabled
         self.worker = None
         self.periodic_error = None
         self.worker_error = None
@@ -118,25 +124,39 @@ class EtfListWriter:
         return self.directory / (canonical_id(identity) + ".json")
 
     def _read(self, identity):
-        try:
-            job = json.loads(self.path(identity).read_bytes())
-        except FileNotFoundError:
-            raise WorkbenchReadUnavailable("job_not_found", 404) from None
+        if self.journal is not None:
+            job = self.journal.read(identity)
+        else:
+            try:
+                job = json.loads(self.path(identity).read_bytes())
+            except FileNotFoundError:
+                raise WorkbenchReadUnavailable("job_not_found", 404) from None
         require(
             job["kind"] == KIND and job["request_id"] == identity,
             "tdx_live_archive_invalid",
         )
         return job
 
+    def _save(self, job):
+        if self.journal is None:
+            atomic(self.path(job["request_id"]), job)
+        else:
+            self.journal.save(job)
+
     def read(self, kind, identity):
         return present_job(self._read(str(UUID(identity))))
 
     def jobs(self, kind):
         jobs, errors = [], []
-        for path in self.directory.glob("*.json"):
-            if re.fullmatch(r"[0-9a-f-]{36}", path.stem):
+        identities = (
+            self.journal.identities()
+            if self.journal is not None
+            else [path.stem for path in self.directory.glob("*.json")]
+        )
+        for identity in identities:
+            if re.fullmatch(r"[0-9a-f-]{36}", identity):
                 try:
-                    job = self._read(path.stem)
+                    job = self._read(identity)
                     instant(datetime.fromisoformat(job["created_at"]))
                     jobs.append(present_job(job))
                 except (
@@ -148,7 +168,7 @@ class EtfListWriter:
                 ):
                     errors.append(
                         dict(
-                            request_id=path.stem,
+                            request_id=identity,
                             classification="tdx_live_archive_invalid",
                         )
                     )
@@ -238,7 +258,7 @@ class EtfListWriter:
             provider_requests=0,
             adopted_scope=scope,
         )
-        atomic(self.path(identity), job)
+        self._save(job)
         return job
 
     def submit(self, identity):
@@ -247,10 +267,14 @@ class EtfListWriter:
             return present_job(self._submit(identity))
 
     def _policy(self):
-        try:
-            policy = json.loads((self.directory / "strategy.json").read_bytes())
-        except FileNotFoundError:
-            return dict(enabled=False, audit=[])
+        if self.journal is not None:
+            policy = self.journal.policy()
+            policy.setdefault("audit", [])
+        else:
+            try:
+                policy = json.loads((self.directory / "strategy.json").read_bytes())
+            except FileNotFoundError:
+                return dict(enabled=False, audit=[])
         require(
             isinstance(policy, dict)
             and type(policy.get("enabled")) is bool
@@ -273,7 +297,10 @@ class EtfListWriter:
                     at=self.clock().isoformat(),
                 )
             )
-            atomic(self.directory / "strategy.json", policy)
+            if self.journal is None:
+                atomic(self.directory / "strategy.json", policy)
+            else:
+                self.journal.save_policy(policy)
         return self.strategy(KIND)
 
     def strategy(self, kind):
@@ -290,7 +317,7 @@ class EtfListWriter:
             id=STRATEGY,
             exists=True,
             configured_enabled=configured,
-            enabled=configured and capability,
+            enabled=configured and capability and self.periodic_enabled,
             capability_enabled=capability,
             write_eligible=capability or configured,
             worker_online=online,
@@ -305,6 +332,8 @@ class EtfListWriter:
 
     def tick(self, now=None, *, clock_controlled=False):
         require(now is None or clock_controlled, "tdx_live_clock_opt_in")
+        if not self.periodic_enabled:
+            return None
         at = self.clock() if now is None else now
         instant(at)
         day = at.astimezone(SHANGHAI).date()
@@ -331,7 +360,7 @@ class EtfListWriter:
         mode = job.get("acquisition_mode", "live")
         job.setdefault("started_at", self.clock().isoformat())
         job["state"] = "RUNNING"
-        atomic(self.path(identity), job)
+        self._save(job)
         publishing = previous_state != "QUEUED" and stage.exists()
         requests = None
         try:
@@ -410,8 +439,15 @@ class EtfListWriter:
                             publisher = None
                 else:
                     publishing = True
+                    require(self._enabled(), "tdx_live_capability_not_enabled")
                     version = publish(
-                        ledger, clock, value, provenance, identity, requests
+                        ledger,
+                        clock,
+                        value,
+                        provenance,
+                        identity,
+                        requests,
+                        retained_contract=self.retained_contract,
                     )
                     publisher = identity
                 job.update(
@@ -443,6 +479,9 @@ class EtfListWriter:
                 and error.args
                 and error.args[0]
                 in {
+                    "tdx_live_capability_not_enabled",
+                    "tdx_etf_list_operation_busy",
+                    "tdx_etf_list_retained_contract_mismatch",
                     "tdx_live_interrupted_before_stage",
                     "tdx_live_provider_requests",
                     "tdx_live_receipt_time",
@@ -470,7 +509,7 @@ class EtfListWriter:
         job["finished_at"] = (
             None if job["state"] == "UNKNOWN" else self.clock().isoformat()
         )
-        atomic(self.path(identity), job)
+        self._save(job)
         return job
 
     def run_next(self, *, recover_unknown=False):
