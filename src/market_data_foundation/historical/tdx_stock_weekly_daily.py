@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 
 from market_data_foundation.canonical.model import instant, require
 from market_data_foundation.historical.tdx_p0_roster import lifecycle
+from market_data_foundation.historical.tdx_stock_exchange_status import (
+    FORMAT as EXCHANGE_STATUS_FORMAT,
+)
 from market_data_foundation.historical.tdx_weekly_aggregate import (
     PRICE_FIELDS,
     aggregate_week,
@@ -317,8 +320,16 @@ class DailyStockWeekly:
             end=window_end,
             as_of=cutoff,
         )
-        if latest and not data["rows"]:
-            return self._latest_native(market, instrument, cutoff)
+        latest_without_bars = latest and not data["rows"]
+        if latest_without_bars:
+            starts = [
+                _day(event["start"])
+                for event in data["suspensions"]
+                if event.get("format") == EXCHANGE_STATUS_FORMAT
+            ]
+            if not starts:
+                return self._latest_native(market, instrument, cutoff)
+            window_start = max(window_start, _monday(min(starts)))
         daily = defaultdict(list)
         for row in data["rows"]:
             daily[_monday(_day(row["trading_day"]))].append(row)
@@ -326,13 +337,20 @@ class DailyStockWeekly:
         rows, missing, fallbacks = {}, {}, set()
         week = min(daily, default=window_start) if start is None else window_start
         while week <= latest_week:
+            # Match the projection: a later listing's bars must not alter
+            # an earlier week's lifecycle when the query range is extended.
+            evidence = data.get("lifecycle")
+            if (exchange := data.get("exchange")) is not None:
+                evidence = exchange.lifecycle(
+                    (market, instrument), evidence, daily[week]
+                )
             expected, week_end, details = _derive_week(
                 week,
                 daily[week],
                 data["calendar"],
                 data["suspensions"],
                 cutoff,
-                data.get("lifecycle"),
+                evidence,
             )
             unresolved = (
                 details["missing_sessions"] or details["unknown_calendar_sessions"]
@@ -359,6 +377,10 @@ class DailyStockWeekly:
                         else "daily_inputs_incomplete",
                     )
             week += WEEK
+        if latest_without_bars:
+            native, _, _, status = self._latest_native(market, instrument, cutoff)
+            used = {week: row for week, row in native.items() if week not in rows}
+            return rows | used, missing, used, status
         if fallbacks and self.native_session is not None:
             try:
                 native = self._native_rows(fallbacks, market, instrument, cutoff)

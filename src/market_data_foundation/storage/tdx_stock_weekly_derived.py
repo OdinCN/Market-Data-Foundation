@@ -10,6 +10,9 @@ from psycopg.types.json import Jsonb
 
 from market_data_foundation.canonical.model import digest, require
 from market_data_foundation.historical.tdx_p0_roster import a_share
+from market_data_foundation.historical.tdx_stock_exchange_status import (
+    load_exchange_status,
+)
 from market_data_foundation.historical.tdx_stock_weekly_daily import (
     SESSION_END,
     confirmed_no_trade,
@@ -108,7 +111,9 @@ def _version(parts):
     return digest(payload.encode())
 
 
-def _stock_rows(snapshot, rows, *, week_start, sessions, pending, cutoff):
+def _stock_rows(
+    snapshot, rows, *, week_start, sessions, pending, cutoff, exchange=None
+):
     by_symbol = defaultdict(list)
     for row in rows:
         by_symbol[row["market"], row["instrument"]].append(row)
@@ -120,11 +125,15 @@ def _stock_rows(snapshot, rows, *, week_start, sessions, pending, cutoff):
         if not a_share(*key):
             continue
         evidence = member.get("evidence")
+        daily = by_symbol[key]
+        events = suspensions[key]
+        if exchange is not None:
+            evidence = exchange.lifecycle(key, evidence, daily)
+            events.extend(exchange.suspensions(key, sessions[0], sessions[-1]))
         expected = stock_expected_sessions(sessions, evidence)
         if not expected:
             continue
-        daily = by_symbol[key]
-        no_trade = confirmed_no_trade(expected, daily, suspensions[key], cutoff=cutoff)
+        no_trade = confirmed_no_trade(expected, daily, events, cutoff=cutoff)
         evaluated = aggregate_week(
             daily,
             expected,
@@ -261,8 +270,16 @@ class StockWeeklyProjector:
             provider_requests=0,
         )
 
-    def refresh(self, week_start, *, source_cutoff=None, snapshot_id=None):
-        """Build one complete cross-section before publishing it atomically."""
+    def refresh(
+        self,
+        week_start,
+        *,
+        source_cutoff=None,
+        snapshot_id=None,
+        rebuild_for_status=False,
+    ):
+        """Allow explicit rebuilds of weeks affected by a status correction."""
+        require(type(rebuild_for_status) is bool, "tdx_stock_status_rebuild")
         with self.store.connector() as conn:
             with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -301,7 +318,13 @@ class StockWeeklyProjector:
                 cached = self._generation(
                     cur, week_start=week_start, cutoff=cutoff, scope=scope
                 )
-                if cached is not None:
+                if rebuild_for_status:
+                    status = load_exchange_status(cutoff)
+                    require(
+                        status is not None and status.published_at <= cutoff,
+                        "tdx_stock_status_unpublished",
+                    )
+                if cached is not None and not rebuild_for_status:
                     name, cutoff = cached["version"], cached["source_cutoff"]
                 else:
                     name = self._publish(
@@ -325,6 +348,7 @@ class StockWeeklyProjector:
     def _publish(
         self, conn, cur, week_start, cutoff, scope, snapshot, sessions, pending
     ):
+        exchange = load_exchange_status(cutoff)
         name = _version([FAMILY, week_start.isoformat(), scope, cutoff.isoformat()])
         inserted = cur.execute(
             """INSERT INTO mdf_tdx_daily.stock_derived_weekly_generation
@@ -335,7 +359,12 @@ class StockWeeklyProjector:
         ).fetchone()
         if inserted is None:
             return name
-        bounded = "trading_day BETWEEN %(start)s AND %(end)s AND " + member_scope()
+        bounded = "trading_day BETWEEN %(start)s AND %(end)s AND " + (
+            "EXISTS (SELECT 1 FROM members m WHERE (m.market,m.instrument)="
+            "(b.market,b.instrument))"
+            if exchange is not None and exchange.has_delistings
+            else member_scope()
+        )
         inputs = cur.execute(
             visible_versions(bounded, materialize_members=True)
             + " SELECT * FROM versions",
@@ -353,6 +382,7 @@ class StockWeeklyProjector:
             sessions=sessions,
             pending=pending,
             cutoff=cutoff,
+            exchange=exchange,
         )
         with cur.copy("""COPY mdf_tdx_daily.stock_derived_weekly_bar
                      (version,market,instrument,result) FROM STDIN""") as copy:

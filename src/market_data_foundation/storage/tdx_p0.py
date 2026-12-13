@@ -790,8 +790,56 @@ class PgStore:
             )
             return set(rows.fetchall())
 
+    @staticmethod
+    def _retained_suspensions(cur, params):
+        statuses = cur.execute(
+            """SELECT event AS evidence FROM mdf_tdx_daily.p0_universes u
+            CROSS JOIN LATERAL jsonb_array_elements(CASE
+              WHEN jsonb_typeof(u.details->'suspensions')='array'
+              THEN u.details->'suspensions' ELSE '[]'::jsonb END) AS event
+            WHERE u.available_at <= %(cutoff)s
+              AND event->>'market' = %(market)s::text
+              AND event->>'instrument' = %(instrument)s
+              AND event->>'start' <= %(end)s::text
+              AND event->>'end' >= %(start)s::text""",
+            params,
+        ).fetchall()
+        return [row["evidence"] for row in statuses]
+
+    def daily_history_coverage(self, *, market, instrument, start, end, as_of):
+        """Read published stock dates without a census filter."""
+        params = dict(
+            market=market,
+            instrument=instrument,
+            start=start,
+            end=end,
+            cutoff=as_of,
+            snapshot=None,
+        )
+        scope = (
+            "market=%(market)s AND instrument=%(instrument)s "
+            "AND trading_day BETWEEN %(start)s AND %(end)s"
+        )
+        with (
+            self.connector() as conn,
+            conn.transaction(),
+            conn.cursor(row_factory=dict_row) as cur,
+        ):
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            days = cur.execute(
+                visible_versions(scope) + " SELECT trading_day FROM versions", params
+            ).fetchall()
+            return {row["trading_day"] for row in days}, self._retained_suspensions(
+                cur, params
+            )
+
     def weekly_daily_inputs(self, *, market, instrument, start, end, as_of):
         """Read visible day bars and retained no-trade evidence for one identity."""
+        from market_data_foundation.historical.tdx_stock_exchange_status import (
+            load_exchange_status,
+        )
+
+        exchange = load_exchange_status(as_of)
         params = dict(
             market=market,
             instrument=instrument,
@@ -815,18 +863,7 @@ class PgStore:
                 + " SELECT * FROM versions ORDER BY trading_day",
                 params,
             ).fetchall()
-            statuses = cur.execute(
-                """SELECT event AS evidence FROM mdf_tdx_daily.p0_universes u
-                CROSS JOIN LATERAL jsonb_array_elements(CASE
-                  WHEN jsonb_typeof(u.details->'suspensions')='array'
-                  THEN u.details->'suspensions' ELSE '[]'::jsonb END) AS event
-                WHERE u.available_at <= %(cutoff)s
-                  AND event->>'market' = %(market)s::text
-                  AND event->>'instrument' = %(instrument)s
-                  AND event->>'start' <= %(end)s::text
-                  AND event->>'end' >= %(start)s::text""",
-                params,
-            ).fetchall()
+            suspensions = self._retained_suspensions(cur, params)
             lifecycle = cur.execute(
                 """SELECT m.evidence FROM mdf_tdx_daily.p0_members m
                 JOIN mdf_tdx_daily.p0_universes u USING (snapshot_id)
@@ -840,13 +877,18 @@ class PgStore:
                 ORDER BY u.available_at DESC,u.snapshot_id DESC LIMIT 1""",
                 params,
             ).fetchone()
+            evidence = lifecycle["evidence"] if lifecycle else None
+            if exchange is not None:
+                key = market, instrument
+                suspensions.extend(exchange.suspensions(key, start, end))
             return dict(
                 rows=bars,
                 calendar=self.on_connection(conn).trading_calendar(
                     as_of=as_of, start=start, end=end
                 ),
-                suspensions=[row["evidence"] for row in statuses],
-                lifecycle=lifecycle["evidence"] if lifecycle else None,
+                suspensions=suspensions,
+                lifecycle=evidence,
+                exchange=exchange,
             )
 
     def weekly_daily_instruments(self, *, market, search, as_of, offset, limit):

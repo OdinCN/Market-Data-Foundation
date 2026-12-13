@@ -1,0 +1,158 @@
+"""Point-in-time stock exchange facts from a digest-bound publication."""
+
+import json
+import os
+import re
+from collections import defaultdict
+from datetime import date, datetime
+from functools import lru_cache
+from hashlib import sha256
+from pathlib import Path
+from types import MappingProxyType
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+from market_data_foundation.canonical.model import ContractError, instant, require
+
+FORMAT = "mdf.stock.exchange.v1"
+INVALID = "tdx_stock_status_invalid"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value)
+
+
+def _clock(value):
+    stamp = datetime.fromisoformat(value)
+    require(stamp.utcoffset() is not None, INVALID)
+    return stamp
+
+
+def _date(value):
+    day = date.fromisoformat(value)
+    require(day.isoformat() == value, INVALID)
+    return day
+
+
+def _object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), INVALID)
+    return result
+
+
+@lru_cache(maxsize=1)
+def _index(raw):
+    """Cache only validated facts, never the result for a particular cutoff."""
+    document = json.loads(raw, object_pairs_hook=_object)
+    require(document["format"] == FORMAT, INVALID)
+    published = _clock(document["available_at"])
+    suspensions, delisted = defaultdict(list), defaultdict(set)
+    for kind in ("suspensions", "delisted"):
+        require(type(document[kind]) is list, INVALID)
+        for event in document[kind]:
+            market, instrument = key = event["market"], event["instrument"]
+            require(
+                type(market) is int
+                and market in (0, 1, 2)
+                and re.fullmatch(r"[0-9]{6}", instrument),
+                INVALID,
+            )
+            proof = event["evidence"]
+            url = urlsplit(proof["url"])
+            require(
+                url.scheme == "https"
+                and bool(url.hostname)
+                and isinstance(proof["path"], str)
+                and bool(proof["path"].strip())
+                and _digest(proof["sha256"]),
+                INVALID,
+            )
+            available = _clock(event["available_at"])
+            require(_clock(proof["received_at"]) <= available, INVALID)
+            visible_at = max(published, available)
+            if kind == "suspensions":
+                start, end = _date(event["start"]), _date(event["end"])
+                require(start <= end, INVALID)
+                suspensions[key].append((start, end, visible_at))
+            else:
+                day = _date(event["delist_date"])
+                delisted[key].add((day, visible_at))
+    return (
+        published,
+        MappingProxyType({k: tuple(v) for k, v in suspensions.items()}),
+        MappingProxyType({k: frozenset(v) for k, v in delisted.items()}),
+    )
+
+
+class ExchangeStatus:
+    def __init__(self, raw, cutoff):
+        self.published_at, self._suspensions, self._delisted = _index(raw)
+        self._cutoff = cutoff
+        self._today = cutoff.astimezone(SHANGHAI).date()
+
+    def suspensions(self, key, start, end):
+        return [
+            dict(
+                format=FORMAT,
+                start=first.isoformat(),
+                end=min(last, self._today).isoformat(),
+                available_at=clock.isoformat(),
+            )
+            for first, last, clock in self._suspensions.get(key, ())
+            if clock <= self._cutoff
+            and first <= min(end, self._today)
+            and min(last, self._today) >= start
+        ]
+
+    @property
+    def has_delistings(self):
+        return any(
+            day <= self._today and clock <= self._cutoff
+            for entries in self._delisted.values()
+            for day, clock in entries
+        )
+
+    def lifecycle(self, key, evidence, rows=()):
+        """Use an unambiguous endpoint for the retained listing episode."""
+        dates = self._delisted.get(key)
+        if not dates:
+            return evidence
+        listed = (evidence or {}).get("listing_date") or ""
+        candidates = {
+            day.isoformat()
+            for day, clock in dates
+            if day <= self._today and clock <= self._cutoff and day.isoformat() > listed
+        }
+        if len(candidates) != 1:
+            return evidence
+        (day,) = candidates
+        # Positive activity after an endpoint makes the listing episode ambiguous.
+        if any(
+            str(row["trading_day"]) >= day
+            and any((row.get(field) or 0) > 0 for field in ("volume", "amount"))
+            for row in rows
+        ):
+            return evidence
+        return dict(evidence or {}, delist_date=day)
+
+
+def load_exchange_status(cutoff):
+    path = os.environ.get("MDF_TDX_STOCK_STATUS_FILE", "")
+    expected = os.environ.get("MDF_TDX_STOCK_STATUS_SHA256", "")
+    if not path and not expected:
+        return None
+    require(bool(path and expected), "tdx_stock_status_binding_incomplete")
+    require(_digest(expected), "tdx_stock_status_digest")
+    instant(cutoff)
+    try:
+        raw = Path(path).read_bytes()
+    except OSError, ValueError:
+        raise ContractError("tdx_stock_status_unreadable") from None
+    require(sha256(raw).hexdigest() == expected.lower(), "tdx_stock_status_digest")
+    try:
+        return ExchangeStatus(raw, cutoff)
+    except ContractError:
+        raise
+    except KeyError, IndexError, AttributeError, TypeError, ValueError:
+        raise ContractError(INVALID) from None

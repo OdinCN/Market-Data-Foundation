@@ -107,7 +107,15 @@ class Store:
 
 class Source:
     def __init__(
-        self, directory, *, repeated=False, fail=False, length=1000, volumes=None
+        self,
+        directory,
+        *,
+        repeated=False,
+        fail=False,
+        length=1000,
+        volumes=None,
+        days=None,
+        page_size=None,
     ):
         self.directory = directory
         self.requests = 0
@@ -115,8 +123,14 @@ class Source:
         self.repeated = repeated
         self.fail = fail
         self.offsets = []
-        self.length = length
+        self.days = (
+            [date(2020, 1, 1) + timedelta(days=i) for i in range(length)]
+            if days is None
+            else days
+        )
         self.volumes = volumes or {}
+        if page_size is not None:
+            self.page_size = page_size
 
     def request(self, operation, market, code="", start=0, count=0):
         self.requests += 1
@@ -132,12 +146,11 @@ class Source:
             count=count,
         )
         if operation == "GetKline":
-            all_days = [
-                date(2020, 1, 1) + timedelta(days=i) for i in range(self.length)
-            ]
             offset = 0 if self.repeated else start
-            selected = all_days[
-                max(0, len(all_days) - offset - count) : len(all_days) - offset
+            selected = self.days[
+                max(0, len(self.days) - offset - count) : max(
+                    0, len(self.days) - offset
+                )
             ]
             rows = [
                 dict(
@@ -155,7 +168,7 @@ class Source:
                 )
                 for d in selected
             ]
-            projection = dict(Count=len(rows), List=rows)
+            projection = dict(Count=len(rows), List=rows or None)
             payload = struct.pack("<H", len(rows))
         else:
             projection = dict(
@@ -307,6 +320,268 @@ def test_bj_long_history_overlap_and_fresh_rerun_only_confirms(tmp_path):
     assert repeated["steps"][0]["counts"]["new"] == 0
     assert repeated["steps"][0]["counts"]["unchanged"] == 1001
     assert store.oracle.corrections == []
+
+
+class HistoryStore(Store):
+    def __init__(self, *, count=1, delist="2020-01-07"):
+        super().__init__()
+        roster = self.universe()
+        roster["details"].update(
+            roster_kind="exchange_lifecycle", valid_through="2025-01-01"
+        )
+        roster["members"] = [
+            dict(
+                market=0,
+                instrument=f"000{i:03}",
+                name="退市样本",
+                evidence=dict(listing_date="2020-01-02", delist_date=delist),
+            )
+            for i in range(1, count + 1)
+        ]
+        self.snapshots.append(roster)
+        self.calendar = {date(2020, 1, day): day not in (4, 5) for day in range(1, 9)}
+        self.published_days = set()
+        self.suspensions = []
+
+    def trading_calendar(self, *, start, end, as_of):
+        return {
+            day: opened for day, opened in self.calendar.items() if start <= day <= end
+        }
+
+    def daily_history_coverage(self, *, market, instrument, start, end, as_of):
+        days = self.published_days | {
+            date.fromisoformat(day)
+            for m, code, _, day, _ in map(json.loads, self.oracle.current)
+            if (m, code) == (market, instrument)
+        }
+        return {day for day in days if start <= day <= end}, self.suspensions
+
+
+def submit_history(host, **options):
+    command = dict(
+        request_id=str(uuid4()), action="init", start="2020-01-01", end="2020-01-08"
+    )
+    host.submit(dict(command, **options), launch=False)
+    return command["request_id"]
+
+
+def test_retired_history_native_empty_marks_all_24_shards_reviewable(tmp_path):
+    host, store, sources = jobs(tmp_path, HistoryStore(count=24), length=0)
+    identity = submit_history(host)
+
+    job = host.run(identity)
+    assert job["state"] == "PARTIAL"
+    assert host.detail_summary(identity)["complete_steps"] == 0
+    assert sources[0].offsets == [0] * 24
+    assert not store.oracle.current
+    raw = json.loads(next(tmp_path.glob("*.json")).read_bytes())
+    assert raw["source_projection"] == {"Count": 0, "List": None}
+    assert base64.b64decode(raw["response_wire"])[16:] == b"\x00\x00"
+    page = host.step_page(identity, limit=5, search="tdx_history_coverage_missing")
+    assert (page["total"], page["next_offset"]) == (24, 5)
+    for step in page["steps"]:
+        assert step["state"] == "PARTIAL" and step["pending"] is None
+        assert step["history_coverage"] == dict(
+            start="2020-01-02",
+            end="2020-01-06",
+            expected_sessions=3,
+            published_sessions=0,
+            suspended_sessions=0,
+            missing_sessions=3,
+            first_missing="2020-01-02",
+            last_missing="2020-01-06",
+            unverified_calendar_days=0,
+            source_boundary="SOURCE_EMPTY_NO_HISTORY_AVAILABLE",
+        )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "classification", "published", "suspended", "missing", "unverified"),
+    [
+        ("published", None, 3, 0, 0, 0),
+        ("suspended", None, 0, 3, 0, 0),
+        ("closed", None, 0, 0, 0, 0),
+        ("calendar_missing", "tdx_history_calendar_insufficient", 0, 0, 0, 3),
+        ("calendar_partial", "tdx_history_coverage_missing", 0, 0, 1, 2),
+        ("future_suspension", "tdx_history_coverage_missing", 0, 0, 3, 0),
+    ],
+)
+def test_retired_history_empty_uses_dated_local_evidence(
+    tmp_path, scenario, classification, published, suspended, missing, unverified
+):
+    host, store, _ = jobs(tmp_path, HistoryStore(), length=0)
+    if scenario == "published":
+        store.published_days = {date(2020, 1, day) for day in (2, 3, 6)}
+    elif scenario in {"suspended", "future_suspension"}:
+        store.suspensions = [
+            dict(
+                start="2020-01-02",
+                end="2020-01-06",
+                available_at="9999-01-01T00:00:00+00:00"
+                if scenario == "future_suspension"
+                else "2020-01-02T00:00:00+00:00",
+            )
+        ]
+    elif scenario == "closed":
+        store.calendar.update({date(2020, 1, day): False for day in (2, 3, 6)})
+    else:
+        store.calendar.clear()
+        if scenario == "calendar_partial":
+            store.universe()["details"]["calendar"] = [
+                dict(
+                    market=0,
+                    day="2020-01-06",
+                    is_open=True,
+                    available_at="2020-01-01T00:00:00+00:00",
+                )
+            ]
+    job = host.run(submit_history(host))
+    (step,) = job["steps"]
+    assert (
+        job["state"] == step["state"] == ("PARTIAL" if classification else "COMPLETE")
+    )
+    assert step.get("classification") == classification
+    if not classification:
+        assert step["boundary"] == "HISTORY_COVERED"
+    evidence = step["history_coverage"]
+    assert evidence["published_sessions"] == published
+    assert evidence["suspended_sessions"] == suspended
+    assert evidence["missing_sessions"] == missing
+    assert evidence["unverified_calendar_days"] == unverified
+
+
+@pytest.mark.parametrize(
+    ("page_size", "boundary", "offsets", "unchanged"),
+    [
+        (3, "REQUESTED_WINDOW_REACHED", [0, 2], 6),
+        (6, "SOURCE_EXHAUSTED_LISTING_UNKNOWN", [0], 4),
+    ],
+)
+def test_history_gap_resumes_and_confirms_existing_rows(
+    tmp_path, page_size, boundary, offsets, unchanged
+):
+    days = [date(2020, 1, day) for day in (1, 2, 6, 7, 8)]
+    host, store, sources = jobs(
+        tmp_path, HistoryStore(delist="2020-01-09"), days=days, page_size=page_size
+    )
+    identity = submit_history(host, start="2020-01-02")
+
+    job = host.run(identity)
+    assert job["state"] == "PARTIAL"
+    (step,) = job["steps"]
+    assert step["classification"] == "tdx_history_coverage_missing"
+    assert step["history_coverage"]["first_missing"] == "2020-01-03"
+    assert step["history_coverage"]["last_missing"] == "2020-01-03"
+    assert step["boundary"] == boundary
+    assert sources[0].offsets == offsets
+    assert len(store.oracle.current) == 4
+
+    days.insert(2, date(2020, 1, 3))
+    rebuilt = DailyJobs(host.directory, store, host.source_factory, workers=1)
+    rebuilt.resume(identity, launch=False)
+    job = rebuilt.run(identity)
+    assert job["state"] == "COMPLETE" and sources[1].offsets == offsets
+    (step,) = job["steps"]
+    assert "classification" not in step
+    assert step["counts"]["new"] == 5 and step["counts"]["unchanged"] == unchanged
+    assert step["history_coverage"]["published_sessions"] == 5
+    assert len(store.oracle.current) == 5 and store.oracle.corrections == []
+
+
+def test_history_terminal_coverage_read_failure_replays_retained_page(
+    tmp_path, monkeypatch
+):
+    host, store, sources = jobs(
+        tmp_path, HistoryStore(), days=[date(2020, 1, day) for day in (2, 3, 6)]
+    )
+    identity = submit_history(host)
+    read = store.daily_history_coverage
+
+    def unavailable(**_):
+        raise TdxError("synthetic_coverage_read_failure")
+
+    monkeypatch.setattr(store, "daily_history_coverage", unavailable)
+    failed = host.run(identity)
+    assert failed["state"] == "PARTIAL" and failed["steps"][0]["pending"]
+    assert len(store.oracle.current) == 3
+    monkeypatch.setattr(store, "daily_history_coverage", read)
+    host.resume(identity, launch=False)
+    completed = host.run(identity)
+    assert completed["state"] == "COMPLETE" and sources[1].offsets == []
+    assert completed["steps"][0]["counts"]["replays"] == 1
+
+
+def test_empty_increment_retains_existing_completion_semantics(tmp_path):
+    host, _, _ = jobs(tmp_path, HistoryStore(), length=0)
+    job = host.run(submit_history(host, action="update"))
+    assert job["state"] == "COMPLETE"
+    (step,) = job["steps"]
+    assert step["boundary"] == "SOURCE_EMPTY_NO_HISTORY_AVAILABLE"
+    assert "history_coverage" not in step
+
+
+@pytest.mark.parametrize("publication", ["2020-01-09", "9999-01-09"])
+def test_init_uses_visible_exchange_window_and_suspension(
+    tmp_path, monkeypatch, publication
+):
+    host, store, _ = jobs(tmp_path, HistoryStore(), length=0)
+    store.published_days = {date(2020, 1, 2)}
+    received = "2020-01-08T17:00:00+08:00"
+    notice = dict(
+        market=0,
+        instrument="000001",
+        available_at=received,
+        evidence=dict(
+            url="https://exchange.example/notice",
+            path="not-present.txt",
+            sha256="a" * 64,
+            received_at=received,
+        ),
+    )
+    path = tmp_path / "status.json"
+    path.write_bytes(
+        encoded(
+            dict(
+                format="mdf.stock.exchange.v1",
+                available_at=publication + "T00:00:00+08:00",
+                delisted=[dict(notice, delist_date="2020-01-06")],
+                suspensions=[dict(notice, start="2020-01-02", end="2020-01-03")],
+            )
+        )
+    )
+    monkeypatch.setenv("MDF_TDX_STOCK_STATUS_FILE", str(path))
+    monkeypatch.setenv(
+        "MDF_TDX_STOCK_STATUS_SHA256", sha256(path.read_bytes()).hexdigest()
+    )
+
+    job = host.run(submit_history(host))
+    (step,) = job["steps"]
+    evidence = step["history_coverage"]
+    if publication == "2020-01-09":
+        assert job["state"] == "COMPLETE"
+        assert evidence["end"] == "2020-01-05"
+        assert evidence["expected_sessions"] == 2
+        assert evidence["published_sessions"] == evidence["suspended_sessions"] == 1
+        excluded = host.run(submit_history(host, start="2020-01-06"))
+        assert excluded["state"] == "COMPLETE" and excluded["provider_requests"] == 0
+        assert excluded["steps"][0]["boundary"] == "EXCLUDED_BY_EXCHANGE_LIFECYCLE"
+    else:
+        assert job["state"] == "PARTIAL"
+        assert evidence["end"] == "2020-01-06" and evidence["missing_sessions"] == 2
+    assert store.universe()["members"][0]["evidence"]["delist_date"] == "2020-01-07"
+
+
+def test_init_of_active_roster_keeps_normal_collection(tmp_path, monkeypatch):
+    host, store, _ = jobs(tmp_path, HistoryStore(delist=None), length=0)
+    store.universe()["members"][0]["evidence"]["valid_through"] = "2025-01-01"
+
+    def unexpected_read(**_):
+        pytest.fail("active multi-year init attempted retired coverage")
+
+    monkeypatch.setattr(store, "trading_calendar", unexpected_read)
+    job = host.run(submit_history(host, start="1990-01-01"))
+    assert job["state"] == "COMPLETE"
+    assert job["steps"][0]["boundary"] == "SOURCE_EMPTY_NO_HISTORY_AVAILABLE"
 
 
 def test_next_daily_update_inserts_and_revises_from_one_page(tmp_path):
@@ -776,3 +1051,24 @@ def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypa
     restarted.tick(late)
     assert launched[-1] == strategy_slot_id("2026-01-07", "universe")
     assert json.loads(jobs.path(jan6).read_bytes())["state"] == "PARTIAL"
+
+
+def test_retired_without_listing_day_never_completes_on_empty_page(tmp_path):
+    host, store, _ = jobs(tmp_path, HistoryStore(), length=0)
+    store.universe()["members"][0]["evidence"].pop("listing_date")
+    job = host.run(submit_history(host))
+    assert job["state"] == "PARTIAL"
+    assert job["steps"][0]["classification"] == "tdx_history_lifecycle_insufficient"
+
+
+def test_retired_init_only_publishes_inside_listing_window(tmp_path):
+    host, store, _ = jobs(
+        tmp_path, HistoryStore(), days=[date(2020, 1, d) for d in (1, 2, 3, 6, 7, 8)]
+    )
+    job = host.run(submit_history(host))
+    assert job["state"] == "COMPLETE"
+    assert len(store.oracle.current) == 3
+    assert (job["steps"][0]["first"], job["steps"][0]["last"]) == (
+        "2020-01-02",
+        "2020-01-06",
+    )
