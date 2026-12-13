@@ -48,13 +48,22 @@ class DailyPublicationTracker:
     Missing commit metadata fails closed and retries keep the original occurrence.
     """
 
+    def __init__(self, *, families=("etf", "index")):
+        require(
+            isinstance(families, tuple)
+            and bool(families)
+            and set(families) <= DEFINITIONS.keys(),
+            "daily_tracking_family",
+        )
+        self.families = families
+
     def family(self, ledger, publication):
         version = ledger.get(publication.request.version)
         return next(
             (
                 family
                 for family, key in DEFINITIONS.items()
-                if version.definition == key
+                if family in self.families and version.definition == key
             ),
             None,
         )
@@ -96,9 +105,9 @@ class DailyPublicationTracker:
         )
         if created:
             conn.execute(
-                sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
-                    table, columns, sql.SQL(",").join([sql.Placeholder()] * 9)
-                ),
+                sql.SQL(
+                    "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING"
+                ).format(table, columns, sql.SQL(",").join([sql.Placeholder()] * 9)),
                 expected,
             )
         row = conn.execute(

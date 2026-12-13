@@ -106,3 +106,29 @@ BSE evidence must remain an explicit coverage gap while existing reads continue.
 Deterministic tests use synthetic seals and memory fixtures. Private PostgreSQL
 and retained real receipts are verified outside Git in the named transaction;
 GitHub CI does not require a private LAN service or those runtime artifacts.
+## Retained shared-host binding
+
+`shared_etf_writer` delegates ETF list execution within the existing namespace
+owner's worker. It verifies the caller's already-held PostgreSQL advisory lock,
+namespace ownership, exact immutable contract and pre-existing PG journal. It
+does not acquire the shared owner lock, start a second worker, copy old jobs, or
+change scheduling and submission interfaces. Losing ownership fences ledger
+access and the final publication check. Dedicated namespaces retain their
+existing requirements; an arbitrary shared schema is still rejected.
+
+`bind_retained_projection(..., enabled=True)` requires the installed ETF daily
+projection trigger and PostgreSQL commit tracking. Installation holds the
+canonical publications lock. It registers every subsequent ETF daily canonical
+decision in that same transaction, including corrections, withdrawals and
+restores. `DailyPublicationTracker` verifies the trigger's exact event and seals
+the physical commit clock after COMMIT. Read eligibility uses the maximum of
+commit, usable and effective times; missing commit evidence stays invisible.
+Existing legacy decisions, bars, immutable objects and their historical times
+are preserved without backfill. The binding is additive and the prior host can
+still publish through its original interface while the database trigger records
+new ETF events.
+
+A host may explicitly choose `DailyPublicationTracker(families=("etf",))` to
+leave index writers unchanged. This ETF binding says nothing about the separate
+index `Store.publish` projection boundary or complete historical coverage.
+Tokens remain incremental and default weekly materialization stays disabled.
