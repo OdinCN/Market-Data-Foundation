@@ -75,6 +75,7 @@ class EtfListWriter:
         calendar,
         capability_enabled,
         enabled=False,
+        retained_contract=None,
         clock=lambda: datetime.now(UTC),
     ):
         require(enabled is True, "tdx_etf_list_write_opt_in_required")
@@ -100,6 +101,7 @@ class EtfListWriter:
         self.namespace, self.ledger_scope = namespace, ledger_scope
         self.source, self.calendar = source, calendar
         self.capability_enabled, self.clock = capability_enabled, clock
+        self.retained_contract = retained_contract
         self.worker = None
         self.periodic_error = None
         self.worker_error = None
@@ -410,8 +412,15 @@ class EtfListWriter:
                             publisher = None
                 else:
                     publishing = True
+                    require(self._enabled(), "tdx_live_capability_not_enabled")
                     version = publish(
-                        ledger, clock, value, provenance, identity, requests
+                        ledger,
+                        clock,
+                        value,
+                        provenance,
+                        identity,
+                        requests,
+                        retained_contract=self.retained_contract,
                     )
                     publisher = identity
                 job.update(
@@ -443,6 +452,9 @@ class EtfListWriter:
                 and error.args
                 and error.args[0]
                 in {
+                    "tdx_live_capability_not_enabled",
+                    "tdx_etf_list_operation_busy",
+                    "tdx_etf_list_retained_contract_mismatch",
                     "tdx_live_interrupted_before_stage",
                     "tdx_live_provider_requests",
                     "tdx_live_receipt_time",

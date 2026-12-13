@@ -25,6 +25,7 @@ from market_data_foundation.canonical.model import (
 )
 from market_data_foundation.canonical.postgres import PostgresLedger, validate_schema
 from market_data_foundation.historical.daily_bars import (
+    RAW_DAILY_BARS,
     TDX_R1_DAILY_BINDING,
     TDX_R1_DAILY_SOURCE,
 )
@@ -46,6 +47,19 @@ VERIFIED = {
     "VERIFIED_EQUIVALENT",
     "VERIFIED_EXCHANGE_EQUIVALENT",
 }
+
+# Exact contract retained by the existing live-workbench ledger. Reusing it is
+# explicit; neither a same-key arbitrary definition nor a silent fallback is safe.
+LEGACY_DEFINITION = replace(
+    RAW_DAILY_BARS,
+    identity=DEFINITION.identity,
+    revision="r1",
+    domain_contract="ETF list; bounded offline candidate",
+    purpose="Independent ETF identity evidence and retained native observations",
+    key_semantics="security_type=etf + exchange + code; day for daily",
+    unit_semantics="SDK native values; no economic conversion",
+    completeness_semantics="selected members/observed rows; no full market claim",
+)
 
 
 def postgres_etf_list_ledger(connector, schema):
@@ -176,7 +190,9 @@ def published_value(ledger, cutoff, fixed=None):
     return dict(version=identity, available_at=available), json.loads(content)
 
 
-def publish(ledger, clock, value, provenance, identity, requests):
+def publish(
+    ledger, clock, value, provenance, identity, requests, *, retained_contract=None
+):
     """Use the archived occurrence identity with the public canonical ledger."""
     token = f"{STRATEGY}-{identity}"
     retained = provenance.get("mode") == OFFLINE_REPLAY
@@ -215,6 +231,27 @@ def publish(ledger, clock, value, provenance, identity, requests):
         compatibility_policy="pinned SDK, exact endpoint and bounded live driver",
         limitations=("no provider fallback", "bounded coverage", "native units"),
     )
+    definition = DEFINITION
+    if retained_contract is not None:
+        require(
+            isinstance(retained_contract, tuple) and len(retained_contract) == 3,
+            "tdx_etf_list_retained_contract_mismatch",
+        )
+        retained_source, retained_definition, retained_binding = retained_contract
+        require(
+            retained_source
+            == replace(
+                source,
+                freshness_contract=(
+                    "actual request/receipt times; completed daily bars only"
+                ),
+            )
+            and retained_definition == LEGACY_DEFINITION
+            and retained_binding == binding
+            and all(ledger.get(record.key) == record for record in retained_contract),
+            "tdx_etf_list_retained_contract_mismatch",
+        )
+        source, definition, binding = retained_contract
     transform = Transform("mdf.tdx.live-workbench.normalize", "r1", (("kind", KIND),))
     observations = provenance["requests"]
     run = DataRun(
@@ -284,7 +321,7 @@ def publish(ledger, clock, value, provenance, identity, requests):
     )
     version = DatasetVersion(
         token,
-        DEFINITION.key,
+        definition.key,
         FiniteScope(tuple(row["security_id"] for row in value["rows"])),
         Scope(),
         now,
@@ -298,7 +335,7 @@ def publish(ledger, clock, value, provenance, identity, requests):
         completeness="bounded_observed",
     )
     kernel = CanonicalKernel(ledger, clock)
-    for record in (source, DEFINITION, binding, run, acquisition, material):
+    for record in (source, definition, binding, run, acquisition, material):
         kernel.add(record)
     kernel.persist_version(version, content)
     kernel.publish(

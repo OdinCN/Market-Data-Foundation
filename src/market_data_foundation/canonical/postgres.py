@@ -60,9 +60,12 @@ def validate_schema(schema: str) -> str:
 class PostgresLedger:
     """Caller owns ordinary writes; publication owns an idle connection's commit."""
 
-    def __init__(self, connection: psycopg.Connection, schema: str) -> None:
+    def __init__(
+        self, connection: psycopg.Connection, schema: str, *, daily_tracker=None
+    ) -> None:
         self.connection = connection
         self.schema = validate_schema(schema)
+        self.daily_tracker = daily_tracker
 
     def operator_reads(self):
         """Create an operator read session; caller supplies snapshot consistency."""
@@ -241,10 +244,14 @@ class PostgresLedger:
                 )
                 if strict_weekly:
                     tdx_stock_weekly_projection.project(self, publication)
+            if self.daily_tracker is not None:
+                self.daily_tracker.record(self, publication, created=existing is None)
         # Exiting the outermost transaction confirms COMMIT. Nothing is returned
         # from inside it, and a caller commit/rollback cannot affect this decision.
         if publication.stock_weekly_commit_required:
             tdx_stock_weekly_projection.seal(self, publication)
+        if self.daily_tracker is not None:
+            self.daily_tracker.seal(self, publication)
         return publication
 
     def stock_weekly_available_at(self, publication: Publication) -> datetime | None:
