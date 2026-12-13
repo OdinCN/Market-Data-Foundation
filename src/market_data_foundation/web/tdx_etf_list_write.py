@@ -8,6 +8,7 @@ from fcntl import LOCK_EX, flock
 from pathlib import Path
 from threading import Event, Thread
 from uuid import NAMESPACE_URL, UUID, uuid5
+from zoneinfo import ZoneInfo
 
 from market_data_foundation.canonical.model import (
     ContractError,
@@ -27,7 +28,6 @@ from market_data_foundation.historical.tdx_etf_list_publication import (
 )
 from market_data_foundation.historical.tdx_p0_jobs import atomic
 from market_data_foundation.historical.tdx_p0_source import encoded
-from market_data_foundation.historical.tdx_trading_calendar import SHANGHAI
 from market_data_foundation.historical.tdx_workbench_read import (
     WorkbenchReadUnavailable,
     execution_facts,
@@ -36,6 +36,7 @@ from market_data_foundation.historical.tdx_workbench_read import (
 )
 
 SCHEDULE = "Asia/Shanghai trading day 09:00"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def periodic_slot(now, state):
@@ -79,11 +80,28 @@ class EtfListWriter:
         journal=None,
         periodic_enabled=True,
         clock=lambda: datetime.now(UTC),
+        shared_ownership=None,
     ):
         require(enabled is True, "tdx_etf_list_write_opt_in_required")
+        from market_data_foundation.web.tdx_etf_shared_writer import (
+            SharedEtfOwnership,
+        )
+
+        shared = (
+            type(shared_ownership) is SharedEtfOwnership
+            and shared_ownership.namespace == namespace
+            and shared_ownership.scope == ledger_scope
+            and journal is not None
+            and journal.scope == ledger_scope
+            and retained_contract is not None
+            and shared_ownership.eligible()
+        )
         require(
-            re.fullmatch(
-                r"mdf_p3_canonical_kernel_r1_tdx_live_etf_[a-z0-9_]+", namespace
+            (
+                shared
+                or re.fullmatch(
+                    r"mdf_p3_canonical_kernel_r1_tdx_live_etf_[a-z0-9_]+", namespace
+                )
             )
             and len(namespace) <= 63,
             "tdx_etf_list_isolated_schema_required",
