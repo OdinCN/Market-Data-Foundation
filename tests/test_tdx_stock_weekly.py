@@ -55,13 +55,20 @@ class WeeklyReader:
         return {"rows": [], "provider_requests": 0}
 
 
-def client_for(read_session=None, runtime=None, *, materialized_read=None):
+def client_for(
+    read_session=None,
+    runtime=None,
+    *,
+    materialized_read=None,
+    projection_active_from=None,
+):
     app = FastAPI()
     app.include_router(
         tdx_router(
             runtime,
             stock_weekly_read_session=read_session,
             stock_weekly_materialized=materialized_read,
+            stock_weekly_projection_active_from=projection_active_from,
         )
     )
     app.include_router(
@@ -451,15 +458,27 @@ def test_cross_section_uses_projection_and_reports_an_unbuilt_week():
             published_at=cutoff,
         )
 
+    active_from = datetime.fromisoformat(STOCK_AS_OF)
+    query = {
+        "period": "1w",
+        "day": "2026-11-19",
+        "market": "1",
+        "as_of": STOCK_AS_OF,
+        "local_only": "true",
+    }
+    historical = dict(query, as_of=(active_from - timedelta(seconds=1)).isoformat())
     with client_for(native.session, materialized_read=projection) as client:
-        query = {
-            "period": "1w",
-            "day": "2026-11-19",
-            "market": "1",
-            "as_of": STOCK_AS_OF,
-        }
+        before_switch = checked_json(client.get(DAILY, params=historical))
+        unbound = checked_json(client.get(DAILY, params=query))
+    with client_for(
+        native.session, materialized_read=projection, projection_active_from=active_from
+    ) as client:
+        old_read = checked_json(client.get(DAILY, params=historical))
         ready = checked_json(client.get(DAILY, params=query))
         absent = checked_json(client.get(DAILY, params=dict(query, day="2026-11-12")))
+        pinned = checked_json(client.get(DAILY, params=dict(query, version=VERSION)))
+    assert old_read == before_switch
+    assert unbound["version"] == pinned["version"] == VERSION
     assert ready["rows"][0]["source"] == "derived_weekly_projection"
     assert (
         ready["version"] is None and ready["projection_version"] == "weekly-projection"
@@ -468,10 +487,12 @@ def test_cross_section_uses_projection_and_reports_an_unbuilt_week():
     assert (
         absent["rows"] == [] and absent["coverage"]["state"] == "PROJECTION_UNAVAILABLE"
     )
-    assert not native.calls
+    assert len(native.calls) == 4
+    assert native.calls[-1][1]["version"] == VERSION
+    assert len(observed) == 2
     assert observed[0] == (
         STOCK_WEEK,
-        datetime.fromisoformat(STOCK_AS_OF),
+        active_from,
         dict(market=1, offset=0, limit=100),
     )
 

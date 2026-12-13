@@ -1528,6 +1528,7 @@ def create_timeseries_preview(
     board_kline_read_session=None,
     board_statistics_read_session=None,
     stock_weekly_read_session=None,
+    stock_weekly_projection_active_from=None,
     calendar_read_host=None,
     calendar_write_binding=None,
     tdx_execution_read_session=None,
@@ -1766,6 +1767,7 @@ def create_timeseries_preview(
             tdx_runtime,
             stock_weekly_read_session=stock_weekly_read_session,
             stock_weekly_materialized=stock_weekly_materialized,
+            stock_weekly_projection_active_from=stock_weekly_projection_active_from,
             readonly_profile=full_workbench_read_only,
         )
     )

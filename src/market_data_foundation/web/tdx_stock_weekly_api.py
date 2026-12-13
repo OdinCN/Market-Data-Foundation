@@ -228,6 +228,7 @@ def _read(
     legacy=False,
     daily_store=None,
     materialized_read=None,
+    materialized_active_from=None,
 ):
     try:
         values = parameters(request, method, legacy=legacy)
@@ -262,12 +263,17 @@ def _read(
                 if values.get("instrument") is not None and daily_store is not None:
                     reader = DailyStockWeekly(daily_store, native_session=read_session)
                     return response(reader.query(**values))
-                if values.get("instrument") is None and materialized_read is not None:
-                    section = stock_weekly_projection(
-                        materialized_read, values, datetime.now(UTC)
-                    )
-                    if section is not None:
-                        return response(section)
+                if (
+                    values.get("instrument") is None
+                    and materialized_active_from is not None
+                ):
+                    now = datetime.now(UTC)
+                    if (values.get("as_of") or now) >= materialized_active_from:
+                        section = stock_weekly_projection(
+                            materialized_read, values, now
+                        )
+                        if section is not None:
+                            return response(section)
         if read_session is None:
             return response(
                 dict(
@@ -296,7 +302,12 @@ def _read(
 
 
 def stock_weekly_query(
-    request, read_session, *, daily_store=None, materialized_read=None
+    request,
+    read_session,
+    *,
+    daily_store=None,
+    materialized_read=None,
+    materialized_active_from=None,
 ):
     return _read(
         request,
@@ -304,6 +315,7 @@ def stock_weekly_query(
         "query",
         daily_store=daily_store,
         materialized_read=materialized_read,
+        materialized_active_from=materialized_active_from,
     )
 
 
