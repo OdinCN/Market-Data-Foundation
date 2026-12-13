@@ -28,6 +28,16 @@ actual ledger connection prevents overlap with a successor; a staged job whose
 owner is lost stays under its original UUID for explicit recovery. The existing same-origin
 operator POST and original UUID readback contracts are retained.
 
+With explicit `journal_mode="postgres"`, the writer uses the pre-provisioned
+`live_jobs`, `live_heads` and `live_strategies` in that same ledger namespace.
+It never copies old UUIDs into a second file journal. Original terminal jobs are
+immutable, unchanged content leaves the old head untouched, and a new publication
+updates only the ETF head with its terminal receipt in one transaction. A crash
+after canonical COMMIT resumes the staged original UUID and reconciles that
+occurrence before finishing the existing PG journal row. Other families' rows and
+old strategy payloads are preserved. The factory's periodic gate stays closed
+even when an imported strategy has `enabled=true`.
+
 For a ledger containing the earlier live-workbench immutable records, the caller
 may pass `retained_contract=(source, definition, binding)`. Only the exact reviewed
 legacy source/definition/binding shape already present in that ledger is accepted.

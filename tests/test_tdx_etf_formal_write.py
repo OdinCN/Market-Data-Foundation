@@ -2,6 +2,7 @@
 
 import json
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from uuid import uuid4
 
@@ -16,6 +17,9 @@ from market_data_foundation.historical.tdx_etf_list_publication import (
 )
 from market_data_foundation.historical.tdx_etf_sealed_source import SealedEtfDirectory
 from market_data_foundation.historical.tdx_p0_source import encoded
+from market_data_foundation.historical.tdx_workbench_read import (
+    WorkbenchReadUnavailable,
+)
 from market_data_foundation.web.tdx_etf_list_write import EtfListWriter
 from tests.tdx_etf_list_fixture import KIND, NOW, Fixture
 
@@ -202,4 +206,56 @@ def test_capability_lost_after_staging_recovers_original_id_without_recollecting
     terminal = fixture.writer.run_next(recover_unknown=True)
     assert terminal["request_id"] == identity
     assert terminal["state"] == "COMPLETE" and terminal["new_versions"] == 1
+    assert fixture.source.acquisitions == 1
+
+
+def test_injected_journal_is_authoritative_and_periodic_intent_is_preserved(tmp_path):
+    class Journal:
+        def __init__(self):
+            self.records = {}
+            self.strategy = dict(enabled=True, retained_marker="original")
+
+        def read(self, identity):
+            if identity not in self.records:
+                raise WorkbenchReadUnavailable("job_not_found", 404)
+            return deepcopy(self.records[identity])
+
+        def identities(self):
+            return list(self.records)
+
+        def save(self, job):
+            self.records[job["request_id"]] = deepcopy(job)
+
+        def policy(self):
+            return deepcopy(self.strategy)
+
+        def save_policy(self, policy):
+            self.strategy = deepcopy(policy)
+
+    fixture = Fixture(tmp_path)
+    journal = Journal()
+    writer = EtfListWriter(
+        tmp_path / "artifacts-only",
+        namespace=fixture.writer.namespace,
+        ledger_scope=lambda: nullcontext(fixture.ledger),
+        source=fixture.source,
+        calendar=fixture.calendar,
+        capability_enabled=lambda: True,
+        journal=journal,
+        periodic_enabled=False,
+        clock=lambda: NOW,
+        enabled=True,
+    )
+    identity = str(uuid4())
+    writer.submit(identity)
+    assert not writer.path(identity).exists()
+    terminal = writer.run_next()
+    assert terminal["state"] == "COMPLETE" and terminal["new_versions"] == 1
+    assert writer.submit(identity) == terminal
+    assert writer.read(KIND, identity)["versions"] == terminal["versions"]
+    assert len(writer.jobs(KIND)["jobs"]) == 1
+    assert journal.strategy == dict(enabled=True, retained_marker="original")
+    assert writer.strategy(KIND)["configured_enabled"] is True
+    assert writer.strategy(KIND)["enabled"] is False
+    assert writer.tick() is None
     assert fixture.source.acquisitions == 1

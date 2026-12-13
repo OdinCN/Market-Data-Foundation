@@ -8,6 +8,7 @@ from market_data_foundation.historical.tdx_etf_list_publication import (
     postgres_etf_list_ledger,
 )
 from market_data_foundation.web.tdx_etf_list_write import EtfListWriter
+from market_data_foundation.web.tdx_etf_pg_journal import PostgresEtfJournal
 
 
 @contextmanager
@@ -19,6 +20,7 @@ def postgres_etf_writer(
     source,
     calendar,
     retained_contract=None,
+    journal_mode="file",
     enabled=False,
 ):
     """Hold legacy and witness ownership locks before touching the journal.
@@ -28,6 +30,7 @@ def postgres_etf_writer(
     drains the worker before releasing ownership. Scheduling stays paused.
     """
     require(enabled is True, "tdx_etf_list_write_opt_in_required")
+    require(journal_mode in {"file", "postgres"}, "tdx_etf_journal_mode")
     scope = postgres_etf_list_ledger(connector, namespace)
     with scope() as ledger:
         owner = ledger.connection
@@ -89,6 +92,10 @@ def postgres_etf_writer(
                 calendar=calendar,
                 capability_enabled=eligible,
                 retained_contract=retained_contract,
+                journal=PostgresEtfJournal(fenced_scope)
+                if journal_mode == "postgres"
+                else None,
+                periodic_enabled=False,
                 enabled=True,
             )
             yield writer
