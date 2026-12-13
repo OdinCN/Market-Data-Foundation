@@ -35,6 +35,9 @@ from market_data_foundation.historical.tdx_roster_verification import (
     absence,
     verify_steps,
 )
+from market_data_foundation.historical.tdx_stock_exchange_status import (
+    load_exchange_status,
+)
 from market_data_foundation.integration.tdx_daily_ingest import native_bar
 from market_data_foundation.storage.tdx_daily_pg import PRIMARY_SOURCE, Batch
 
@@ -166,6 +169,21 @@ def batch_from_pending(pending):
         min(b.trading_day for b in bars),
         max(b.trading_day for b in bars),
     )
+
+
+def listed_window(command, evidence):
+    listed = evidence.get("listing_date")
+    delisted = evidence.get("delist_date")
+    if not listed or not delisted or listed >= delisted:
+        return None
+    start = date.fromisoformat(max(command["start"], listed))
+    end = min(
+        date.fromisoformat(command["end"]),
+        date.fromisoformat(delisted) - timedelta(days=1),
+    )
+    if start <= end:
+        return start, end
+    return None
 
 
 class DailyJobs:
@@ -684,10 +702,13 @@ class DailyJobs:
                 source = None
                 try:
                     roster = None
+                    exchange = None
                     if record["command"]["action"] != "universe":
                         roster = self._daily_roster(record)
                         # Durable even if interrupted before creating the first shard.
                         self.save(record)
+                    if record["command"]["action"] == "init":
+                        exchange = load_exchange_status(datetime.now(UTC))
                     source = self.source_factory(identity)
                     original_request = source.request
 
@@ -703,7 +724,7 @@ class DailyJobs:
                     if record["command"]["action"] == "universe":
                         self._universe(record, source)
                     else:
-                        self._daily(record, source, *roster)
+                        self._daily(record, source, *roster, exchange)
                 except Exception as error:
                     record["state"] = "PARTIAL"
                     record["classification"] = classify(error)
@@ -928,9 +949,18 @@ class DailyJobs:
             else "PARTIAL"
         )
 
-    def _daily(self, record, source, universe, roster_status):
+    def _daily(self, record, source, universe, roster_status, exchange):
         command = record["command"]
-        if not record["steps"]:
+        dated = {(m["market"], m["instrument"]): m for m in universe["members"]}
+        exchange_lifecycle = {}
+        if exchange is not None and exchange.has_delistings:
+            for key, member in dated.items():
+                retained = member.get("evidence", {})
+                evidence = exchange.lifecycle(key, retained)
+                if evidence != retained:
+                    exchange_lifecycle[key] = evidence
+        resuming = bool(record["steps"])
+        if not resuming:
             candidates = (
                 universe["details"].get("directory_only_candidates", [])
                 if roster_status.get("same_day_directory")
@@ -944,6 +974,7 @@ class DailyJobs:
                 and (
                     not m.get("evidence", {}).get("delist_date")
                     or m["evidence"]["delist_date"] > command["start"]
+                    or (m["market"], m["instrument"]) in exchange_lifecycle
                 )
                 and (
                     command["instruments"] is None
@@ -977,32 +1008,55 @@ class DailyJobs:
                 for m in members
             ]
             self.save(record)
-        else:
-            # Older executors selected the entire catalogue for increments.
-            # Reconcile the existing request against dated evidence before
-            # resuming, retaining completed receipts and the original identity.
-            dated = {(m["market"], m["instrument"]): m for m in universe["members"]}
-            for step in record["steps"]:
-                member = dated.get((step["market"], step["instrument"]))
-                if (
-                    step["state"] == "COMPLETE"
-                    or member is None
-                    or step.get("pending") is not None
-                ):
-                    continue
-                evidence = member.get("evidence", {})
-                if (
+        windows = {}
+        calendars = {}
+        # Reconcile resumed shards while retaining committed and pending receipts.
+        for step in record["steps"]:
+            key = step["market"], step["instrument"]
+            if step["state"] == "COMPLETE" or key not in dated:
+                continue
+            evidence = exchange_lifecycle.get(key, dated[key].get("evidence", {}))
+            if (
+                (resuming or key in exchange_lifecycle)
+                and step.get("pending") is None
+                and (
                     (evidence.get("listing_date") or "") > command["end"]
                     or evidence.get("delist_date")
                     and evidence["delist_date"] <= command["start"]
+                )
+            ):
+                step.update(
+                    state="COMPLETE",
+                    boundary="EXCLUDED_BY_EXCHANGE_LIFECYCLE",
+                    scope_snapshot_id=universe["snapshot_id"],
+                )
+                step.pop("classification", None)
+                self.save(record, step)
+            elif command["action"] == "init" and evidence.get("delist_date"):
+                # No trustworthy start for this retired symbol. Never count
+                # the end of the feed as proof of historical coverage.
+                windows[key] = listed_window(command, evidence) or ()
+
+        bounded = [window for window in windows.values() if window]
+        if bounded:
+            cutoff = datetime.now(UTC)
+            unified = self.store.trading_calendar(
+                as_of=cutoff,
+                start=min(start for start, _ in bounded),
+                end=max(end for _, end in bounded),
+            )
+            calendars = {m: {} for m in command["markets"]}
+            for entry in universe["details"].get("calendar", []):
+                if (
+                    entry["market"] in calendars
+                    and datetime.fromisoformat(entry["available_at"]) <= cutoff
                 ):
-                    step.update(
-                        state="COMPLETE",
-                        boundary="EXCLUDED_BY_EXCHANGE_LIFECYCLE",
-                        scope_snapshot_id=universe["snapshot_id"],
+                    calendars[entry["market"]][date.fromisoformat(entry["day"])] = (
+                        entry["is_open"]
                     )
-                    step.pop("classification", None)
-                    self.save(record, step)
+            for calendar in calendars.values():
+                calendar.update(unified)
+
         pending = Queue()
         from itertools import zip_longest
 
@@ -1043,7 +1097,15 @@ class DailyJobs:
                         step = pending.get_nowait()
                     except Empty:
                         break
-                    success = self._collect_step(record, current, step)
+                    key = (step["market"], step["instrument"])
+                    success = self._collect_step(
+                        record,
+                        current,
+                        step,
+                        windows.get(key),
+                        calendars.get(key[0]),
+                        exchange,
+                    )
                     failures = 0 if success else failures + 1
                     if failures >= 3:
                         record["classification"] = (
@@ -1065,8 +1127,63 @@ class DailyJobs:
             else "PARTIAL"
         )
 
-    def _collect_step(self, record, source, step):
+    def _history_coverage(self, step, window, calendar, exchange):
+        if not window:
+            return "tdx_history_lifecycle_insufficient", {}
+        start, end = window
+        cutoff = datetime.now(UTC)
+        bars, suspensions = self.store.daily_history_coverage(
+            market=step["market"],
+            instrument=step["instrument"],
+            start=start,
+            end=end,
+            as_of=cutoff,
+        )
+        if exchange is not None:
+            key = step["market"], step["instrument"]
+            suspensions = [*suspensions, *exchange.suspensions(key, start, end)]
+        suspended_ranges = [
+            (date.fromisoformat(event["start"]), date.fromisoformat(event["end"]))
+            for event in suspensions
+            if event.get("available_at")
+            and datetime.fromisoformat(event["available_at"]) <= cutoff
+        ]
+        days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        expected = {day for day in days if calendar.get(day) is True}
+        unknown = {day for day in days if day.weekday() < 5 and day not in calendar}
+        suspended = {
+            day
+            for day in (expected | unknown) - bars
+            if any(first <= day <= last for first, last in suspended_ranges)
+        }
+        missing = sorted(expected - bars - suspended)
+        unverified = unknown - bars - suspended
+        classification = (
+            "tdx_history_coverage_missing"
+            if missing
+            else "tdx_history_calendar_insufficient"
+            if unverified
+            else None
+        )
+        return classification, dict(
+            start=start.isoformat(),
+            end=end.isoformat(),
+            expected_sessions=len(expected),
+            published_sessions=len(expected & bars),
+            suspended_sessions=len(expected & suspended),
+            missing_sessions=len(missing),
+            first_missing=missing[0].isoformat() if missing else None,
+            last_missing=missing[-1].isoformat() if missing else None,
+            unverified_calendar_days=len(unverified),
+        )
+
+    def _collect_step(self, record, source, step, history_window, calendar, exchange):
         command = record["command"]
+        if step["state"] == "PARTIAL" and step.get("history_coverage"):
+            # A terminal page may have omitted dates anywhere in the window.
+            step.update(offset=0, previous_oldest=None, previous_page=None)
+            step.pop("history_coverage")
+            step.pop("boundary", None)
         step["state"] = "RUNNING"
         self.save(record, step)
         try:
@@ -1089,8 +1206,12 @@ class DailyJobs:
                         sha256=outcome["sha256"],
                         admitted_at=now(),
                         batch_id="p0-" + outcome["row"]["request"]["id"],
-                        start=command["start"],
-                        end=command["end"],
+                        start=history_window[0].isoformat()
+                        if history_window
+                        else command["start"],
+                        end=history_window[1].isoformat()
+                        if history_window
+                        else command["end"],
                     )
                     if outcome.get("retained"):
                         record["retained_responses"] = (
@@ -1125,10 +1246,24 @@ class DailyJobs:
                     or step["previous_oldest"] in days,
                     "tdx_moving_page_boundary",
                 )
+                boundary = None
+                if len(rows) < raw["request"]["count"]:
+                    boundary = (
+                        "SOURCE_EMPTY_NO_HISTORY_AVAILABLE"
+                        if not step["rows"] and batch is None
+                        else "SOURCE_EXHAUSTED_LISTING_UNKNOWN"
+                    )
+                elif days[0] <= command["start"]:
+                    boundary = "REQUESTED_WINDOW_REACHED"
+                # Keep the retained page pending until both the write and any
+                # terminal coverage read have succeeded.
+                result = self.store.write(batch) if batch else None
+                assessment = (
+                    self._history_coverage(step, history_window, calendar, exchange)
+                    if boundary and history_window is not None
+                    else None
+                )
                 if batch:
-                    result = self.store.write(
-                        batch
-                    )  # Unknown commit leaves pending for exact replay.
                     for k in ("new", "unchanged", "changed", "blocked"):
                         step["counts"][k] += getattr(result, k)
                     step["counts"]["replays"] += int(result.replay)
@@ -1144,18 +1279,18 @@ class DailyJobs:
                 step["previous_oldest"] = min(days) if days else step["previous_oldest"]
                 step["pending"] = None
                 step.pop("classification", None)
-                if len(rows) < raw["request"]["count"]:
+                if boundary:
                     step["state"] = "COMPLETE"
-                    step["boundary"] = (
-                        "SOURCE_EMPTY_NO_HISTORY_AVAILABLE"
-                        if not step["rows"]
-                        else "SOURCE_EXHAUSTED_LISTING_UNKNOWN"
-                    )
-                    self.save(record, step)
-                    break
-                if days[0] <= command["start"]:
-                    step["state"] = "COMPLETE"
-                    step["boundary"] = "REQUESTED_WINDOW_REACHED"
+                    step["boundary"] = boundary
+                    if assessment:
+                        classification, evidence = assessment
+                        step["history_coverage"] = dict(
+                            evidence, source_boundary=boundary
+                        )
+                        if classification:
+                            step.update(state="PARTIAL", classification=classification)
+                        else:
+                            step["boundary"] = "HISTORY_COVERED"
                     self.save(record, step)
                     break
                 step["offset"] += raw["request"]["count"] - 1
