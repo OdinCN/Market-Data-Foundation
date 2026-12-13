@@ -362,35 +362,63 @@ class StockWeeklyProjector:
         return name
 
     def drain(self, *, limit=4):
-        """Build a bounded batch of weeks invalidated by daily publications."""
+        """Refresh weeks with stale daily inputs, roster, or calendar context."""
         require(type(limit) is int and 1 <= limit <= 20, "tdx_weekly_refresh_limit")
-        with self.store.connector() as conn:
-            weeks = conn.execute(
-                """WITH changed_clocks AS (
-                    SELECT week_start, available_at
-                    FROM mdf_tdx_daily.stock_weekly_daily_changes
-                    WHERE available_at IS NOT NULL
-                    UNION ALL
-                    SELECT d.week_start,p.available_at
-                    FROM mdf_tdx_daily.stock_weekly_daily_changes d
-                    JOIN mdf_tdx_daily.p0_visible_batch_publications p
-                      USING (source,batch_id)
-                    WHERE d.available_at IS NULL
-                ), changed AS (
-                    SELECT week_start,max(available_at) AS last_change
-                    FROM changed_clocks
-                    WHERE available_at <= statement_timestamp() GROUP BY week_start
-                )
-                SELECT c.week_start FROM changed c
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM mdf_tdx_daily.stock_derived_weekly_generation g
-                    WHERE g.week_start=c.week_start AND g.source_cutoff>=c.last_change
-                      AND mdf_tdx_daily.kline_visible_at(
-                        'stock-derived-weekly',g.version,NULL) IS NOT NULL
-                ) ORDER BY c.week_start DESC LIMIT %s""",
-                (limit,),
+        pending = []
+        with (
+            self.store.connector() as conn,
+            conn.transaction(),
+            conn.cursor(row_factory=dict_row) as cur,
+        ):
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            # Keep the clock, candidate weeks, and their validity in one snapshot.
+            cutoff = cur.execute("SELECT transaction_timestamp() AS now").fetchone()[
+                "now"
+            ]
+            if not installed(conn):
+                return []
+            floor = cur.execute(
+                "SELECT mdf_tdx_daily.kline_visible_at(%s,%s,NULL) AS floor",
+                (FAMILY, TRACKING_VERSION),
+            ).fetchone()["floor"]
+            if floor is None or cutoff < floor:
+                return []
+            weeks = cur.execute(
+                """SELECT week_start FROM mdf_tdx_daily.stock_weekly_daily_changes
+                WHERE available_at <= %(cutoff)s
+                UNION
+                SELECT d.week_start FROM mdf_tdx_daily.stock_weekly_daily_changes d
+                JOIN mdf_tdx_daily.p0_visible_batch_publications p
+                  USING (source,batch_id)
+                WHERE d.available_at IS NULL AND p.available_at <= %(cutoff)s
+                UNION
+                SELECT week_start FROM mdf_tdx_daily.stock_derived_weekly_generation
+                WHERE source_cutoff <= %(cutoff)s
+                  AND mdf_tdx_daily.kline_visible_at(
+                    'stock-derived-weekly',version,NULL) <= %(cutoff)s
+                ORDER BY week_start DESC""",
+                dict(cutoff=cutoff),
             ).fetchall()
-        return [
-            dict(week_start=week.isoformat(), projection=self.refresh(week))
-            for (week,) in weeks
-        ]
+            for row in weeks:
+                week = row["week_start"]
+                context = self._context(
+                    week, cutoff, None, with_members=False, connection=conn
+                )
+                if (
+                    context is not None
+                    and self._generation(
+                        cur, week_start=week, cutoff=cutoff, scope=context[0]
+                    )
+                    is None
+                ):
+                    pending.append(week)
+
+        # Recheck on the writer's own snapshot after releasing the inspection one.
+        rebuilt = []
+        for week in pending:
+            projection = self.refresh(week)
+            if projection is not None:
+                rebuilt.append(dict(week_start=week.isoformat(), projection=projection))
+                if len(rebuilt) == limit:
+                    break
+        return rebuilt

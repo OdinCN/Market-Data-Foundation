@@ -1,4 +1,4 @@
-"""Commit and correction coverage on a disposable local PostgreSQL database."""
+"""Daily and context invalidation on a disposable local PostgreSQL database."""
 
 import os
 from datetime import UTC, date, datetime, timedelta
@@ -29,15 +29,7 @@ from market_data_foundation.storage.tdx_stock_weekly_derived import (
 pytestmark = pytest.mark.postgres_integration
 
 
-class CalendarFixtureStore(PgStore):
-    def trading_calendar(self, *, as_of, start, end):
-        days = (
-            start + timedelta(days=index) for index in range((end - start).days + 1)
-        )
-        return {day: day.weekday() < 5 for day in days}
-
-
-def test_projection_fails_closed_until_corrected_week_uses_the_new_source_commit():
+def test_drain_rebuilds_daily_roster_and_calendar_revisions():
     dsn = os.getenv("MDF_TDX_DERIVED_WEEKLY_TEST_DSN")
     if not dsn:
         pytest.skip("requires a disposable local PostgreSQL cluster")
@@ -49,10 +41,15 @@ def test_projection_fails_closed_until_corrected_week_uses_the_new_source_commit
         return conn
 
     week = date(2025, 11, 17)
-    store = CalendarFixtureStore(connector)
+    older_week = week - timedelta(weeks=1)
+    newer_week = week + timedelta(weeks=1)
+    calendar_schema = "mdf_tdx_p0_test_0123456789ab"
+    base_holidays = {date(2025, 1, 1)}
+    calendar_evidence = {"source": "sse_annual_notice"}
+    store = PgStore(connector, calendar_schema=calendar_schema)
     projection = StockWeeklyProjector(store)
 
-    def publish(name, changed=False):
+    def publish(week, name, *, changed=False):
         clock = datetime.now(UTC)
         last_day = week + timedelta(days=4)
         first = Bar(1, "605255", week, (1000, 1000, 1000, 1000, 0, 0))
@@ -99,42 +96,59 @@ def test_projection_fails_closed_until_corrected_week_uses_the_new_source_commit
             )
         return visible_at
 
+    def publish_roster(week, name, instrument="605255"):
+        clock = datetime.now(UTC)
+        friday = (week + timedelta(days=4)).isoformat()
+        store.save_universe(
+            dict(
+                snapshot_id=name,
+                observed_at=clock,
+                available_at=clock,
+                details={
+                    "markets": [{"state": "COMPLETE"}] * 3,
+                    "valid_through": friday,
+                },
+                members=[
+                    dict(
+                        market=1,
+                        instrument=instrument,
+                        name="fixture",
+                        evidence={
+                            "listing_date": "2020-01-01",
+                            "valid_through": friday,
+                        },
+                    )
+                ],
+            )
+        )
+        return clock
+
     with connector() as owner:
         for filename in ("001_current.sql", "006_p0.sql", "007_p0_publication.sql"):
             owner.execute((SQL_DIR / filename).read_text())
         install_publication_visibility(owner)
+        owner.execute(f"CREATE SCHEMA {calendar_schema}")
+        owner.execute(
+            (SQL_DIR / "010_trading_calendar.sql")
+            .read_text()
+            .replace(P0_SCHEMA, calendar_schema)
+        )
         assert projection.read(week, datetime.now(UTC)) is None
+        assert projection.drain(limit=1) == []
         install(owner)
         install(owner)
+    assert projection.drain(limit=1) == []
     with pytest.raises(
         ContractError, match="tdx_stock_derived_weekly_before_change_tracking"
     ):
         projection.refresh(week, source_cutoff=datetime(2025, 11, 22, tzinfo=UTC))
-    store.save_universe(
-        dict(
-            snapshot_id="weekly-fixture",
-            observed_at=datetime(2025, 11, 18, tzinfo=UTC),
-            available_at=datetime(2025, 11, 18, tzinfo=UTC),
-            details={
-                "markets": [{"state": "COMPLETE"}] * 3,
-                "valid_through": "2025-11-21",
-            },
-            members=[
-                dict(
-                    market=1,
-                    instrument="605255",
-                    name="fixture",
-                    evidence={
-                        "listing_date": "2020-01-01",
-                        "valid_through": "2025-11-21",
-                    },
-                )
-            ],
-        )
-    )
-    old_source = publish("weekly-old-batch")
+    assert store.save_trading_calendar(2025, base_holidays, calendar_evidence)[1]
+    publish_roster(week, "weekly-fixture")
+    old_source = publish(week, "weekly-old-batch")
     assert projection.read(week, old_source) is None
-    first = projection.refresh(week)
+    [first_result] = projection.drain(limit=1)
+    assert first_result["week_start"] == week.isoformat()
+    first = first_result["projection"]
     original = projection.read(week, first["published_at"])
     assert original["total"] == 1
     assert original["rows"][0]["open"] == 2000
@@ -143,15 +157,52 @@ def test_projection_fails_closed_until_corrected_week_uses_the_new_source_commit
     assert projection.refresh(week)["version"] == first["version"]
     assert projection.drain() == []
 
-    unchanged = publish("weekly-unchanged-batch")
+    publish_roster(newer_week, "newer-fixture")
+    publish(newer_week, "weekly-newer-batch")
+    newer = projection.refresh(newer_week)
+    unchanged = publish(week, "weekly-unchanged-batch")
     assert projection.read(week, unchanged)["version"] == first["version"]
-    corrected = publish("weekly-corrected-batch", changed=True)
+    corrected = publish(week, "weekly-corrected-batch", changed=True)
     assert projection.read(week, corrected) is None
     assert projection.read(week, first["published_at"]) == original
-    [result] = projection.drain()
+    [result] = projection.drain(limit=1)
+    assert result["week_start"] == week.isoformat()
     refreshed = result["projection"]
     replacement = projection.read(week, refreshed["published_at"])
     assert replacement["rows"][0]["high"] == 4000
     assert replacement["rows"][0]["close"] == 3600
     assert replacement["version"] != first["version"]
     assert projection.read(week, first["published_at"]) == original
+
+    # This older week has a generation but has never had tracked daily changes.
+    publish_roster(older_week, "older-roster")
+    older = projection.refresh(older_week)
+    prior = projection.read(older_week, older["published_at"])
+    assert prior["rows"][0]["instrument"] == "605255"
+    roster_clock = publish_roster(older_week, "revised-roster", "605256")
+    assert projection.read(older_week, roster_clock) is None
+    assert projection.read(newer_week, roster_clock)["version"] == newer["version"]
+    [roster_result] = projection.drain(limit=1)
+    assert roster_result["week_start"] == older_week.isoformat()
+    roster_receipt = roster_result["projection"]
+    with_roster = projection.read(older_week, roster_receipt["published_at"])
+    assert with_roster["scope"]["snapshot_id"] == "revised-roster"
+    assert with_roster["rows"][0]["instrument"] == "605256"
+    assert projection.read(older_week, older["published_at"]) == prior
+    assert projection.drain(limit=1) == []
+
+    calendar_clock, changed = store.save_trading_calendar(
+        2025, base_holidays | {older_week}, calendar_evidence
+    )
+    assert changed
+    assert projection.read(older_week, calendar_clock) is None
+    assert projection.read(newer_week, calendar_clock)["version"] == newer["version"]
+    [calendar_result] = projection.drain(limit=1)
+    assert calendar_result["week_start"] == older_week.isoformat()
+    with_calendar = projection.read(
+        older_week, calendar_result["projection"]["published_at"]
+    )
+    assert with_calendar["scope"]["sessions"] == with_roster["scope"]["sessions"][1:]
+    assert with_calendar["scope"]["snapshot_id"] == "revised-roster"
+    assert projection.read(older_week, roster_receipt["published_at"]) == with_roster
+    assert projection.drain(limit=1) == []
