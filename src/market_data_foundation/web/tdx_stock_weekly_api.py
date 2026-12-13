@@ -1,7 +1,7 @@
 """Public local read routes for retained native stock weeks."""
 
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 from fastapi import APIRouter, Request
 from fastapi.encoders import jsonable_encoder
@@ -12,6 +12,10 @@ from market_data_foundation.historical.tdx_stock_weekly import (
     INVALID,
     PERIODS,
     legacy_weekly_result,
+)
+from market_data_foundation.historical.tdx_stock_weekly_daily import (
+    DailyStockWeekly,
+    stock_weekly_projection,
 )
 
 PREFIX = "/api/r5/tdx/stock/weekly"
@@ -159,7 +163,11 @@ def validate_legacy_weekly(q, family, fields):
 
 def parameters(request, method, *, legacy=False):
     q = request.query_params
-    fields = QUERY if method == "query" else INSTRUMENTS
+    fields = (
+        (QUERY if legacy else QUERY | {"weekly_source"})
+        if method == "query"
+        else (INSTRUMENTS | {"source"})
+    )
     if legacy:
         validate_legacy_weekly(q, "stock", fields)
     require(
@@ -171,6 +179,8 @@ def parameters(request, method, *, legacy=False):
     )
     values = dict(q)
     require(values.get("period", "1w") in PERIODS, INVALID)
+    require(values.get("weekly_source", "auto") in {"auto", "native"}, INVALID)
+    require(values.get("source", "native") in {"daily", "native"}, INVALID)
     if "market" in values:
         require(values["market"] in ("0", "1", "2"), INVALID)
         values["market"] = int(values["market"])
@@ -202,7 +212,24 @@ def parameters(request, method, *, legacy=False):
     return values
 
 
-def _read(request, read_session, method, *, legacy=False):
+def daily_weekly_store(runtime):
+    if runtime is not None and runtime.options.allow_read:
+        store = getattr(runtime, "store", None)
+        if callable(getattr(store, "weekly_daily_inputs", None)):
+            return store
+    return None
+
+
+def _read(
+    request,
+    read_session,
+    method,
+    *,
+    legacy=False,
+    daily_store=None,
+    materialized_read=None,
+    materialized_active_from=None,
+):
     try:
         values = parameters(request, method, legacy=legacy)
     except (ContractError, ValueError) as error:
@@ -218,15 +245,43 @@ def _read(request, read_session, method, *, legacy=False):
             ),
             400,
         )
-    if read_session is None:
-        return response(
-            dict(
-                classification="tdx_stock_weekly_reader_not_assembled",
-                provider_requests=0,
-            ),
-            503,
-        )
     try:
+        weekly_source = values.pop("weekly_source", "auto")
+        picker_source = values.pop("source", "native")
+        if not legacy and values.get("version") is None:
+            if method == "instruments" and picker_source == "daily":
+                if daily_store is None:
+                    return response(
+                        dict(
+                            classification="tdx_stock_daily_reader_not_assembled",
+                            provider_requests=0,
+                        ),
+                        503,
+                    )
+                return response(DailyStockWeekly(daily_store).instruments(**values))
+            if method == "query" and weekly_source == "auto":
+                if values.get("instrument") is not None and daily_store is not None:
+                    reader = DailyStockWeekly(daily_store, native_session=read_session)
+                    return response(reader.query(**values))
+                if (
+                    values.get("instrument") is None
+                    and materialized_active_from is not None
+                ):
+                    now = datetime.now(UTC)
+                    if (values.get("as_of") or now) >= materialized_active_from:
+                        section = stock_weekly_projection(
+                            materialized_read, values, now
+                        )
+                        if section is not None:
+                            return response(section)
+        if read_session is None:
+            return response(
+                dict(
+                    classification="tdx_stock_weekly_reader_not_assembled",
+                    provider_requests=0,
+                ),
+                503,
+            )
         with read_session() as reader:
             result = getattr(reader, method)(
                 **values, **({"include_retained_evidence": True} if legacy else {})
@@ -246,11 +301,25 @@ def _read(request, read_session, method, *, legacy=False):
     )
 
 
-def stock_weekly_query(request, read_session):
-    return _read(request, read_session, "query")
+def stock_weekly_query(
+    request,
+    read_session,
+    *,
+    daily_store=None,
+    materialized_read=None,
+    materialized_active_from=None,
+):
+    return _read(
+        request,
+        read_session,
+        "query",
+        daily_store=daily_store,
+        materialized_read=materialized_read,
+        materialized_active_from=materialized_active_from,
+    )
 
 
-def stock_weekly_router(*, read_session=None):
+def stock_weekly_router(*, read_session=None, daily_runtime=None):
     router = APIRouter(prefix=PREFIX, tags=["tdx-stock-weekly-local"])
 
     @router.get("/query", responses={422: WEEKLY_VALIDATION_RESPONSE})
@@ -259,7 +328,12 @@ def stock_weekly_router(*, read_session=None):
 
     @router.get("/instruments", responses={422: WEEKLY_VALIDATION_RESPONSE})
     def instruments(request: Request):
-        return _read(request, read_session, "instruments")
+        return _read(
+            request,
+            read_session,
+            "instruments",
+            daily_store=daily_weekly_store(daily_runtime),
+        )
 
     @router.get("/help", responses={422: WEEKLY_VALIDATION_RESPONSE})
     def help():

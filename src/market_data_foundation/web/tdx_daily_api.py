@@ -234,7 +234,21 @@ def tdx_job_listing(jobs, *, roster=False):
     )
 
 
-def tdx_router(runtime=None, *, stock_weekly_read_session=None, readonly_profile=False):
+def tdx_router(
+    runtime=None,
+    *,
+    stock_weekly_read_session=None,
+    stock_weekly_materialized=None,
+    stock_weekly_projection_active_from: datetime | None = None,
+    readonly_profile=False,
+):
+    if stock_weekly_projection_active_from is not None:
+        require(
+            isinstance(stock_weekly_projection_active_from, datetime)
+            and stock_weekly_projection_active_from.utcoffset() is not None
+            and callable(stock_weekly_materialized),
+            "tdx_stock_weekly_projection_binding",
+        )
     fail = tdx_failure
     router = APIRouter(prefix=PREFIX, tags=["tdx-stock-daily"])
 
@@ -319,10 +333,17 @@ def tdx_router(runtime=None, *, stock_weekly_read_session=None, readonly_profile
     def query(request: Request):
         if request.query_params.get("period") in {"1w", "week"}:
             from market_data_foundation.web.tdx_stock_weekly_api import (
+                daily_weekly_store,
                 stock_weekly_query,
             )
 
-            return stock_weekly_query(request, stock_weekly_read_session)
+            return stock_weekly_query(
+                request,
+                stock_weekly_read_session,
+                daily_store=daily_weekly_store(runtime),
+                materialized_read=stock_weekly_materialized,
+                materialized_active_from=stock_weekly_projection_active_from,
+            )
         try:
             ready()
             parameters(

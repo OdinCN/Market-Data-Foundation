@@ -61,7 +61,8 @@ type Bar = Member & {
   native_price_unit?: string | null;
   native_volume_unit?: string | null;
   native_amount_unit?: string | null;
-  storage?: "temporary" | "local" | "published";
+  storage?: "temporary" | "local" | "published" | "persisted" | "derived";
+  source_mode?: "derived_daily" | "native_retained";
   version: string | null;
   available_at: string | null;
   snapshot_available_at?: string | null;
@@ -88,6 +89,8 @@ type Result = Pins & {
   provider_requests: number;
   local_only: boolean;
   readthrough?: Readthrough;
+  projection_state?: "ready" | "missing_or_stale" | "unbound";
+  projection_version?: string;
   provider_requests_complete?: boolean;
   calendar: {
     open_sessions: number;
@@ -108,10 +111,10 @@ function matches(data: Pins, params: URLSearchParams) {
     (!params.has("version") || data.version === params.get("version"))
   );
 }
-function pin(params: URLSearchParams, data: Pins) {
+function pin(params: URLSearchParams, data: Pins, includeVersion = true) {
   params.set("as_of", data.as_of);
   params.set("catalog_version", data.catalog_version);
-  if (data.version) params.set("version", data.version);
+  if (includeVersion && data.version) params.set("version", data.version);
 }
 function validDate(value: string) {
   return (
@@ -238,7 +241,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   if (member && picker) {
     params.set("market", String(member.market));
     params.set("instrument", member.instrument);
-    if (!sourceEnabled) pin(params, picker);
+    if (!sourceEnabled) pin(params, picker, period !== "1w" || !!routeVersion);
   }
   if (mode === "range") {
     params.set("start", start);
@@ -570,13 +573,19 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
       {result && view === "table" && (
         <>
           <p role="status">
-            {result.readthrough
-              ? sourceStatus(result.readthrough)
-              : sourceEnabled
-                ? "本次按本地返回"
-                : result.rows.length
-                  ? "本地留存观测；范围完整性未核实"
-                  : "本地缺口：没有符合条件的已发布行情"}{" "}
+            {result.projection_state === "ready"
+              ? "本地派生周截面"
+              : result.projection_state === "missing_or_stale"
+                ? "本周预计算待刷新，当前显示原生留存"
+                : result.projection_state === "unbound"
+                  ? "预计算刷新尚未接入，当前显示原生留存"
+                  : result.readthrough
+                    ? sourceStatus(result.readthrough)
+                    : sourceEnabled
+                      ? "本次按本地返回"
+                      : result.rows.length
+                        ? "本地留存观测；范围完整性未核实"
+                        : "本地缺口：没有符合条件的已发布行情"}{" "}
             · 来源请求{" "}
             {result.provider_requests_complete === false
               ? result.provider_requests > 0
@@ -590,7 +599,8 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
             <code>{result.catalog_version}</code> ·{" "}
             {period === "1w" ? "本地周发布版本" : "限定发布版本"}{" "}
             <code>
-              {result.version ??
+              {result.projection_version ??
+                result.version ??
                 (period === "1w" ? "未发布" : "跨发布，见逐行版本")}
             </code>
           </p>
@@ -646,7 +656,11 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
                         : row.is_final === false
                           ? "未收周"
                           : "待核实",
-                      row.storage === "temporary" ? "临时回源" : "本地留存",
+                      row.source_mode === "derived_daily"
+                        ? "日 K 合成"
+                        : row.storage === "temporary"
+                          ? "临时回源"
+                          : "原生周 K",
                     ]
                   : [row.trading_day]),
                 ...["open", "high", "low", "close"].map(

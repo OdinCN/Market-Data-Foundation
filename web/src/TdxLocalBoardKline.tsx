@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   CompactTable,
   HttpExchangePanel,
@@ -78,9 +78,15 @@ type Bar = {
   week_start?: string | null;
   week_end?: string | null;
   source_native_day?: string | null;
+  source_trading_day?: string | null;
+  source_mode?: "derived_daily" | "native_retained";
   is_final?: boolean | null;
 };
-type Result = Page<Bar> & { local_only: boolean };
+type Result = Page<Bar> & {
+  local_only: boolean;
+  projection_state?: "ready" | "missing_or_stale" | "unbound";
+  projection_version?: string;
+};
 
 function validDate(date: string) {
   return (
@@ -121,7 +127,9 @@ function BarTable({ data }: { data: Result }) {
       headers={[
         "板块",
         "原生行情代码",
-        ...(weekly ? ["周开始", "周结束", "来源日期", "周线状态"] : ["交易日"]),
+        ...(weekly
+          ? ["周开始", "周结束", "来源日期", "周线状态", "数据来源"]
+          : ["交易日"]),
         "开盘（点）",
         "最高（点）",
         "最低（点）",
@@ -140,8 +148,11 @@ function BarTable({ data }: { data: Result }) {
           ? [
               row.week_start ?? "—",
               row.week_end ?? "—",
-              row.source_native_day ?? row.trading_day,
+              row.source_trading_day ??
+                row.source_native_day ??
+                row.trading_day,
               row.is_final === false ? "未完成" : row.is_final ? "已完成" : "—",
+              row.source_mode === "derived_daily" ? "日 K 合成" : "原生周 K",
             ]
           : [row.trading_day]),
         row.prices?.open ?? "—",
@@ -282,7 +293,7 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
         (mode === "latest" ||
           (validDate(start) && validDate(end) && start <= end)));
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     active.current?.abort();
     setBusy(false);
     setError("");
@@ -566,7 +577,11 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
             </div>
             <div>
               <dt>行情发布</dt>
-              <dd>{result.version || result.snapshot_id || "见逐行发布"}</dd>
+              <dd>
+                {result.projection_version
+                  ? `派生 ${result.projection_version}`
+                  : result.version || result.snapshot_id || "见逐行发布"}
+              </dd>
             </div>
             <div>
               <dt>查询截止</dt>
@@ -577,6 +592,12 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
               <dd>{result.provider_requests}</dd>
             </div>
           </dl>
+          {result.projection_state === "missing_or_stale" && (
+            <p role="status">本周预计算待刷新，当前显示原生留存。</p>
+          )}
+          {result.projection_state === "unbound" && (
+            <p role="status">预计算刷新尚未接入，当前显示原生留存。</p>
+          )}
           {!result.rows.length && <p role="status">本地无符合条件的 K 线</p>}
           {view === "table" && result.rows.length > 0 && (
             <BarTable data={result} />

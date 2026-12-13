@@ -54,7 +54,8 @@ HELP = dict(
         weekly_compatibility=WEEKLY + "/query",
     ),
     query_parameters=dict(
-        period="1d/day（默认日 K）；1w/week（原生周 K）",
+        period="1d/day（默认日 K）；1w/week（周 K）",
+        weekly_source="单标默认 auto，从可见日线合成；native 读取原生留存。",
         market="0=深市，1=沪市；instrument 必须同时带 market",
         instrument="六位 ETF 代码；省略时为本地行情横截面，不证明历史全市场成员",
         start_end=(
@@ -115,7 +116,14 @@ def etf_kline_router(*, read_session=None, weekly_readthrough=None, strategy_pat
                 validate_legacy_weekly(q, "etf", QUERY)
             require(
                 all(
-                    k in (PICKER if method == "instruments" else QUERY)
+                    k
+                    in (
+                        PICKER
+                        if method == "instruments"
+                        else QUERY
+                        if legacy
+                        else QUERY | {"weekly_source"}
+                    )
                     and len(q.getlist(k)) == 1
                     and (q[k] or k == "search")
                     for k in q

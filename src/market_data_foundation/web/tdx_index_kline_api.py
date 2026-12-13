@@ -37,6 +37,7 @@ QUERY = PINS | {
     "offset",
     "local_only",
     "mode",
+    "weekly_source",
 }
 LEGACY_PINS = {"as_of", "version", "coverage_snapshot_id"}
 ROSTER_QUOTE = {
@@ -90,6 +91,9 @@ DAILY_HELP = dict(
     qualification=QUALIFICATION,
     endpoints={k: DAILY + "/" + k for k in ("query", "help", "status", "quote-routes")},
     unified_query=PREFIX + "/query",
+    modern_weekly_source=(
+        "单指数 auto（默认日 K 合成，缺日可读留存原生）或 native（原生留存）"
+    ),
     retained_route_query=dict(
         security_id="index:<market>:<code> 或 tdx-ex:<market>:<category>:<code>",
         period="1d/day 或 1w/week，按已发布留存",
@@ -160,6 +164,7 @@ def query(service, params):
         day=iso_date(params["date"]) if "date" in params else None,
         limit=int(params.get("limit", "100")),
         offset=int(params.get("offset", "0")),
+        weekly_source=params.get("weekly_source", "auto"),
         **pins,
     )
 

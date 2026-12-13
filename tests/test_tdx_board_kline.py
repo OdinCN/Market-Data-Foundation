@@ -362,11 +362,13 @@ def test_week_query_accepts_day_as_single_date_without_changing_catalog_cutoff(p
     store = Mock()
     store.catalog.return_value = BOARD_VERSION
     store.selected_version.return_value = WEEK_VERSION
+    store.projected_week.return_value = None
     store.bars.return_value = {"rows": [], "total": 0}
     service = BoardKline(store, lambda: cutoff)
 
     result = service.query(period=period, day=day, start=day, as_of=cutoff)
     assert result["snapshot_id"] == WEEK_VERSION
+    assert result["projection_state"] == "missing_or_stale"
     store.catalog.assert_called_once_with(cutoff, None, None)
     assert store.bars.call_args.kwargs["start"] == day
     assert store.bars.call_args.kwargs["end"] == day

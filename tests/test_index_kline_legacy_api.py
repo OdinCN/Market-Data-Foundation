@@ -199,6 +199,7 @@ class CatalogFixture:
 
 class Reader(IndexKline):
     def __init__(self):
+        self.daily_derivation_enabled = True  # Simulated qualification, no live IO.
         self.conn = object()
         self.store = RetainedFixture()
         self.catalog = CatalogFixture()
@@ -383,6 +384,128 @@ def test_market_cross_section_and_pinned_page_do_not_switch_snapshot(runtime):
     assert tuple(reader.calls[-1][2:]) == (NOW, "directory-current", "coverage-current")
     status, day = invoke(router, DAILY + "/query", dict(day=FRI, market=0))
     assert status == 200 and [r["security_id"] for r in day["rows"]] == [SZ]
+
+
+def test_modern_index_week_derives_visible_day_rows_and_preserves_native_pin(runtime):
+    router, reader = runtime
+    reader.store.rows += [
+        dict(row(MON), open=Decimal("100.000"), low=Decimal("99.000")),
+        row(MON + timedelta(days=1)),
+    ]
+    params = dict(
+        period="1w", official_id=SSE, start=MON - timedelta(days=7), end=FRI, limit=1
+    )
+    status, first = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and first["total"] == 2 and first["next_offset"] == 1
+    (bar,) = first["rows"]
+    assert bar["source_mode"] == bar["source"] == "derived_daily"
+    assert (bar["week_start"], bar["week_end"], bar["source_date"]) == (
+        str(MON),
+        str(FRI),
+        str(FRI),
+    )
+    assert (bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"]) == (
+        100,
+        129,
+        99,
+        127.025,
+        505,
+    )
+    assert bar["is_complete"] is True
+    assert bar["version"] is bar["raw_sha256"] is bar["evidence_ref"] is None
+    assert bar["input_versions"] == ["v-new", "v-old"]
+
+    reader.head += timedelta(days=1)
+    reader.store.rows.append(dict(row(MON, available=reader.head), open=Decimal("90")))
+    fixed = dict(
+        as_of=first["as_of"],
+        catalog_snapshot_id=first["snapshot_id"],
+        coverage_snapshot_id=first["coverage_snapshot_id"],
+    )
+    status, replay = invoke(router, PREFIX + "/query", params | fixed)
+    assert status == 200 and replay == first
+    status, second = invoke(router, PREFIX + "/query", params | fixed | dict(offset=1))
+    assert status == 200 and second["total"] == 2 and second["next_offset"] is None
+    assert second["rows"][0]["source_mode"] == "native_retained"
+    status, native = invoke(
+        router, PREFIX + "/query", params | fixed | dict(weekly_source="native")
+    )
+    assert status == 200 and native["rows"][0]["raw_sha256"] == "a" * 64
+    assert native["rows"][0]["open"] == 123.041
+
+
+def test_latest_modern_single_index_keeps_unknown_activity_and_partial_week(runtime):
+    router, _ = runtime
+    params = dict(period="1w", mode="latest", official_id=CSI, as_of=NOW.isoformat())
+    status, latest = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and latest["coverage_status"] == "partial"
+    (bar,) = latest["rows"]
+    assert bar["source_mode"] == "derived_daily" and bar["is_complete"] is False
+    assert bar["volume"] is bar["amount"] is None
+    assert bar["source_date"] == str(WED)
+    status, rejected = invoke(
+        router, PREFIX + "/query", params | dict(weekly_source="anything")
+    )
+    assert status == 400 and rejected["classification"] == "tdx_index_weekly_source"
+
+
+def test_unqualified_daily_projection_preserves_the_existing_weekly_read(runtime):
+    router, reader = runtime
+    reader.daily_derivation_enabled = False
+    params = dict(period="1w", official_id=SSE, start=MON, end=FRI)
+    status, unbound = invoke(router, PREFIX + "/query", params)
+    native_status, native = invoke(
+        router, PREFIX + "/query", params | dict(weekly_source="native")
+    )
+    assert status == native_status == 200
+    assert unbound == native
+    assert all(call[0] == "1w" for call in reader.calls)
+
+
+def test_modern_index_cross_section_reads_materialized_week_and_keeps_raw_opt_in(
+    runtime,
+):
+    router, reader = runtime
+
+    class Projection:
+        ready = True
+
+        def tracking_bound(self, family):
+            return family == "index"
+
+        def read_at(self, connection, family, week, cutoff, **pins):
+            assert family == "index" and week.weekday() == 0 and cutoff == NOW
+            assert pins["catalog_version"] == "directory-current"
+            assert pins["coverage_version"] == "coverage-current"
+            if not self.ready:
+                return None
+            return dict(
+                rows=[dict(week_start=week, week_end=FRI, source_mode="derived_daily")],
+                version="projected",
+                published_at=NOW,
+                source_cutoff=NOW - timedelta(microseconds=1),
+                total=1,
+                next_offset=None,
+                scope={"state": "LOCAL_OBSERVATIONS_ONLY"},
+            )
+
+    marker = Projection()
+    params = dict(period="1w", mode="cross-section", date=FRI, as_of=NOW.isoformat())
+    status, unbound = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and unbound["projection_state"] == "unbound"
+    reader.weekly_projection = marker
+    status, result = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and result["projection_state"] == "ready"
+    assert (
+        result["projection_version"] == "projected" and result["provider_requests"] == 0
+    )
+    status, original = invoke(
+        router, PREFIX + "/query", params | dict(weekly_source="native")
+    )
+    assert status == 200 and "projection_state" not in original
+    marker.ready = False
+    status, fallback = invoke(router, PREFIX + "/query", params)
+    assert status == 200 and fallback["projection_state"] == "missing_or_stale"
 
 
 @pytest.mark.parametrize(

@@ -21,11 +21,12 @@ import type { FamilyProps } from "./RuntimeFamily";
 import { tdxLatestClosedDay } from "./TdxDailyWorkbench";
 import { useVisiblePolling } from "./useVisiblePolling";
 
-const title = "沪深北 A 股原生周 K 线";
+const title = "沪深北 A 股周 K 线";
 const prefix = "/api/r5/tdx/stock/weekly";
 const queryPath = "/api/r5/tdx/daily/query";
 const markets = ["深市", "沪市", "北交所"];
 type Mode = "range" | "latest" | "cross";
+type WeeklySource = "auto" | "native";
 type Pins = {
   as_of: string;
   version: string | null;
@@ -57,6 +58,8 @@ type Bar = Member & {
   is_final?: boolean | null;
   is_complete?: boolean | null;
   bar_state?: string | null;
+  source?: string | null;
+  coverage_state?: string | null;
   received_at?: string | null;
   received_at_raw?: string | null;
   first_available_at?: string | null;
@@ -77,7 +80,10 @@ type Bar = Member & {
   native_volume_unit?: string | null;
   native_amount_unit?: string | null;
 };
-type Result = Page<Bar> & { local_only: boolean };
+type Result = Page<Bar> & {
+  local_only: boolean;
+  coverage?: { state?: string } | null;
+};
 
 const identity = (row: Member) => String(row.market) + ":" + row.instrument;
 
@@ -111,7 +117,9 @@ function BarEvidence({ row }: { row: Bar }) {
   ] as const;
   return (
     <details>
-      <summary>原生字段与来源</summary>
+      <summary>
+        {row.source === "derived_daily" ? "派生字段与来源" : "原生字段与来源"}
+      </summary>
       <dl className="fact">
         {nativeFields.map(([label, value, unit]) => (
           <div key={label}>
@@ -153,7 +161,16 @@ function BarEvidence({ row }: { row: Bar }) {
   );
 }
 
+function weekSource(source: string | null | undefined) {
+  if (source === "derived_daily") return "本地日 K 合成";
+  if (source === "derived_weekly_projection") return "本地预计算周表";
+  if (source === "native_weekly_retained" || !source) return "留存原生周 K";
+  return source;
+}
+
 function weekState(row: Bar) {
+  if (row.coverage_state === "NO_TRADES") return "整周无成交";
+  if (row.coverage_state === "MISSING_DAILY_SESSIONS") return "日 K 有缺口";
   const final = row.is_final ?? row.is_complete;
   if (final === false) return "未收周";
   if (final === true) return "已收周";
@@ -171,6 +188,7 @@ function Bars({ data }: { data: Result }) {
         "周结束",
         "来源交易日",
         "周线状态",
+        "数据来源",
         "开盘",
         "最高",
         "最低",
@@ -187,6 +205,7 @@ function Bars({ data }: { data: Result }) {
         row.week_end ?? "—",
         row.source_trading_day ?? row.trading_day,
         weekState(row),
+        weekSource(row.source),
         row.prices?.open ?? "—",
         row.prices?.high ?? "—",
         row.prices?.low ?? "—",
@@ -208,6 +227,9 @@ export function TdxStockWeeklyQuery({
   const routeTime = route.fields.get("as_of") ?? "";
   const version = route.fields.get("version");
   const [mode, setMode] = useState<Mode>("range");
+  const [source, setSource] = useState<WeeklySource>(
+    route.fields.get("weekly_source") === "native" ? "native" : "auto",
+  );
   const [market, setMarket] = useState("all");
   const [search, setSearch] = useState("");
   const [term, setTerm] = useState("");
@@ -252,6 +274,7 @@ export function TdxStockWeeklyQuery({
   const pickerCutoff = pickerPage?.asOf ?? asOf;
   if (pickerCutoff) pickerFields.set("as_of", pickerCutoff);
   if (version) pickerFields.set("version", version);
+  else if (source === "auto") pickerFields.set("source", "daily");
   const pickerPath = prefix + "/instruments?" + pickerFields;
   const picker = useVisiblePolling(
     async (signal) => {
@@ -297,6 +320,7 @@ export function TdxStockWeeklyQuery({
   const queryCutoff = (!cross && picker.data?.as_of) || asOf;
   if (queryCutoff) params.set("as_of", queryCutoff);
   if (version) params.set("version", version);
+  else if (source === "native") params.set("weekly_source", "native");
   if (!cross && member) {
     params.set("market", String(member.market));
     params.set("instrument", member.instrument);
@@ -374,7 +398,7 @@ export function TdxStockWeeklyQuery({
         throw Error("tdx_stock_weekly_scope_mismatch");
       if (!controller.signal.aborted) setResult(data);
     } catch {
-      if (!controller.signal.aborted) setError("股票原生周 K 线读取失败。");
+      if (!controller.signal.aborted) setError("股票周 K 线读取失败。");
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -414,6 +438,20 @@ export function TdxStockWeeklyQuery({
             <option value="range">标的历史区间</option>
             <option value="latest">标的最新一期</option>
             <option value="cross">指定交易日横截面</option>
+          </select>
+        </label>
+        <label>
+          周 K 来源
+          <select
+            value={version ? "native" : source}
+            disabled={Boolean(version)}
+            onChange={(event) => {
+              setSource(event.target.value as WeeklySource);
+              resetStock();
+            }}
+          >
+            <option value="auto">本地日 K 派生</option>
+            <option value="native">留存原生周 K</option>
           </select>
         </label>
       </div>
@@ -467,7 +505,7 @@ export function TdxStockWeeklyQuery({
           </label>
           {picker.failure && (
             <p role="alert">
-              股票留存身份读取失败
+              股票身份读取失败
               <button type="button" onClick={picker.refresh}>
                 重读股票
               </button>
@@ -577,7 +615,13 @@ export function TdxStockWeeklyQuery({
               <dd>{result.provider_requests}</dd>
             </div>
           </dl>
-          {!result.rows.length && <p role="status">本地无符合条件的周 K 线</p>}
+          {!result.rows.length && (
+            <p role="status">
+              {result.coverage?.state === "PROJECTION_UNAVAILABLE"
+                ? "所选交易周暂无可用的预计算截面"
+                : "本地无符合条件的周 K 线"}
+            </p>
+          )}
           {view === "table" && result.rows.length > 0 && <Bars data={result} />}
           <QueryPagination
             label={title}

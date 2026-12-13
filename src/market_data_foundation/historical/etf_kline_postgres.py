@@ -10,6 +10,9 @@ from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.canonical.postgres import validate_schema
 from market_data_foundation.historical.etf_kline import EtfKline
 from market_data_foundation.historical.fund_roster_postgres import PostgresFundStore
+from market_data_foundation.historical.tdx_derived_weekly_query import (
+    read_input_calendar,
+)
 from market_data_foundation.historical.tdx_stock_weekly_postgres import (
     supplement_weekly_rows,
 )
@@ -29,6 +32,56 @@ NATIVE = """
 
 
 class PostgresEtfKlineStore(PostgresFundStore):
+    def __init__(
+        self,
+        connection,
+        public_schema,
+        index_schema=None,
+        *,
+        weekly_projection=None,
+        daily_derivation_enabled=False,
+    ):
+        super().__init__(connection, public_schema, index_schema)
+        self.weekly_projection = weekly_projection
+        self.daily_derivation_enabled = daily_derivation_enabled is True
+
+    def projected_week(self, week, params):
+        if self.weekly_projection is None:
+            return None
+        return self.weekly_projection.read_at(
+            self.connection,
+            "etf",
+            week,
+            params["cutoff"],
+            catalog_version=params["catalog"],
+            market=params["market"],
+            offset=params["offset"],
+            limit=params["limit"],
+            require_tracking=True,
+        )
+
+    def projection_status(self):
+        return (
+            "missing_or_stale"
+            if self.weekly_projection and self.weekly_projection.tracking_bound("etf")
+            else "unbound"
+        )
+
+    def weekly_daily_inputs(self, params, start, end):
+        daily = self.page(
+            **(
+                params
+                | dict(
+                    period="1d",
+                    start=start,
+                    end=end,
+                    offset=0,
+                    limit=(end - start).days + 1,
+                )
+            )
+        )["rows"]
+        return daily, read_input_calendar(self.connection, daily, params["cutoff"])
+
     def weekly_evidence(self, rows):
         try:
             with self.connection.transaction():
@@ -236,7 +289,13 @@ class PostgresEtfKlineStore(PostgresFundStore):
         )[0]
 
 
-def etf_kline_session(public_schema, *, connector=None):
+def etf_kline_session(
+    public_schema,
+    *,
+    connector=None,
+    weekly_projection=None,
+    daily_derivation_enabled=False,
+):
     from market_data_foundation.historical.fund_roster_postgres import public_namespace
 
     public_namespace(public_schema)
@@ -254,7 +313,13 @@ def etf_kline_session(public_schema, *, connector=None):
             connection.execute("SET LOCAL statement_timeout = '15s'")
             now = connection.execute("SELECT transaction_timestamp()").fetchone()[0]
             yield EtfKline(
-                PostgresEtfKlineStore(connection, public_schema), lambda: now
+                PostgresEtfKlineStore(
+                    connection,
+                    public_schema,
+                    weekly_projection=weekly_projection,
+                    daily_derivation_enabled=daily_derivation_enabled,
+                ),
+                lambda: now,
             )
 
     return read

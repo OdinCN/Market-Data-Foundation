@@ -29,6 +29,7 @@ const modes = [
 ] as const;
 type Mode = (typeof modes)[number]["value"];
 type Period = "1d" | "1w";
+type WeeklySource = "auto" | "native";
 type Publication = {
   snapshot_id: string | null;
   coverage_snapshot_id: string | null;
@@ -59,6 +60,7 @@ type Bar = {
   week_end?: string | null;
   source_date?: string | null;
   is_complete?: boolean | null;
+  source_mode?: "derived_daily" | "native_retained";
 };
 type Result = Publication & {
   period: Period;
@@ -73,6 +75,8 @@ type Result = Publication & {
   coverage_start?: string | null;
   coverage_end?: string | null;
   missing_windows?: { start: string; end: string; slots: number }[];
+  projection_state?: "ready" | "missing_or_stale" | "unbound";
+  projection_version?: string;
 };
 
 const coverageStatuses: Record<string, string> = {
@@ -85,6 +89,8 @@ const coverageReasons: Record<string, string> = {
   session_not_closed: "交易时段尚未结束",
   uncovered_slots: "部分交易时段缺少本地行情",
   verified_empty: "已核实范围内无符合条件的行情",
+  LOCAL_OBSERVATIONS_ONLY: "仅覆盖当时已准入的行情路线",
+  PARTIAL: "部分已准入路线日线不完整",
 };
 
 function publicationMatches(
@@ -124,6 +130,12 @@ function ResultFacts({ data }: { data: Result }) {
           data.coverage_end &&
           ` · 覆盖日期 ${data.coverage_start} 至 ${data.coverage_end}`}
       </p>
+      {data.projection_state === "missing_or_stale" && (
+        <p role="status">本周预计算待刷新，当前显示原生留存。</p>
+      )}
+      {data.projection_state === "unbound" && (
+        <p role="status">预计算刷新尚未接入，当前显示原生留存。</p>
+      )}
       <dl>
         <dt>目录快照</dt>
         <dd>{data.snapshot_id ? <code>{data.snapshot_id}</code> : "未提供"}</dd>
@@ -135,6 +147,14 @@ function ResultFacts({ data }: { data: Result }) {
         <dd>{formatBeijingTime(data.as_of)}</dd>
         <dt>来源请求</dt>
         <dd>{data.provider_requests}</dd>
+        {data.projection_version && (
+          <>
+            <dt>派生周线版</dt>
+            <dd>
+              <code>{data.projection_version}</code>
+            </dd>
+          </>
+        )}
       </dl>
       {data.missing_windows && data.missing_windows.length > 0 && (
         <details>
@@ -168,7 +188,9 @@ function BarTable({
       headers={[
         "官方指数",
         "来源行情身份",
-        ...(weekly ? ["周开始", "周结束", "来源日期", "周线状态"] : ["交易日"]),
+        ...(weekly
+          ? ["周开始", "周结束", "来源日期", "周线状态", "周线来源"]
+          : ["交易日"]),
         "开盘",
         "最高",
         "最低",
@@ -193,6 +215,7 @@ function BarTable({
                 : row.is_complete
                   ? "已完成"
                   : "—",
+              row.source_mode === "derived_daily" ? "日 K 合成" : "原生周 K",
             ]
           : [row.date]),
         row.open ?? "—",
@@ -218,6 +241,7 @@ function validDate(date: string) {
 function Query({ transport, generation }: FamilyProps) {
   const [period, setPeriod] = useState<Period>("1d");
   const [mode, setMode] = useState<Mode>("range");
+  const [weeklySource, setWeeklySource] = useState<WeeklySource>("auto");
   const [search, setSearch] = useState("");
   const [searched, setSearched] = useState("");
   const [selected, setSelected] = useState("");
@@ -277,6 +301,9 @@ function Query({ transport, generation }: FamilyProps) {
     setPublication(params, choices);
   }
   if (asOf) params.set("as_of", asOf);
+  if (period === "1w" && !crossSection && weeklySource === "native") {
+    params.set("weekly_source", "native");
+  }
   if (mode === "range") {
     params.set("start", start);
     params.set("end", end);
@@ -375,6 +402,20 @@ function Query({ transport, generation }: FamilyProps) {
             ))}
           </select>
         </label>
+        {period === "1w" && !crossSection && (
+          <label>
+            周线来源
+            <select
+              value={weeklySource}
+              onChange={(event) =>
+                setWeeklySource(event.target.value as WeeklySource)
+              }
+            >
+              <option value="auto">日 K 合成优先</option>
+              <option value="native">原生周 K</option>
+            </select>
+          </label>
+        )}
       </div>
       <HistoryCutoffFields
         enabled={history}
@@ -516,6 +557,10 @@ function Help() {
           ],
           ["offset, limit", "结果偏移和页大小"],
           ["local_only", "本工作台固定为 true，只读取已落地的数据"],
+          [
+            "weekly_source",
+            "单指数默认 auto（日 K 合成优先），native 读取已留存原生周 K",
+          ],
         ].map(([parameter, detail]) => [<code>{parameter}</code>, detail])}
       />
       <p>
