@@ -29,10 +29,12 @@ from market_data_foundation.storage.tdx_stock_weekly_derived import (
 pytestmark = pytest.mark.postgres_integration
 
 
-def test_drain_rebuilds_daily_roster_and_calendar_revisions():
+def test_drain_rebuilds_daily_roster_and_calendar_revisions(monkeypatch):
     dsn = os.getenv("MDF_TDX_DERIVED_WEEKLY_TEST_DSN")
     if not dsn:
         pytest.skip("requires a disposable local PostgreSQL cluster")
+    monkeypatch.delenv("MDF_TDX_STOCK_STATUS_FILE", raising=False)
+    monkeypatch.delenv("MDF_TDX_STOCK_STATUS_SHA256", raising=False)
 
     def connector():
         conn = psycopg.connect(dsn, autocommit=True)
@@ -96,12 +98,12 @@ def test_drain_rebuilds_daily_roster_and_calendar_revisions():
             )
         return visible_at
 
-    def publish_roster(week, name, instrument="605255"):
+    def publish_roster(week, snapshot_id, instrument="605255", *, name="fixture"):
         clock = datetime.now(UTC)
         friday = (week + timedelta(days=4)).isoformat()
         store.save_universe(
             dict(
-                snapshot_id=name,
+                snapshot_id=snapshot_id,
                 observed_at=clock,
                 available_at=clock,
                 details={
@@ -112,7 +114,7 @@ def test_drain_rebuilds_daily_roster_and_calendar_revisions():
                     dict(
                         market=1,
                         instrument=instrument,
-                        name="fixture",
+                        name=name,
                         evidence={
                             "listing_date": "2020-01-01",
                             "valid_through": friday,
@@ -156,6 +158,14 @@ def test_drain_rebuilds_daily_roster_and_calendar_revisions():
     assert original["provider_requests"] == 0
     assert projection.refresh(week)["version"] == first["version"]
     assert projection.drain() == []
+
+    rollover = publish_roster(week, "equivalent-roster", name="renamed")
+    assert projection.read(week, rollover - timedelta(microseconds=1)) == original
+    assert projection.read(week, rollover) == original
+    assert projection.read(week, rollover, snapshot_id="weekly-fixture") == original
+    assert projection.read(week, rollover, snapshot_id="equivalent-roster") is None
+    assert projection.refresh(week) == first
+    assert projection.drain(limit=1) == []
 
     publish_roster(newer_week, "newer-fixture")
     publish(newer_week, "weekly-newer-batch")

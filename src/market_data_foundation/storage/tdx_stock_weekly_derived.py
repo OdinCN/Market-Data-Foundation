@@ -1,14 +1,15 @@
 """Local stock weekly cross-sections derived from published daily versions."""
 
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import UTC, date, datetime, timedelta
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from market_data_foundation.canonical.model import digest, require
+from market_data_foundation.canonical.model import ContractError, digest, require
 from market_data_foundation.historical.tdx_p0_roster import a_share
 from market_data_foundation.historical.tdx_stock_exchange_status import (
     load_exchange_status,
@@ -36,7 +37,7 @@ RELATION_QUERY = "SELECT to_regclass('mdf_tdx_daily.stock_derived_weekly_generat
 
 # Compare all applicable batches, including corrections that committed while
 # a worker was building this projection. Unknown clocks are never accepted.
-CURRENT_GENERATION = """
+_GENERATION = """
 WITH sealed AS (
     SELECT max(available_at) AS available_at
     FROM mdf_tdx_daily.stock_weekly_daily_changes
@@ -57,7 +58,7 @@ WITH sealed AS (
     SELECT g.*,mdf_tdx_daily.kline_visible_at(
         'stock-derived-weekly',g.version,NULL) AS published_at
     FROM mdf_tdx_daily.stock_derived_weekly_generation g CROSS JOIN latest_change c
-    WHERE g.week_start=%(week)s AND g.context_key=%(context)s
+    WHERE g.week_start=%(week)s AND {context}
       AND g.source_cutoff <= %(cutoff)s
       AND g.source_cutoff >= mdf_tdx_daily.kline_visible_at(
         'stock-derived-weekly','change-tracking-v1',NULL)
@@ -65,8 +66,13 @@ WITH sealed AS (
 )
 SELECT version,scope,source_cutoff,published_at FROM candidates
 WHERE published_at <= %(cutoff)s
-ORDER BY source_cutoff DESC,published_at DESC LIMIT 1
+ORDER BY source_cutoff DESC,published_at DESC,version DESC LIMIT 1
 """
+CURRENT_GENERATION = _GENERATION.format(context="g.context_key=%(context)s")
+ROSTER_REUSE_GENERATION = _GENERATION.format(
+    context="g.scope - 'snapshot_id' = %(scope)s "
+    "AND g.scope->>'snapshot_id' <> %(snapshot)s"
+)
 
 
 def install(conn):
@@ -109,6 +115,48 @@ def _scope_clock(week_start, cutoff):
 def _version(parts):
     payload = json.dumps(parts, separators=(",", ":"), sort_keys=True)
     return digest(payload.encode())
+
+
+def _suspended_sessions(events, sessions, cutoff):
+    return (
+        frozenset(confirmed_no_trade(sessions, (), events, cutoff=cutoff))
+        if events
+        else frozenset()
+    )
+
+
+def _roster_inputs(snapshot, sessions, cutoff, exchange):
+    """Compare lifecycle bounds, per-session eligibility and visible full-day halts."""
+    suspensions = defaultdict(list)
+    for event in snapshot["details"].get("suspensions", ()):
+        suspensions[event["market"], event["instrument"]].append(event)
+    inputs = {}
+    for member in snapshot["members"]:
+        key = member["market"], member["instrument"]
+        if not a_share(*key):
+            continue
+        evidence = member["evidence"]
+        eligibility = tuple(stock_session_lifecycle(day, evidence) for day in sessions)
+        if key in inputs or "UNKNOWN" in eligibility:
+            return None
+        listed = evidence.get("listing_date")
+        delisted = evidence.get("delist_date")
+        exchange_end = (
+            exchange.lifecycle(key, evidence).get("delist_date") if exchange else None
+        )
+        roster_events = suspensions.get(key)
+        exchange_events = (
+            exchange.suspensions(key, sessions[0], sessions[-1]) if exchange else ()
+        )
+        inputs[key] = (
+            listed,
+            delisted,
+            eligibility,
+            exchange_end,
+            _suspended_sessions(roster_events, sessions, cutoff),
+            _suspended_sessions(exchange_events, sessions, cutoff),
+        )
+    return inputs or None
 
 
 def _stock_rows(
@@ -164,6 +212,8 @@ def _stock_rows(
 class StockWeeklyProjector:
     def __init__(self, store):
         self.store = store
+        self._verified_rosters = deque(maxlen=32)
+        self._replay_lock = Lock()
 
     def _context(
         self, week_start, cutoff, snapshot_id, *, with_members, connection=None
@@ -211,6 +261,133 @@ class StockWeeklyProjector:
             dict(week=week_start, context=_version([FAMILY, scope]), cutoff=cutoff),
         ).fetchone()
 
+    def _selected_generation(
+        self, conn, cur, week_start, cutoff, context, *, allow_roster_reuse
+    ):
+        exact = self._generation(
+            cur, week_start=week_start, cutoff=cutoff, scope=context[0]
+        )
+        if exact is not None or not allow_roster_reuse:
+            return exact
+
+        scope, snapshot, sessions, pending = context
+        snapshot_id = scope["snapshot_id"]
+        candidate = cur.execute(
+            ROSTER_REUSE_GENERATION,
+            dict(
+                week=week_start,
+                cutoff=cutoff,
+                snapshot=snapshot_id,
+                scope=Jsonb(
+                    {key: value for key, value in scope.items() if key != "snapshot_id"}
+                ),
+            ),
+        ).fetchone()
+        if candidate is None:
+            return None
+
+        try:
+            exchange = load_exchange_status(cutoff)
+        except ContractError:
+            return None
+        binding = exchange.sha256 if exchange else None
+        proof = (candidate["version"], snapshot_id, cutoff, binding)
+        # Both roster IDs and the generation are immutable. For fixed-as-of
+        # pages, recheck freshness in SQL before reusing the same input proof.
+        with self._replay_lock:
+            if proof in self._verified_rosters:
+                return candidate
+
+        source_cutoff = candidate["source_cutoff"]
+        published = self._context(
+            week_start,
+            source_cutoff,
+            None,  # Only reuse a roster eligible for default selection at publication.
+            with_members=True,
+            connection=conn,
+        )
+        if published is None or published[0] != candidate["scope"]:
+            return None
+        if "members" not in snapshot:
+            snapshot = self.store.on_connection(conn).universe(
+                snapshot_id=snapshot_id, as_of=cutoff, day=sessions[-1]
+            )
+            if snapshot is None:
+                return None
+
+        try:
+            old = _roster_inputs(
+                published[1],
+                sessions,
+                source_cutoff,
+                load_exchange_status(source_cutoff),
+            )
+            current = _roster_inputs(snapshot, sessions, cutoff, exchange)
+        except AttributeError, KeyError, TypeError, ValueError, ContractError:
+            return None
+        if not old or not current or old.keys() != current.keys():
+            return None
+
+        # A generation can predate the consolidated exchange file. An added
+        # confirmation is safe only if that session was already reported as
+        # no-trade. Never discard a halt or change a listing interval.
+        confirmed = {}
+        for key, inputs in old.items():
+            latest = current[key]
+            if inputs[:-1] != latest[:-1] or not inputs[-1] <= latest[-1]:
+                return None
+            added = latest[-1] - inputs[-1]
+            if added:
+                confirmed[key] = {day.isoformat() for day in added}
+
+        # Replay at the requested instant, using its actual roster and status.
+        # Publication time, scope and version still belong to the original.
+        if not self._matches_published_rows(
+            cur,
+            week_start,
+            candidate["version"],
+            (scope, snapshot, sessions, pending),
+            cutoff,
+            exchange,
+            confirmed,
+        ):
+            return None
+        with self._replay_lock:
+            self._verified_rosters.append(proof)
+        return candidate
+
+    def _matches_published_rows(
+        self, cur, week_start, version, context, cutoff, exchange, confirmed
+    ):
+        _, snapshot, sessions, pending = context
+        inputs = self._daily_inputs(cur, snapshot, sessions, cutoff, exchange)
+        expected = {
+            (row["market"], row["instrument"]): row
+            for row in _stock_rows(
+                snapshot,
+                inputs,
+                week_start=week_start,
+                sessions=sessions,
+                pending=pending,
+                cutoff=cutoff,
+                exchange=exchange,
+            )
+        }
+        for key, days in confirmed.items():
+            if key not in expected or not days.issubset(
+                expected[key]["no_trade_sessions"]
+            ):
+                return False
+        retained = cur.execute(
+            "SELECT market,instrument,result "
+            "FROM mdf_tdx_daily.stock_derived_weekly_bar WHERE version=%s",
+            (version,),
+        ).fetchall()
+        return len(retained) == len(expected) and all(
+            expected.get((row["market"], row["instrument"])) == row["result"]
+            for row in retained
+        )
+
     def read(
         self, week_start, cutoff, *, market=None, offset=0, limit=100, snapshot_id=None
     ):
@@ -236,8 +413,13 @@ class StockWeeklyProjector:
             if context is None:
                 return None
             with conn.cursor(row_factory=dict_row) as cur:
-                result = self._generation(
-                    cur, week_start=week_start, cutoff=cutoff, scope=context[0]
+                result = self._selected_generation(
+                    conn,
+                    cur,
+                    week_start,
+                    cutoff,
+                    context,
+                    allow_roster_reuse=snapshot_id is None,
                 )
                 if result is None:
                     return None
@@ -315,17 +497,28 @@ class StockWeeklyProjector:
                 if context is None:
                     return None
                 scope, snapshot, sessions, pending = context
-                cached = self._generation(
-                    cur, week_start=week_start, cutoff=cutoff, scope=scope
-                )
                 if rebuild_for_status:
                     status = load_exchange_status(cutoff)
                     require(
                         status is not None and status.published_at <= cutoff,
                         "tdx_stock_status_unpublished",
                     )
-                if cached is not None and not rebuild_for_status:
-                    name, cutoff = cached["version"], cached["source_cutoff"]
+                    cached = None
+                else:
+                    cached = self._selected_generation(
+                        conn,
+                        cur,
+                        week_start,
+                        cutoff,
+                        context,
+                        allow_roster_reuse=snapshot_id is None,
+                    )
+                if cached is not None:
+                    name, cutoff, scope = (
+                        cached["version"],
+                        cached["source_cutoff"],
+                        cached["scope"],
+                    )
                 else:
                     name = self._publish(
                         conn,
@@ -359,22 +552,7 @@ class StockWeeklyProjector:
         ).fetchone()
         if inserted is None:
             return name
-        bounded = "trading_day BETWEEN %(start)s AND %(end)s AND " + (
-            "EXISTS (SELECT 1 FROM members m WHERE (m.market,m.instrument)="
-            "(b.market,b.instrument))"
-            if exchange is not None and exchange.has_delistings
-            else member_scope()
-        )
-        inputs = cur.execute(
-            visible_versions(bounded, materialize_members=True)
-            + " SELECT * FROM versions",
-            dict(
-                start=sessions[0],
-                end=sessions[-1],
-                cutoff=cutoff,
-                snapshot=snapshot["snapshot_id"],
-            ),
-        ).fetchall()
+        inputs = self._daily_inputs(cur, snapshot, sessions, cutoff, exchange)
         results = _stock_rows(
             snapshot,
             inputs,
@@ -390,6 +568,25 @@ class StockWeeklyProjector:
                 copy.write_row((name, row["market"], row["instrument"], Jsonb(row)))
         tdx_kline_visibility.register(conn, P0_SCHEMA, FAMILY, name)
         return name
+
+    @staticmethod
+    def _daily_inputs(cur, snapshot, sessions, cutoff, exchange):
+        bounded = "trading_day BETWEEN %(start)s AND %(end)s AND " + (
+            "EXISTS (SELECT 1 FROM members m WHERE (m.market,m.instrument)="
+            "(b.market,b.instrument))"
+            if exchange is not None and exchange.has_delistings
+            else member_scope()
+        )
+        return cur.execute(
+            visible_versions(bounded, materialize_members=True)
+            + " SELECT * FROM versions",
+            dict(
+                start=sessions[0],
+                end=sessions[-1],
+                cutoff=cutoff,
+                snapshot=snapshot["snapshot_id"],
+            ),
+        ).fetchall()
 
     def drain(self, *, limit=4):
         """Refresh weeks with stale daily inputs, roster, or calendar context."""
@@ -439,8 +636,8 @@ class StockWeeklyProjector:
                 )
                 if (
                     context is not None
-                    and self._generation(
-                        cur, week_start=week, cutoff=cutoff, scope=context[0]
+                    and self._selected_generation(
+                        conn, cur, week, cutoff, context, allow_roster_reuse=True
                     )
                     is None
                 ):
