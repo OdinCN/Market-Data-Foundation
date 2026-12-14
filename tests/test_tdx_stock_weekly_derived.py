@@ -376,23 +376,43 @@ def roster_rollover(monkeypatch, inspection):
                 snapshot=current["snapshot_id"],
             )
             rows = daily
+        elif "FROM mdf_tdx_daily.p0_members" in query:
+            snapshots = {
+                snapshot["snapshot_id"]: snapshot for snapshot in (original, current)
+            }
+            rows = [
+                dict(
+                    market=member["market"],
+                    instrument=member["instrument"],
+                    evidence={
+                        field: member["evidence"].get(field)
+                        for field in ("listing_date", "delist_date", "valid_through")
+                    },
+                )
+                for member in snapshots[params[0]]["members"]
+            ]
         elif query.startswith("SELECT market,instrument,result"):
             assert params == (generation["version"],)
-            rows = retained
+            rows = (
+                sorted(retained, key=lambda bar: (bar["market"], bar["instrument"]))
+                if "ORDER BY market,instrument" in query
+                else retained
+            )
         elif query.startswith(("SELECT count(*)", "SELECT result")):
             assert params["version"] == generation["version"]
-            visible = [
-                record
-                for record in retained
-                if params["market"] in (None, record["market"])
-            ]
+            visible = sorted(
+                (bar for bar in retained if params["market"] in (None, bar["market"])),
+                key=lambda bar: (bar["market"], bar["instrument"]),
+            )
             row = dict(total=len(visible))
             rows = visible[params["offset"] : params["offset"] + params["limit"]]
         elif query.startswith("SELECT week_start"):
             rows = [dict(week_start=week)]
-        return MagicMock(
+        result = MagicMock(
             **{"fetchone.return_value": row, "fetchall.return_value": rows}
         )
+        result.__iter__.return_value = rows
+        return result
 
     cursor.execute.side_effect = execute
     projector = StockWeeklyProjector(Store(lambda: conn))
@@ -448,6 +468,37 @@ def test_default_reuses_original_identity_and_pages_at_roster_rollover(
 
 
 @pytest.mark.parametrize(
+    "market,offset,limit",
+    [(None, 0, 1), (None, 1, 1), (0, 0, 1), (1, 1, 1), (2, 0, 1), (None, 2, 1000)],
+)
+def test_cold_rollover_pages_the_compared_rows(roster_rollover, market, offset, limit):
+    projector, state, cursor = roster_rollover
+    week, cutoff = state["week"], state["changed"]
+    # Keep the stored records out of page order across exchanges.
+    for snapshot in (state["original"], state["current"]):
+        snapshot["members"][-1].update(market=0, instrument="000002")
+    for row in state["daily"]:
+        if row["instrument"] == "600902":
+            row.update(market=0, instrument="000002")
+    stored = state["retained"][-1]
+    stored.update(market=0, instrument="000002")
+    stored["result"].update(market=0, instrument="000002")
+
+    page = dict(market=market, offset=offset, limit=limit)
+    original = projector.read(week, cutoff, snapshot_id="original-roster", **page)
+    cursor.reset_mock()
+    assert projector.read(week, cutoff, **page) == original
+    queries = [query.args[0] for query in cursor.execute.call_args_list]
+    assert (
+        sum(query.startswith("SELECT market,instrument,result") for query in queries)
+        == 1
+    )
+    assert not any(
+        query.startswith(("SELECT count(*)", "SELECT result ")) for query in queries
+    )
+
+
+@pytest.mark.parametrize(
     "change",
     [
         "member_added",
@@ -466,6 +517,9 @@ def test_default_reuses_original_identity_and_pages_at_roster_rollover(
         "untracked",
         "old_roster_future",
         "retained_mismatch",
+        "retained_missing",
+        "retained_extra",
+        "retained_duplicate",
     ],
 )
 def test_default_rejects_non_equivalent_or_unavailable_generations(
@@ -517,6 +571,14 @@ def test_default_rejects_non_equivalent_or_unavailable_generations(
         original["available_at"] = state["generation"]["source_cutoff"] + timedelta(
             microseconds=1
         )
+    elif change == "retained_missing":
+        state["retained"].pop()
+    elif change == "retained_extra":
+        extra = deepcopy(state["retained"][-1])
+        extra["instrument"] = extra["result"]["instrument"] = "600903"
+        state["retained"].append(extra)
+    elif change == "retained_duplicate":
+        state["retained"].append(deepcopy(state["retained"][-1]))
     else:
         state["retained"][-1]["result"]["no_trade_sessions"] = [week.isoformat()]
 
@@ -668,3 +730,62 @@ def test_later_exchange_confirmation_must_match_published_no_trade(
     assert (
         projector.read(week, cutoff - timedelta(microseconds=1))["rows"][0] == rows[0]
     )
+
+
+@pytest.mark.parametrize("positive_after_endpoint", [False, True])
+def test_replay_checks_daily_activity_against_exchange_endpoint(
+    roster_rollover, monkeypatch, positive_after_endpoint
+):
+    projector, state, _ = roster_rollover
+    week, cutoff = state["week"], state["changed"]
+    source_cutoff = state["generation"]["source_cutoff"]
+    endpoint = state["sessions"][-2]
+    stamp = source_cutoff.isoformat()
+    raw = json.dumps(
+        dict(
+            format=FORMAT,
+            available_at=stamp,
+            suspensions=[],
+            delisted=[
+                dict(
+                    market=1,
+                    instrument="600901",
+                    delist_date=endpoint.isoformat(),
+                    available_at=stamp,
+                    evidence=dict(
+                        url="https://example.test/report",
+                        path="fixture",
+                        sha256="a" * 64,
+                        received_at=stamp,
+                    ),
+                )
+            ],
+        )
+    ).encode()
+    monkeypatch.setattr(
+        "market_data_foundation.storage.tdx_stock_weekly_derived.load_exchange_status",
+        lambda as_of: ExchangeStatus(raw, as_of),
+    )
+    if not positive_after_endpoint:
+        for row in state["daily"]:
+            if row["instrument"] == "600901" and row["trading_day"] >= endpoint:
+                row.update(volume=0, amount=0)
+    retained = list(
+        _stock_rows(
+            state["original"],
+            state["daily"],
+            week_start=week,
+            sessions=state["sessions"],
+            pending=set(),
+            cutoff=source_cutoff,
+            exchange=ExchangeStatus(raw, source_cutoff),
+        )
+    )
+    assert (
+        endpoint.isoformat() in retained[0]["priced_sessions"]
+    ) is positive_after_endpoint
+    for stored, row in zip(state["retained"], retained, strict=True):
+        stored["result"] = row
+
+    original = projector.read(week, cutoff, snapshot_id="original-roster")
+    assert projector.read(week, cutoff) == original

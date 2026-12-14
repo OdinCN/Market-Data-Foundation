@@ -17,7 +17,6 @@ from market_data_foundation.historical.tdx_stock_exchange_status import (
 from market_data_foundation.historical.tdx_stock_weekly_daily import (
     SESSION_END,
     confirmed_no_trade,
-    stock_expected_sessions,
     stock_session_lifecycle,
 )
 from market_data_foundation.historical.tdx_weekly_aggregate import aggregate_week
@@ -159,8 +158,34 @@ def _roster_inputs(snapshot, sessions, cutoff, exchange):
     return inputs or None
 
 
+def _replay_members(cur, snapshot):
+    if "members" in snapshot:
+        return snapshot
+    # The proof and aggregation use only these lifecycle fields. Preserve
+    # malformed evidence so the same eligibility checks still reject it.
+    members = cur.execute(
+        """SELECT market,instrument,
+            CASE WHEN jsonb_typeof(evidence)='object' THEN jsonb_build_object(
+                'listing_date', evidence->'listing_date',
+                'delist_date', evidence->'delist_date',
+                'valid_through', evidence->'valid_through'
+            ) ELSE evidence END AS evidence
+        FROM mdf_tdx_daily.p0_members WHERE snapshot_id=%s""",
+        (snapshot["snapshot_id"],),
+    ).fetchall()
+    return dict(snapshot, members=members)
+
+
 def _stock_rows(
-    snapshot, rows, *, week_start, sessions, pending, cutoff, exchange=None
+    snapshot,
+    rows,
+    *,
+    week_start,
+    sessions,
+    pending,
+    cutoff,
+    exchange=None,
+    roster_inputs=None,
 ):
     by_symbol = defaultdict(list)
     for row in rows:
@@ -168,17 +193,41 @@ def _stock_rows(
     suspensions = defaultdict(list)
     for event in snapshot["details"].get("suspensions", ()):
         suspensions[event["market"], event["instrument"]].append(event)
+    week_start_iso, week_end_iso = week_start.isoformat(), sessions[-1].isoformat()
     for member in snapshot["members"]:
         market, instrument = key = member["market"], member["instrument"]
-        if not a_share(*key):
-            continue
+        eligibility = None
+        if roster_inputs is None:
+            if not a_share(*key):
+                continue
+        else:
+            prepared = roster_inputs.get(key)
+            if prepared is None:
+                continue
+            _, delisted, eligibility, exchange_end, _, _ = prepared
         evidence = member.get("evidence")
-        daily = by_symbol[key]
-        events = suspensions[key]
+        daily = by_symbol.get(key, ())
+        events = suspensions.get(key, ())
         if exchange is not None:
-            evidence = exchange.lifecycle(key, evidence, daily)
-            events.extend(exchange.suspensions(key, sessions[0], sessions[-1]))
-        expected = stock_expected_sessions(sessions, evidence)
+            # Only an exchange endpoint that differs from the roster can
+            # change eligibility. Positive daily activity can disprove it.
+            if eligibility is None or delisted != exchange_end:
+                adjusted = exchange.lifecycle(key, evidence, daily)
+                if adjusted is not evidence:
+                    evidence = adjusted
+                    eligibility = None
+            exchange_events = exchange.suspensions(key, sessions[0], sessions[-1])
+            if exchange_events:
+                events = (*events, *exchange_events)
+        if eligibility is None:
+            eligibility = (stock_session_lifecycle(day, evidence) for day in sessions)
+        expected = []
+        membership_verified = True
+        for day, lifecycle in zip(sessions, eligibility, strict=True):
+            if lifecycle in ("NOT_YET_LISTED", "DELISTED_OR_TERMINATED"):
+                continue
+            expected.append(day)
+            membership_verified &= lifecycle == "ACTIVE"
         if not expected:
             continue
         no_trade = confirmed_no_trade(expected, daily, events, cutoff=cutoff)
@@ -194,13 +243,13 @@ def _stock_rows(
         yield dict(
             market=market,
             instrument=instrument,
-            week_start=week_start.isoformat(),
-            week_end=sessions[-1].isoformat(),
-            source_trading_day=(evaluated["priced_sessions"] or [None])[-1],
+            week_start=week_start_iso,
+            week_end=week_end_iso,
+            source_trading_day=evaluated["priced_sessions"][-1]
+            if evaluated["priced_sessions"]
+            else None,
             source="derived_weekly_projection",
-            membership_verified=all(
-                stock_session_lifecycle(day, evidence) == "ACTIVE" for day in expected
-            ),
+            membership_verified=membership_verified,
             **evaluated,
             **(
                 aggregate
@@ -262,7 +311,7 @@ class StockWeeklyProjector:
         ).fetchone()
 
     def _selected_generation(
-        self, conn, cur, week_start, cutoff, context, *, allow_roster_reuse
+        self, conn, cur, week_start, cutoff, context, *, allow_roster_reuse, page=None
     ):
         exact = self._generation(
             cur, week_start=week_start, cutoff=cutoff, scope=context[0]
@@ -303,21 +352,17 @@ class StockWeeklyProjector:
             week_start,
             source_cutoff,
             None,  # Only reuse a roster eligible for default selection at publication.
-            with_members=True,
+            with_members=False,
             connection=conn,
         )
         if published is None or published[0] != candidate["scope"]:
             return None
-        if "members" not in snapshot:
-            snapshot = self.store.on_connection(conn).universe(
-                snapshot_id=snapshot_id, as_of=cutoff, day=sessions[-1]
-            )
-            if snapshot is None:
-                return None
+        original = _replay_members(cur, published[1])
+        snapshot = _replay_members(cur, snapshot)
 
         try:
             old = _roster_inputs(
-                published[1],
+                original,
                 sessions,
                 source_cutoff,
                 load_exchange_status(source_cutoff),
@@ -342,7 +387,7 @@ class StockWeeklyProjector:
 
         # Replay at the requested instant, using its actual roster and status.
         # Publication time, scope and version still belong to the original.
-        if not self._matches_published_rows(
+        replayed = self._replay_published_rows(
             cur,
             week_start,
             candidate["version"],
@@ -350,43 +395,68 @@ class StockWeeklyProjector:
             cutoff,
             exchange,
             confirmed,
-        ):
+            current,
+            page,
+        )
+        if replayed is None:
             return None
         with self._replay_lock:
             self._verified_rosters.append(proof)
-        return candidate
+        return (
+            dict(candidate, replayed_page=replayed) if page is not None else candidate
+        )
 
-    def _matches_published_rows(
-        self, cur, week_start, version, context, cutoff, exchange, confirmed
+    def _replay_published_rows(
+        self,
+        cur,
+        week_start,
+        version,
+        context,
+        cutoff,
+        exchange,
+        confirmed,
+        roster_inputs,
+        page,
     ):
         _, snapshot, sessions, pending = context
         inputs = self._daily_inputs(cur, snapshot, sessions, cutoff, exchange)
-        expected = {
-            (row["market"], row["instrument"]): row
-            for row in _stock_rows(
-                snapshot,
-                inputs,
-                week_start=week_start,
-                sessions=sessions,
-                pending=pending,
-                cutoff=cutoff,
-                exchange=exchange,
-            )
-        }
-        for key, days in confirmed.items():
-            if key not in expected or not days.issubset(
-                expected[key]["no_trade_sessions"]
-            ):
-                return False
-        retained = cur.execute(
+        retained = {}
+        retained_count = 0
+        rows, total = [], 0
+        market, offset, limit = page if page is not None else (None, 0, 0)
+        order = " ORDER BY market,instrument" if page is not None else ""
+        for row in cur.execute(
             "SELECT market,instrument,result "
-            "FROM mdf_tdx_daily.stock_derived_weekly_bar WHERE version=%s",
+            "FROM mdf_tdx_daily.stock_derived_weekly_bar WHERE version=%s" + order,
             (version,),
-        ).fetchall()
-        return len(retained) == len(expected) and all(
-            expected.get((row["market"], row["instrument"])) == row["result"]
-            for row in retained
-        )
+        ):
+            key, result = (row["market"], row["instrument"]), row["result"]
+            retained[key] = result
+            retained_count += 1
+            if page is not None and market in (None, key[0]):
+                if offset <= total < offset + limit:
+                    rows.append(result)
+                total += 1
+
+        matches = retained_count == len(retained)
+        for expected in _stock_rows(
+            snapshot,
+            inputs,
+            week_start=week_start,
+            sessions=sessions,
+            pending=pending,
+            cutoff=cutoff,
+            exchange=exchange,
+            roster_inputs=roster_inputs,
+        ):
+            key = expected["market"], expected["instrument"]
+            if retained.pop(key, None) != expected:
+                matches = False
+            days = confirmed.pop(key, None)
+            if days is not None and not days.issubset(expected["no_trade_sessions"]):
+                matches = False
+        if matches and not retained and not confirmed:
+            return rows, total
 
     def read(
         self, week_start, cutoff, *, market=None, offset=0, limit=100, snapshot_id=None
@@ -420,27 +490,37 @@ class StockWeeklyProjector:
                     cutoff,
                     context,
                     allow_roster_reuse=snapshot_id is None,
+                    # Preserve PostgreSQL's bigint OFFSET handling for oversized input.
+                    page=(market, offset, limit) if offset <= 2**63 - 1 else None,
                 )
                 if result is None:
                     return None
-                params = dict(
-                    version=result["version"], market=market, offset=offset, limit=limit
-                )
-                source = """FROM mdf_tdx_daily.stock_derived_weekly_bar
-                    WHERE version=%(version)s
-                      AND (%(market)s::smallint IS NULL OR market=%(market)s)
-                """
-                total = cur.execute(
-                    "SELECT count(*) AS total " + source, params
-                ).fetchone()["total"]
-                rows = cur.execute(
-                    "SELECT result "
-                    + source
-                    + " ORDER BY market,instrument OFFSET %(offset)s LIMIT %(limit)s",
-                    params,
-                ).fetchall()
+                if "replayed_page" in result:
+                    rows, total = result["replayed_page"]
+                else:
+                    params = dict(
+                        version=result["version"],
+                        market=market,
+                        offset=offset,
+                        limit=limit,
+                    )
+                    source = """FROM mdf_tdx_daily.stock_derived_weekly_bar
+                        WHERE version=%(version)s
+                          AND (%(market)s::smallint IS NULL OR market=%(market)s)
+                    """
+                    total = cur.execute(
+                        "SELECT count(*) AS total " + source, params
+                    ).fetchone()["total"]
+                    rows = [
+                        row["result"]
+                        for row in cur.execute(
+                            "SELECT result " + source + " ORDER BY market,instrument"
+                            " OFFSET %(offset)s LIMIT %(limit)s",
+                            params,
+                        ).fetchall()
+                    ]
         return dict(
-            rows=[row["result"] for row in rows],
+            rows=rows,
             total=total,
             scope=result["scope"],
             version=result["version"],
@@ -579,7 +659,8 @@ class StockWeeklyProjector:
         )
         return cur.execute(
             visible_versions(bounded, materialize_members=True)
-            + " SELECT * FROM versions",
+            + " SELECT market,instrument,trading_day,open,high,low,close,volume,amount"
+            " FROM versions",
             dict(
                 start=sessions[0],
                 end=sessions[-1],
