@@ -19,9 +19,11 @@ from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical.tdx_p0_contract import ORIGIN, PREFIX
 from market_data_foundation.historical.tdx_p0_jobs import (
     DailyJobs,
+    atomic,
     batch_from_pending,
     coverage,
     latest_day,
+    strategy_slot_id,
     validate,
 )
 from market_data_foundation.historical.tdx_p0_source import (
@@ -30,6 +32,7 @@ from market_data_foundation.historical.tdx_p0_source import (
     encoded,
     verify_wire,
 )
+from market_data_foundation.historical.tdx_p0_strategy import DailyStrategy
 from market_data_foundation.qualification.tdx_market_evidence import request_wire
 from market_data_foundation.runtime.tdx_watchlist import V100_DRIVER_SDK_RELEASE
 from market_data_foundation.storage.tdx_daily_pg import OfflineCurrent
@@ -957,10 +960,7 @@ def test_summary_reuses_terminal_legacy_journal_and_refreshes_after_save(
     assert "completed_step_count" not in original_read(identity)
 
 
-def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypatch):
-    from market_data_foundation.historical.tdx_p0_jobs import strategy_slot_id
-    from market_data_foundation.historical.tdx_p0_strategy import DailyStrategy
-
+def strategy_store():
     store = Store()
     store.strategy_calendar = lambda **_: [
         dict(
@@ -972,6 +972,63 @@ def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypa
         for m in range(3)
     ]
     store.universe = lambda **_: pytest.fail("scheduler must not load membership")
+    return store
+
+
+@pytest.mark.parametrize("partial_again", [False, True])
+def test_strategy_resumes_saved_roster_once_across_instances(tmp_path, partial_again):
+    store = strategy_store()
+    launched = []
+
+    def worker():
+        jobs = DailyJobs(tmp_path, store, lambda _: pytest.fail("unexpected provider"))
+        jobs.launch = launched.append
+        return DailyStrategy(jobs)
+
+    strategy = worker()
+    strategy.set(True)
+    strategy.tick(datetime(2026, 1, 5, 1, tzinfo=UTC))
+    roster = strategy_slot_id("2026-01-05", "universe")
+    assert launched == [roster]
+    jobs = strategy.jobs
+    jobs.save(dict(jobs.read(roster), state="PARTIAL"))
+    close = datetime(2026, 1, 5, 7, 35, tzinfo=UTC)
+    strategy.tick(close - timedelta(seconds=1))
+    assert launched == [roster]
+    strategy.tick(close)  # Real resume, only the background launch is stubbed.
+    queued = json.loads(jobs.path(roster).read_bytes())
+    assert queued["state"] == "QUEUED" and queued["resume_count"] == 1
+    assert launched == [roster, roster]
+    if partial_again:
+        jobs.save(dict(queued, state="PARTIAL"))
+
+    fresh = worker()
+    for current in (strategy, DailyStrategy(jobs), fresh):
+        current.tick(close + timedelta(seconds=30))
+    assert launched == [roster, roster]
+    assert fresh.jobs.read(roster)["resume_count"] == 1
+
+    completed = dict(
+        fresh.jobs.read(roster),
+        state="COMPLETE",
+        snapshot_id=uuid4().hex,
+        steps=[dict(market=m, state="COMPLETE") for m in range(3)],
+    )
+    fresh.jobs.save(completed)
+    update = strategy_slot_id("2026-01-05", "update")
+    for current in (fresh, strategy, worker()):
+        current.tick(close + timedelta(minutes=1))
+    assert launched == [roster, roster, update]
+    assert (
+        jobs.read(update)["roster_binding"]["snapshot_id"] == completed["snapshot_id"]
+    )
+    jobs.save(dict(jobs.read(update), state="COMPLETE"))
+    worker().tick(close + timedelta(minutes=2))
+    assert launched == [roster, roster, update]
+
+
+def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypatch):
+    store = strategy_store()
     jobs = DailyJobs(tmp_path, store, lambda _: None)
     launched = []
     jobs.launch = launched.append
@@ -993,7 +1050,7 @@ def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypa
         if record["command"]["action"] == "universe":
             record["snapshot_id"] = uuid4().hex
         record.pop("steps", None)
-        jobs.path(identity).write_text(json.dumps(record))
+        atomic(jobs.path(identity), record)
 
     strategy.tick(early + timedelta(seconds=1))
     universe = strategy_slot_id("2026-01-05", "universe")
@@ -1001,13 +1058,21 @@ def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypa
     # At the close, resume the original partially completed directory once.
     failed = json.loads(jobs.path(universe).read_bytes())
     failed["state"] = "PARTIAL"
-    jobs.path(universe).write_text(json.dumps(failed))
+    atomic(jobs.path(universe), failed)
     resumes = []
 
     def resume(identity):
         resumes.append(identity)
         failed["resume_count"] = 1
-        jobs.path(identity).write_text(json.dumps(failed))
+        # Only the inode distinguishes these equal-size, equal-mtime headers.
+        path = jobs.path(identity)
+        before = path.stat()
+        atomic(path, failed)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        assert after.st_ino != before.st_ino
+        assert after.st_size == before.st_size
+        assert after.st_mtime_ns == before.st_mtime_ns
 
     monkeypatch.setattr(jobs, "resume", resume)
     strategy.tick(datetime(2026, 1, 5, 7, 34, 59, tzinfo=UTC))
@@ -1046,7 +1111,7 @@ def test_strategy_single_1535_update_with_overlap_and_restart(tmp_path, monkeypa
     assert launched[-1] == jan6
     header = json.loads(jobs.path(jan6).read_bytes())
     header["state"] = "PARTIAL"
-    jobs.path(jan6).write_text(json.dumps(header))
+    atomic(jobs.path(jan6), header)
     restarted.tick(late)
     restarted.tick(late)
     assert launched[-1] == strategy_slot_id("2026-01-07", "universe")

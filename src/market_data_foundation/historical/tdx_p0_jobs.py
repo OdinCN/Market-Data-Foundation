@@ -49,6 +49,18 @@ PATTERNS = {
 }
 
 
+def refresh_after_publication(store, day=None):
+    """A projection failure must not turn durable inputs into a failed job."""
+    refresh = getattr(store, "refresh_derived_weeks", None)
+    if refresh is not None:
+        try:
+            refresh(day)
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "Stock weekly projection pending retry (%s)", classify(error)
+            )
+
+
 def strategy_slot_id(day, action):
     return str(uuid5(NAMESPACE_URL, f"mdf-tdx-p0:{day}:{action}"))
 
@@ -733,19 +745,13 @@ class DailyJobs:
                         source.close()
                     record["finished_at"] = now()
                     self.save(record)
-            if (
-                record.get("origin") == "periodic"
-                and record["command"]["action"] == "update"
-            ):
-                refresh = getattr(self.store, "refresh_derived_weeks", None)
-                if refresh is not None:
-                    try:
-                        refresh(date.fromisoformat(record["command"]["end"]))
-                    except Exception as error:
-                        logging.getLogger(__name__).warning(
-                            "Stock weekly projection pending retry (%s)",
-                            classify(error),
-                        )
+            action = record["command"]["action"]
+            if action == "update" and record.get("origin") == "periodic":
+                refresh_after_publication(
+                    self.store, date.fromisoformat(record["command"]["end"])
+                )
+            elif action == "universe" and record["state"] == "COMPLETE":
+                refresh_after_publication(self.store)
             return record
         except TdxError as error:
             if error.classification != "job_running":
