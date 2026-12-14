@@ -21,8 +21,9 @@ from market_data_foundation.historical.tdx_p0_jobs import MARKETS
 from market_data_foundation.historical.tdx_roster_verification import receipt_time
 from market_data_foundation.integration.tdx_daily_ingest import native_bar
 from market_data_foundation.runtime.tdx_watchlist import V100_DRIVER_SDK_RELEASE
-from market_data_foundation.storage.tdx_daily_pg import PRIMARY_SOURCE
+from market_data_foundation.storage.tdx_daily_pg import ARCHIVE_SOURCE, PRIMARY_SOURCE
 from market_data_foundation.storage.tdx_daily_pg import digest as projection_digest
+from market_data_foundation.storage.tdx_stock_archive_pg import archive_original
 
 _PAGE_SIZE = 1000
 _FIELDS = ("open", "high", "low", "close", "volume", "amount")
@@ -162,6 +163,18 @@ def _bind(raw, proof, side, row, detail):
 def _original(side, row, detail, archive_roots):
     evidence = detail.get(side["role"] + "_evidence")
     side["request_evidence"] = evidence
+    if side["source"] == ARCHIVE_SOURCE:
+        original = archive_original(
+            row=row,
+            evidence=evidence,
+            source=side["source"],
+            batch_id=side["batch_id"],
+            value_digest=side["value_digest"],
+            role=side["role"],
+        )
+        side["evidence_state"] = original["record_binding"]
+        original["binding_state"] = original["record_binding"]
+        return original
     proof = evidence[0] if isinstance(evidence, list) and len(evidence) == 1 else {}
     sha = proof.get("line_sha256") if isinstance(proof, dict) else None
     original = dict(

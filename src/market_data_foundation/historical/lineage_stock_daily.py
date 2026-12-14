@@ -19,12 +19,13 @@ from market_data_foundation.historical.tdx_p0_contract import DATASET_ID
 from market_data_foundation.historical.tdx_p0_jobs import MARKETS
 from market_data_foundation.historical.tdx_p0_roster import a_share
 from market_data_foundation.historical.tdx_roster_verification import receipt_time
-from market_data_foundation.storage.tdx_daily_pg import PRIMARY_SOURCE
+from market_data_foundation.storage.tdx_daily_pg import ARCHIVE_SOURCE, PRIMARY_SOURCE
 from market_data_foundation.storage.tdx_p0 import (
     PgStore,
     member_scope,
     visible_versions,
 )
+from market_data_foundation.storage.tdx_stock_archive_pg import archive_original
 
 _PUBLICATION = """
     SELECT source,batch_id,available_at FROM mdf_tdx_daily.p0_visible_batch_publications
@@ -50,6 +51,15 @@ _DETAIL = """
 
 def _original(row, detail, roots):
     evidence = detail.get("evidence")
+    if row["source"] == ARCHIVE_SOURCE:
+        return archive_original(
+            row=row,
+            evidence=evidence,
+            source=row["source"],
+            batch_id=row["batch_id"],
+            value_digest=detail.get("value_digest"),
+            role="provider_response",
+        )
     proof = evidence[0] if isinstance(evidence, list) and len(evidence) == 1 else {}
     proof = proof if isinstance(proof, dict) else {}
     sha = proof.get("line_sha256")

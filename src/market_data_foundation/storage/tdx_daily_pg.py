@@ -19,6 +19,8 @@ from market_data_foundation.canonical.model import require
 UNITS = "go-tdx-v1.0.0-native-int-v1"
 BASIS = "native_projection"
 PRIMARY_SOURCE = "tdx-v100-primary"
+ARCHIVE_SOURCE = "tdx-official-hsjday-archive"
+ARCHIVE_PRIORITY = 1
 SQL_DIR = Path(__file__).resolve().parents[3] / "db" / "tdx_daily"
 MAX_ROWS = 51200
 TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,80}")
@@ -99,11 +101,13 @@ class Bar:
         )
 
 
-# Code-controlled registry; secondary/peer are OFFLINE fixtures, not providers.
+# The archive rank recognizes already admitted facts; Batch cannot write it.
+# The secondary and peer sources are offline fixtures.
 SOURCE_REGISTRY = (
     (PRIMARY_SOURCE, 100),
     ("controlled-secondary", 10),
     ("controlled-peer", 10),
+    (ARCHIVE_SOURCE, ARCHIVE_PRIORITY),
 )
 
 
@@ -152,6 +156,7 @@ class Batch:
             type(self.batch_id) is str and TOKEN.fullmatch(self.batch_id) is not None,
             "batch_id_invalid",
         )
+        require(self.source != ARCHIVE_SOURCE, "archive_writer_required")
         rank = source_rank(self.source)
         aware(self.observed_at)
         aware(self.admitted_at)
