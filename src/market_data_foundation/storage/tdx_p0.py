@@ -187,26 +187,32 @@ def member_scope(has_snapshot=True):
 
 
 def summary_statement():
-    # Direct member joins keep this scan parallel-safe. Date bounds become
-    # index parameters once per member, instead of JSON/date work per bar.
+    # Publication visibility is shared by all current bars in one source batch.
+    # Reduce each member's eligible dates first, then check the cutoff once per
+    # batch. Keep the source in the key. Corrections still resolve per day.
     # The sentinels follow bars_daily_current's enforced 1990..2100 domain.
     member_patterns = " OR ".join(
         f"(m.market={m} AND m.instrument ~ '^{pattern}$')"
         for m, pattern in PATTERNS.items()
     )
     return f"""WITH current_instruments AS MATERIALIZED (
- SELECT b.market,b.instrument,count(*) AS rows,min(b.trading_day) AS first,
-        max(b.trading_day) AS last,min(p.available_at) AS first_available_at,
-        max(b.source_observed_at) AS last_received_at
- FROM mdf_tdx_daily.bars_daily_current b
+ SELECT m.market,m.instrument,sum(g.rows)::bigint AS rows,min(g.first) AS first,
+        max(g.last) AS last,min(p.available_at) AS first_available_at,
+        max(g.last_received_at) AS last_received_at
+ FROM mdf_tdx_daily.p0_members m
+ CROSS JOIN LATERAL (
+    SELECT b.value_source,b.batch_id,count(*) AS rows,min(b.trading_day) AS first,
+           max(b.trading_day) AS last,max(b.source_observed_at) AS last_received_at
+    FROM mdf_tdx_daily.bars_daily_current b
+    WHERE b.market=m.market AND b.instrument=m.instrument
+      AND b.trading_day>=COALESCE((m.evidence->>'listing_date')::date,DATE '1990-01-01')
+      AND b.trading_day<COALESCE((m.evidence->>'delist_date')::date,DATE '2101-01-01')
+    GROUP BY b.value_source,b.batch_id
+ ) g
  JOIN mdf_tdx_daily.p0_visible_batch_publications p
-   ON (p.source,p.batch_id)=(b.value_source,b.batch_id) AND p.available_at<=%(cutoff)s
- JOIN mdf_tdx_daily.p0_members m
-   ON m.market=b.market AND m.instrument=b.instrument AND m.snapshot_id=%(snapshot)s
- WHERE ({member_patterns})
-   AND b.trading_day>=COALESCE((m.evidence->>'listing_date')::date,DATE '1990-01-01')
-   AND b.trading_day<COALESCE((m.evidence->>'delist_date')::date,DATE '2101-01-01')
- GROUP BY b.market,b.instrument
+   ON (p.source,p.batch_id)=(g.value_source,g.batch_id) AND p.available_at<=%(cutoff)s
+ WHERE m.snapshot_id=%(snapshot)s AND ({member_patterns})
+ GROUP BY m.market,m.instrument
 ), archived AS (
  SELECT DISTINCT ON (b.trading_day,b.market,b.instrument)
         b.market,b.instrument,b.trading_day,p.available_at,
