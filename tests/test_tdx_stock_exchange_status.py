@@ -228,7 +228,7 @@ def test_refresh_reuses_an_existing_generation_without_reading_file(bind, monkey
     cur.fetchone.side_effect = [
         dict(now=CUTOFF),
         dict(floor=BEFORE),
-        dict(version="existing", source_cutoff=BEFORE),
+        dict(version="existing", source_cutoff=BEFORE, scope={}),
     ]
     projector = StockWeeklyProjector(store)
     monkeypatch.setattr(
