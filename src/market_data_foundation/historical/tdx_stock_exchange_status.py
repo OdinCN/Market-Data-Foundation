@@ -88,6 +88,7 @@ def _index(raw):
 class ExchangeStatus:
     def __init__(self, raw, cutoff):
         self.published_at, self._suspensions, self._delisted = _index(raw)
+        self.sha256 = sha256(raw).hexdigest()
         self._cutoff = cutoff
         self._today = cutoff.astimezone(SHANGHAI).date()
 

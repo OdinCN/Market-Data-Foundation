@@ -21,7 +21,7 @@ from market_data_foundation.historical.tdx_stock_weekly_daily import (
 )
 from market_data_foundation.historical.tdx_weekly_aggregate import aggregate_week
 from market_data_foundation.storage import tdx_kline_visibility
-from market_data_foundation.storage.tdx_daily_pg import SQL_DIR
+from market_data_foundation.storage.tdx_daily_pg import ARCHIVE_SOURCE, SQL_DIR
 from market_data_foundation.storage.tdx_p0 import (
     P0_SCHEMA,
     member_scope,
@@ -413,21 +413,24 @@ class StockWeeklyProjector:
             ).fetchone()["floor"]
             if floor is None or cutoff < floor:
                 return []
+            # Archive fills invalidate published weeks. Only ordinary changes
+            # can schedule a first generation without an explicit refresh.
             weeks = cur.execute(
                 """SELECT week_start FROM mdf_tdx_daily.stock_weekly_daily_changes
-                WHERE available_at <= %(cutoff)s
+                WHERE source <> %(archive)s AND available_at <= %(cutoff)s
                 UNION
                 SELECT d.week_start FROM mdf_tdx_daily.stock_weekly_daily_changes d
                 JOIN mdf_tdx_daily.p0_visible_batch_publications p
                   USING (source,batch_id)
-                WHERE d.available_at IS NULL AND p.available_at <= %(cutoff)s
+                WHERE d.source <> %(archive)s AND d.available_at IS NULL
+                  AND p.available_at <= %(cutoff)s
                 UNION
                 SELECT week_start FROM mdf_tdx_daily.stock_derived_weekly_generation
                 WHERE source_cutoff <= %(cutoff)s
                   AND mdf_tdx_daily.kline_visible_at(
                     'stock-derived-weekly',version,NULL) <= %(cutoff)s
                 ORDER BY week_start DESC""",
-                dict(cutoff=cutoff),
+                dict(cutoff=cutoff, archive=ARCHIVE_SOURCE),
             ).fetchall()
             for row in weeks:
                 week = row["week_start"]

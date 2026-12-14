@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from market_data_foundation.storage.tdx_daily_pg import ARCHIVE_SOURCE
 from market_data_foundation.storage.tdx_p0 import PgStore
 from market_data_foundation.storage.tdx_stock_weekly_derived import (
     CURRENT_GENERATION,
@@ -176,7 +177,12 @@ def test_drain_cli_spends_limit_on_buildable_stale_weeks(
         call("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"),
         call("SELECT transaction_timestamp() AS now"),
     ]
-    assert queries[3].args[1] == dict(cutoff=cutoff)
+    candidates, params = queries[3].args
+    assert params == dict(cutoff=cutoff, archive=ARCHIVE_SOURCE)
+    changes, published = candidates.rsplit("UNION", 1)
+    assert changes.count("source <> %(archive)s") == 2
+    assert "stock_derived_weekly_generation" in published
+    assert "%(archive)s" not in published + CURRENT_GENERATION
     assert [query.args[0] for query in queries[4:]] == [CURRENT_GENERATION] * 4
     assert [
         (query.args[1]["week"], query.args[1]["cutoff"]) for query in queries[4:]
