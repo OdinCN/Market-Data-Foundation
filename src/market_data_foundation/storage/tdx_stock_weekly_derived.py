@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from threading import Lock
 from zoneinfo import ZoneInfo
@@ -20,7 +21,15 @@ from market_data_foundation.historical.tdx_stock_weekly_daily import (
     stock_session_lifecycle,
 )
 from market_data_foundation.historical.tdx_weekly_aggregate import aggregate_week
-from market_data_foundation.storage import tdx_kline_visibility
+from market_data_foundation.storage import (
+    tdx_kline_visibility,
+)
+from market_data_foundation.storage import (
+    tdx_stock_weekly_basis as basis,
+)
+from market_data_foundation.storage import (
+    tdx_stock_weekly_proof as proof,
+)
 from market_data_foundation.storage.tdx_daily_pg import ARCHIVE_SOURCE, SQL_DIR
 from market_data_foundation.storage.tdx_p0 import (
     P0_SCHEMA,
@@ -63,13 +72,20 @@ WITH sealed AS (
         'stock-derived-weekly','change-tracking-v1',NULL)
       AND (c.available_at IS NULL OR g.source_cutoff >= c.available_at)
 )
-SELECT version,scope,source_cutoff,published_at FROM candidates
+SELECT version,scope - '_exchange' AS scope,scope->'_exchange' AS exchange_binding,
+    source_cutoff,published_at,
+    (SELECT encode(sha256(convert_to(COALESCE(string_agg(
+       d.xmin::text || ':' || d.ctid::text, ',' ORDER BY d.ctid),''),'UTF8')),'hex')
+     FROM mdf_tdx_daily.stock_weekly_daily_changes d
+     WHERE d.week_start=%(week)s AND
+       (d.available_at IS NULL OR d.available_at<=%(cutoff)s)) AS daily_key
+FROM candidates
 WHERE published_at <= %(cutoff)s
 ORDER BY source_cutoff DESC,published_at DESC,version DESC LIMIT 1
 """
 CURRENT_GENERATION = _GENERATION.format(context="g.context_key=%(context)s")
 ROSTER_REUSE_GENERATION = _GENERATION.format(
-    context="g.scope - 'snapshot_id' = %(scope)s "
+    context="g.scope - '_exchange' - 'snapshot_id' = %(scope)s "
     "AND g.scope->>'snapshot_id' <> %(snapshot)s"
 )
 
@@ -124,8 +140,10 @@ def _suspended_sessions(events, sessions, cutoff):
     )
 
 
-def _roster_inputs(snapshot, sessions, cutoff, exchange):
-    """Compare lifecycle bounds, per-session eligibility and visible full-day halts."""
+def _roster_inputs(snapshot, sessions, cutoff, exchange, *, pending=frozenset()):
+    """An unobserved future day is not a gap in the elapsed membership record."""
+    if len(pending) == len(sessions):
+        return None
     suspensions = defaultdict(list)
     for event in snapshot["details"].get("suspensions", ()):
         suspensions[event["market"], event["instrument"]].append(event)
@@ -136,7 +154,15 @@ def _roster_inputs(snapshot, sessions, cutoff, exchange):
             continue
         evidence = member["evidence"]
         eligibility = tuple(stock_session_lifecycle(day, evidence) for day in sessions)
-        if key in inputs or "UNKNOWN" in eligibility:
+        # Keep every state (including UNKNOWN) in the proof. Never extend
+        # valid_through or promote a pending session to confirmed membership.
+        if key in inputs or (
+            "UNKNOWN" in eligibility
+            and any(
+                state == "UNKNOWN" and day not in pending
+                for day, state in zip(sessions, eligibility, strict=True)
+            )
+        ):
             return None
         listed = evidence.get("listing_date")
         delisted = evidence.get("delist_date")
@@ -186,7 +212,9 @@ def _stock_rows(
     cutoff,
     exchange=None,
     roster_inputs=None,
+    with_proof=False,
 ):
+    """Keep the public membership flag distinct from elapsed-day proof."""
     by_symbol = defaultdict(list)
     for row in rows:
         by_symbol[row["market"], row["instrument"]].append(row)
@@ -223,11 +251,14 @@ def _stock_rows(
             eligibility = (stock_session_lifecycle(day, evidence) for day in sessions)
         expected = []
         membership_verified = True
+        elapsed_verified = True
         for day, lifecycle in zip(sessions, eligibility, strict=True):
             if lifecycle in ("NOT_YET_LISTED", "DELISTED_OR_TERMINATED"):
                 continue
             expected.append(day)
             membership_verified &= lifecycle == "ACTIVE"
+            if day not in pending:
+                elapsed_verified &= lifecycle == "ACTIVE"
         if not expected:
             continue
         no_trade = confirmed_no_trade(expected, daily, events, cutoff=cutoff)
@@ -240,7 +271,7 @@ def _stock_rows(
         if pending and evaluated["is_complete"]:
             evaluated.update(state="WEEK_NOT_CLOSED", is_complete=False)
         aggregate = evaluated.pop("aggregate")
-        yield dict(
+        row = dict(
             market=market,
             instrument=instrument,
             week_start=week_start_iso,
@@ -256,13 +287,162 @@ def _stock_rows(
                 or dict.fromkeys(("open", "high", "low", "close", "volume", "amount"))
             ),
         )
+        if with_proof:
+            # A missing source bar is different from a malformed one. Never
+            # certify an unknown elapsed membership, price or priced turnover.
+            missing = row["missing_sessions"]
+            valid_inputs = elapsed_verified and (
+                not row["priced_sessions"]
+                or (row["amount"] is not None and row["volume"] is not None)
+            )
+            if missing and any(str(r["trading_day"]) in missing for r in daily):
+                valid_inputs = False
+            yield row, valid_inputs
+        else:
+            yield row
+
+
+def _proof_snapshot(cur, snapshot, sessions, cutoff, memo, history):
+    from market_data_foundation.storage.tdx_stock_weekly_halts import (
+        with_retained_halts,
+    )
+
+    # A drain may inspect many weeks using the same immutable roster in one
+    # REPEATABLE READ transaction. Do not cache the as-of event resolution.
+    key = snapshot["snapshot_id"]
+    if key not in memo:
+        if len(memo) >= 8:
+            memo.pop(next(iter(memo)))
+        memo[key] = _replay_members(cur, snapshot)["members"]
+    return with_retained_halts(
+        cur, dict(snapshot, members=memo[key]), sessions, cutoff, history=history
+    )
+
+
+def _week_members(inputs, sessions):
+    """Keep the listing episode and membership actually applicable this week."""
+    if not inputs:
+        return None
+    last = sessions[-1].isoformat()
+    members = {}
+    for key, (listed, end, states, exchange_end, roster, status) in inputs.items():
+        if listed and end and end <= listed:
+            return None
+        # A pending listing with an uncertain endpoint still contributes
+        # to the unfinished projection. Do not discard that member.
+        if "ACTIVE" not in states and "UNKNOWN" not in states:
+            # No bar can result from a later listing or an earlier termination.
+            # An exchange revision that could reopen the episode needs a rebuild.
+            if (
+                exchange_end != end
+                and exchange_end
+                and "DELISTED_OR_TERMINATED" in states
+            ):
+                return None
+            continue
+        # Compare sessions rather than the raw future end of an active listing.
+        # Keep the independent cutoff: activity can disprove an exchange date.
+        applicable_end = exchange_end if exchange_end and exchange_end <= last else None
+        members[key] = listed, states, applicable_end, roster, status
+    return members or None
+
+
+def _week_proof(old, current, sessions):
+    previous = _week_members(old, sessions)
+    selected = _week_members(current, sessions)
+    if not previous or not selected or previous.keys() != selected.keys():
+        return None
+    confirmed = {}
+    for key, (listed, states, end, roster, status) in previous.items():
+        new_listed, new_states, new_end, new_roster, new_status = selected[key]
+        if (listed, states, end) != (new_listed, new_states, new_end):
+            return None
+        former, visible = roster | status, new_roster | new_status
+        # Later independent exchange confirmation is allowed only if the
+        # retained result already recorded these days as no-trade (checked below).
+        if not former <= visible or not new_roster <= former:
+            return None
+        if visible:
+            confirmed[key] = {
+                day.isoformat()
+                for day, state in zip(sessions, states, strict=True)
+                if state == "ACTIVE" and day in visible
+            }
+    return confirmed
+
+
+def _same_halts(cur, snapshot, sessions, source, cutoff, memo, *, pinned=False):
+    """A week-ending roster can still win selection after a later correction."""
+    if not snapshot.get("details"):
+        return True  # No roster events or retained exchange directories.
+    history = None
+    members = memo.setdefault("members", {})
+    if snapshot["details"].get("roster_kind") == "exchange_lifecycle":
+        from market_data_foundation.storage.tdx_stock_weekly_halts import (
+            visible_halt_history,
+        )
+
+        if "history" not in memo:
+            memo["history"] = visible_halt_history(cur, cutoff)
+        history = memo["history"]
+        if not any(
+            row["through_day"] >= sessions[0].isoformat()
+            and row["event"]["start"] <= sessions[-1].isoformat()
+            and (
+                row["available_at"] > source
+                or datetime.fromisoformat(row["event"]["available_at"]) > source
+            )
+            for row in history.rows
+        ):
+            return True
+
+    def facts(at, history=history):
+        data = snapshot
+        if history:
+            if "members" in snapshot or snapshot["snapshot_id"] in members:
+                data = _proof_snapshot(cur, snapshot, sessions, at, members, history)
+            else:
+                from market_data_foundation.storage.tdx_stock_weekly_halts import (
+                    halt_listings,
+                    with_retained_halts,
+                )
+
+                data = with_retained_halts(
+                    cur,
+                    snapshot,
+                    sessions,
+                    at,
+                    history=history,
+                    listings=halt_listings(cur, snapshot, history, memo),
+                )
+        return {
+            (event["market"], event["instrument"], day)
+            for event in data["details"].get("suspensions", [])
+            for day in _suspended_sessions([event], sessions, at)
+        }
+
+    original, visible = facts(source), facts(cutoff)
+    if pinned and history and original < visible:
+        # An explicit roster freezes its directory, not a withdrawn halt.
+        # Ignore only additions from other directories published later.
+        prior = history._replace(
+            rows=tuple(
+                row
+                for row in history.rows
+                if row["available_at"] <= source
+                or row["snapshot_id"] == snapshot["snapshot_id"]
+            )
+        )
+        return original == facts(cutoff, prior)
+    return original == visible
 
 
 class StockWeeklyProjector:
     def __init__(self, store):
         self.store = store
-        self._verified_rosters = deque(maxlen=32)
+        self._verified_rosters = deque(maxlen=128)
         self._replay_lock = Lock()
+        self._read_inputs = proof.ReadInputs()
 
     def _context(
         self, week_start, cutoff, snapshot_id, *, with_members, connection=None
@@ -311,15 +491,145 @@ class StockWeeklyProjector:
         ).fetchone()
 
     def _selected_generation(
-        self, conn, cur, week_start, cutoff, context, *, allow_roster_reuse, page=None
+        self,
+        conn,
+        cur,
+        week_start,
+        cutoff,
+        context,
+        *,
+        allow_roster_reuse,
+        page=None,
+        memo=None,
+        read_inputs=None,
     ):
         exact = self._generation(
             cur, week_start=week_start, cutoff=cutoff, scope=context[0]
         )
-        if exact is not None or not allow_roster_reuse:
-            return exact
+        if exact is None and not allow_roster_reuse:
+            return None
 
         scope, snapshot, sessions, pending = context
+        inspection = memo if memo is not None else read_inputs or {}
+        if exact is not None:
+            if not sessions:
+                return exact
+            try:
+                issued = (
+                    basis.receipt(cur, exact["version"], inspection)
+                    if pending and allow_roster_reuse
+                    else None
+                )
+                if issued is False:
+                    inspection["unbound_gap"] = True
+                    return None
+                binding = exact.get("exchange_binding")
+                if not _same_halts(
+                    cur,
+                    snapshot,
+                    sessions,
+                    exact["source_cutoff"],
+                    cutoff,
+                    inspection,
+                    pinned=not allow_roster_reuse,
+                ):
+                    return None
+                if binding:
+                    exchange = proof.PublishedStatus(**binding)
+                    try:
+                        if not exchange.current(sessions, cutoff):
+                            return None
+                    except ContractError:
+                        # A *different*, unverified binding is not a correction.
+                        inspection["unbound_gap"] = True
+                        return None
+                elif not proof.proof_namespace(cur, inspection):
+                    # Legacy exact match with no publisher or comparison store.
+                    return exact
+                else:
+                    # Pre-binding generations retain their exact read contract.
+                    # Don't infer a new origin from a replacement publication.
+                    try:
+                        exchange = load_exchange_status(cutoff)
+                    except ContractError as exc:
+                        if str(exc) in (
+                            "tdx_stock_status_digest",
+                            "tdx_stock_status_unreadable",
+                        ):
+                            return exact
+                        raise
+                    if exchange and exchange.published_at > cutoff:
+                        return exact
+                    if exchange and exchange.published_at > exact["source_cutoff"]:
+                        # A strict comparison is not an original binding. Only
+                        # the same generation and roster may reuse it, and only
+                        # after its separate 015 transaction actually committed.
+                        cert = None
+                        if (
+                            inspection.get("persistent_namespace")
+                            and inspection["namespace"][-1]
+                            and exact["scope"] == scope
+                        ):
+                            cert = proof.certificate(
+                                cur,
+                                week_start,
+                                exact,
+                                scope,
+                                exchange,
+                                cutoff,
+                                inspection,
+                                self.store._calendar_table,
+                                sessions,
+                                snapshot=snapshot,
+                            )
+                        if proof.legacy_match(cur, cert, exchange, cutoff):
+                            return exact
+                        checked = self._check_legacy_rows(
+                            cur, week_start, exact, context, cutoff, exchange
+                        )
+                        # 015 has one slot per version. A pinned refresh can
+                        # use an exact match, but must never evict the default
+                        # roster's comparison after replaying its own rows.
+                        if (
+                            checked is not None
+                            and memo is not None
+                            and allow_roster_reuse
+                        ):
+                            proof.legacy_match(
+                                cur, cert, exchange, cutoff, verified=memo
+                            )
+                        return checked
+                if not allow_roster_reuse:
+                    return exact
+                if issued is not None:
+                    cert = proof.certificate(
+                        cur,
+                        week_start,
+                        exact,
+                        scope,
+                        exchange,
+                        cutoff,
+                        inspection,
+                        self.store._calendar_table,
+                        sessions,
+                        snapshot=snapshot,
+                    )
+                    if not basis.matches(issued, cert):
+                        return None
+                elif not proof.matching_origin(
+                    cur,
+                    exact["version"],
+                    exchange,
+                    sessions,
+                    inspection,
+                    snapshot=snapshot,
+                    cutoff=cutoff,
+                    scope=scope,
+                ):
+                    return None
+            except AttributeError, KeyError, TypeError, ValueError, ContractError:
+                return None
+            return exact
         snapshot_id = scope["snapshot_id"]
         candidate = cur.execute(
             ROSTER_REUSE_GENERATION,
@@ -338,15 +648,39 @@ class StockWeeklyProjector:
         try:
             exchange = load_exchange_status(cutoff)
         except ContractError:
+            inspection["unbound_gap"] = True
+            return None
+        original_status = candidate.get("exchange_binding")
+        if original_status and (
+            exchange is None
+            or exchange.sha256 != original_status["sha256"]
+            and exchange.published_at > cutoff
+        ):
+            inspection["unbound_gap"] = True
             return None
         binding = exchange.sha256 if exchange else None
-        proof = (candidate["version"], snapshot_id, cutoff, binding)
-        # Both roster IDs and the generation are immutable. For fixed-as-of
-        # pages, recheck freshness in SQL before reusing the same input proof.
-        with self._replay_lock:
-            if proof in self._verified_rosters:
-                return candidate
-
+        # A certificate only proves the comparison. Selection and all real
+        # COMMIT, daily, session and scope gates above still run on every read.
+        cert = proof.certificate(
+            cur,
+            week_start,
+            candidate,
+            scope,
+            exchange,
+            cutoff,
+            inspection,
+            self.store._calendar_table,
+            sessions,
+            snapshot=snapshot,
+        )
+        issued = (
+            basis.receipt(cur, candidate["version"], inspection) if pending else None
+        )
+        if basis.matches(issued, cert) or (
+            issued is None and proof.proven(cur, cert, memo, cutoff)
+        ):
+            return candidate
+        identity = (candidate["version"], snapshot_id, binding, cert)
         source_cutoff = candidate["source_cutoff"]
         published = self._context(
             week_start,
@@ -357,33 +691,64 @@ class StockWeeklyProjector:
         )
         if published is None or published[0] != candidate["scope"]:
             return None
-        original = _replay_members(cur, published[1])
-        snapshot = _replay_members(cur, snapshot)
 
         try:
+            history = None
+            if (
+                memo is not None
+                and snapshot["details"].get("roster_kind") == "exchange_lifecycle"
+            ):
+                from market_data_foundation.storage.tdx_stock_weekly_halts import (
+                    visible_halt_history,
+                )
+
+                if "history" not in memo:
+                    memo["history"] = visible_halt_history(cur, cutoff)
+                history = memo["history"]
+            members = memo.setdefault("members", {}) if memo is not None else {}
+            original = _proof_snapshot(
+                cur, published[1], sessions, source_cutoff, members, history
+            )
+            snapshot = _proof_snapshot(
+                cur, snapshot, sessions, cutoff, members, history
+            )
             old = _roster_inputs(
                 original,
                 sessions,
                 source_cutoff,
                 load_exchange_status(source_cutoff),
+                pending=pending,
             )
-            current = _roster_inputs(snapshot, sessions, cutoff, exchange)
+            current = _roster_inputs(
+                snapshot, sessions, cutoff, exchange, pending=pending
+            )
+            confirmed = _week_proof(old, current, sessions)
         except AttributeError, KeyError, TypeError, ValueError, ContractError:
             return None
-        if not old or not current or old.keys() != current.keys():
+        if confirmed is None:
             return None
 
-        # A generation can predate the consolidated exchange file. An added
-        # confirmation is safe only if that session was already reported as
-        # no-trade. Never discard a halt or change a listing interval.
-        confirmed = {}
-        for key, inputs in old.items():
-            latest = current[key]
-            if inputs[:-1] != latest[:-1] or not inputs[-1] <= latest[-1]:
-                return None
-            added = latest[-1] - inputs[-1]
-            if added:
-                confirmed[key] = {day.isoformat() for day in added}
+        # A new cutoff always re-evaluates both rosters and dated evidence.
+        # Only reuse a successful full comparison for the same immutable inputs.
+        evidence = _version(
+            [
+                bool(exchange and exchange.has_delistings),
+                [
+                    (key, listing, end, states, exchange_end)
+                    for key, (listing, end, states, exchange_end, _, _) in sorted(
+                        current.items()
+                    )
+                ],
+                [(key, sorted(days)) for key, days in sorted(confirmed.items())],
+            ]
+        )
+        with self._replay_lock:
+            if any(
+                key == identity and token == evidence
+                for key, _, token in self._verified_rosters
+            ):
+                self._verified_rosters.append((identity, cutoff, evidence))
+                return candidate
 
         # Replay at the requested instant, using its actual roster and status.
         # Publication time, scope and version still belong to the original.
@@ -397,14 +762,52 @@ class StockWeeklyProjector:
             confirmed,
             current,
             page,
+            inspection,
         )
         if replayed is None:
             return None
+        proof.proven(cur, cert, memo, cutoff, verified=True)
         with self._replay_lock:
-            self._verified_rosters.append(proof)
+            self._verified_rosters.append((identity, cutoff, evidence))
         return (
             dict(candidate, replayed_page=replayed) if page is not None else candidate
         )
+
+    def _check_legacy_rows(self, cur, week, exact, context, cutoff, exchange):
+        """A newer visible file can revoke a halt even on a pre-binding 014.
+
+        Compare only the exact generation. This is not a cross-roster proof,
+        and never assigns an origin or changes a row.
+        """
+        from market_data_foundation.storage.tdx_stock_weekly_halts import (
+            with_retained_halts,
+        )
+
+        _, snapshot, sessions, pending = context
+        snapshot = with_retained_halts(
+            cur, _replay_members(cur, snapshot), sessions, cutoff
+        )
+        daily = self._daily_inputs(cur, snapshot, sessions, cutoff, exchange)
+        retained = {
+            (row["market"], row["instrument"]): row["result"]
+            for row in cur.execute(
+                "SELECT market,instrument,result "
+                "FROM mdf_tdx_daily.stock_derived_weekly_bar WHERE version=%s",
+                (exact["version"],),
+            )
+        }
+        for row in _stock_rows(
+            snapshot,
+            daily,
+            week_start=week,
+            sessions=sessions,
+            pending=pending,
+            cutoff=cutoff,
+            exchange=exchange,
+        ):
+            if retained.pop((row["market"], row["instrument"]), None) != row:
+                return None
+        return None if retained else exact
 
     def _replay_published_rows(
         self,
@@ -417,6 +820,7 @@ class StockWeeklyProjector:
         confirmed,
         roster_inputs,
         page,
+        inspection,
     ):
         _, snapshot, sessions, pending = context
         inputs = self._daily_inputs(cur, snapshot, sessions, cutoff, exchange)
@@ -439,7 +843,8 @@ class StockWeeklyProjector:
                 total += 1
 
         matches = retained_count == len(retained)
-        for expected in _stock_rows(
+        missing = False
+        for expected, provable in _stock_rows(
             snapshot,
             inputs,
             week_start=week_start,
@@ -448,14 +853,22 @@ class StockWeeklyProjector:
             cutoff=cutoff,
             exchange=exchange,
             roster_inputs=roster_inputs,
+            with_proof=True,
         ):
             key = expected["market"], expected["instrument"]
-            if retained.pop(key, None) != expected:
+            missing |= bool(expected["missing_sessions"])
+            if retained.pop(key, None) != expected or not provable:
                 matches = False
             days = confirmed.pop(key, None)
             if days is not None and not days.issubset(expected["no_trade_sessions"]):
                 matches = False
         if matches and not retained and not confirmed:
+            if missing:
+                # Equal gaps authorize neither reuse nor a new publication.
+                # Only a real input change should unblock a refresh.
+                if pending:
+                    inspection["unbound_gap"] = True
+                return None
             return rows, total
 
     def read(
@@ -482,7 +895,10 @@ class StockWeeklyProjector:
             )
             if context is None:
                 return None
-            with conn.cursor(row_factory=dict_row) as cur:
+            with (
+                conn.cursor(row_factory=dict_row) as cur,
+                self._read_inputs.at(cur, cutoff, snapshot_id) as inputs,
+            ):
                 result = self._selected_generation(
                     conn,
                     cur,
@@ -490,6 +906,7 @@ class StockWeeklyProjector:
                     cutoff,
                     context,
                     allow_roster_reuse=snapshot_id is None,
+                    read_inputs=inputs,
                     # Preserve PostgreSQL's bigint OFFSET handling for oversized input.
                     page=(market, offset, limit) if offset <= 2**63 - 1 else None,
                 )
@@ -532,6 +949,23 @@ class StockWeeklyProjector:
             provider_requests=0,
         )
 
+    @staticmethod
+    @contextmanager
+    def _builder(conn, week_start):
+        # A transaction lock taken after a REPEATABLE READ snapshot can wait
+        # for another publisher and then miss its commit, creating a duplicate.
+        # Acquire the same per-week key before opening the reader/writer snapshot.
+        require(type(week_start) is date, "tdx_week_start")
+        key = (week_start.toordinal(),)
+        with conn.transaction():
+            conn.execute("SET LOCAL lock_timeout='5s'")
+            conn.execute("SELECT pg_advisory_lock(721606,%s)", key)
+        try:
+            yield
+        finally:
+            with conn.transaction():
+                conn.execute("SELECT pg_advisory_unlock(721606,%s)", key)
+
     def refresh(
         self,
         week_start,
@@ -542,22 +976,17 @@ class StockWeeklyProjector:
     ):
         """Allow explicit rebuilds of weeks affected by a status correction."""
         require(type(rebuild_for_status) is bool, "tdx_stock_status_rebuild")
-        with self.store.connector() as conn:
+        with self.store.connector() as conn, self._builder(conn, week_start):
             with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                # The cutoff must precede the first MVCC snapshot. A clock read
-                # after waiting for the builder lock could include a daily COMMIT
-                # that this transaction's snapshot cannot see.
+                # Use the actual transaction start, not a clock sampled after
+                # the first MVCC snapshot or an earlier daily job timestamp.
                 now = cur.execute("SELECT transaction_timestamp() AS now").fetchone()[
                     "now"
                 ]
                 cutoff = (source_cutoff or now).astimezone(UTC)
                 _scope_clock(week_start, cutoff)
-                # This lock only serializes projected weeks, never daily writers.
                 cur.execute("SET LOCAL lock_timeout='5s'")
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(721606,%s)", (week_start.toordinal(),)
-                )
                 require(cutoff <= now, "tdx_stock_derived_weekly_future_cutoff")
                 floor = cur.execute(
                     "SELECT mdf_tdx_daily.kline_visible_at(%s,%s,NULL) AS floor",
@@ -577,6 +1006,7 @@ class StockWeeklyProjector:
                 if context is None:
                     return None
                 scope, snapshot, sessions, pending = context
+                inspection = {}
                 if rebuild_for_status:
                     status = load_exchange_status(cutoff)
                     require(
@@ -592,7 +1022,10 @@ class StockWeeklyProjector:
                         cutoff,
                         context,
                         allow_roster_reuse=snapshot_id is None,
+                        memo=inspection,
                     )
+                if inspection.get("unbound_gap"):
+                    return None
                 if cached is not None:
                     name, cutoff, scope = (
                         cached["version"],
@@ -600,6 +1033,18 @@ class StockWeeklyProjector:
                         cached["scope"],
                     )
                 else:
+                    # A missing reuse proof is not itself evidence to publish.
+                    # Unknown future sessions are normal in an unfinished week.
+                    if (
+                        source_cutoff is None
+                        and snapshot_id is None
+                        and not rebuild_for_status
+                    ):
+                        elapsed = tuple(day for day in sessions if day not in pending)
+                        if not elapsed or not _roster_inputs(
+                            snapshot, elapsed, cutoff, None
+                        ):
+                            return None
                     name = self._publish(
                         conn,
                         cur,
@@ -609,26 +1054,55 @@ class StockWeeklyProjector:
                         snapshot,
                         sessions,
                         pending,
+                        snapshot_id is None,
                     )
             evidence = tdx_kline_visibility.seal(conn, P0_SCHEMA, FAMILY, name)
             require(
                 evidence is not None, "tdx_stock_derived_weekly_commit_evidence_missing"
             )
+            if (
+                inspection.get("proof_updates")
+                and cached is not None
+                and cached["scope"] == context[0]
+            ):
+                # A direct refresh can verify an exact legacy version too.
+                proof.persist_proofs(conn, inspection)
         return dict(
             version=name, source_cutoff=cutoff, published_at=evidence[0], scope=scope
         )
 
     def _publish(
-        self, conn, cur, week_start, cutoff, scope, snapshot, sessions, pending
+        self,
+        conn,
+        cur,
+        week_start,
+        cutoff,
+        scope,
+        snapshot,
+        sessions,
+        pending,
+        bind_default=False,
     ):
+        from market_data_foundation.storage.tdx_stock_weekly_halts import (
+            with_retained_halts,
+        )
+
         exchange = load_exchange_status(cutoff)
+        snapshot = with_retained_halts(cur, snapshot, sessions, cutoff)
+        stored = scope
+        if exchange:
+            binding = proof.PublishedStatus.bind(
+                snapshot, scope, exchange, sessions, cutoff
+            )
+            # Keep private metadata out of public scope, context and version.
+            stored = dict(scope, _exchange=binding._asdict())
         name = _version([FAMILY, week_start.isoformat(), scope, cutoff.isoformat()])
         inserted = cur.execute(
             """INSERT INTO mdf_tdx_daily.stock_derived_weekly_generation
                (version,week_start,source_cutoff,context_key,scope)
                VALUES (%s,%s,%s,%s,%s) ON CONFLICT (version) DO NOTHING
                RETURNING version""",
-            (name, week_start, cutoff, _version([FAMILY, scope]), Jsonb(scope)),
+            (name, week_start, cutoff, _version([FAMILY, scope]), Jsonb(stored)),
         ).fetchone()
         if inserted is None:
             return name
@@ -641,11 +1115,36 @@ class StockWeeklyProjector:
             pending=pending,
             cutoff=cutoff,
             exchange=exchange,
+            with_proof=True,
         )
+        published_rows = 0
+        has_missing = False
         with cur.copy("""COPY mdf_tdx_daily.stock_derived_weekly_bar
                      (version,market,instrument,result) FROM STDIN""") as copy:
-            for row in results:
+            for row, provable in results:
                 copy.write_row((name, row["market"], row["instrument"], Jsonb(row)))
+                published_rows += 1
+                has_missing |= bool(row["missing_sessions"])
+                # Only the original publisher can bind a known open-week
+                # gap to its daily change frontier. Never infer that proof
+                # later by comparing two incomplete results.
+                bind_default &= provable and (
+                    bool(pending) or not row["missing_sessions"]
+                )
+        proof.publication_status(
+            cur,
+            name,
+            exchange,
+            sessions,
+            snapshot=snapshot,
+            cutoff=cutoff,
+            scope=scope,
+            calendar=self.store._calendar_table,
+            has_missing=has_missing,
+            bind_default=bind_default
+            and published_rows > 0
+            and len(pending) < len(sessions),
+        )
         tdx_kline_visibility.register(conn, P0_SCHEMA, FAMILY, name)
         return name
 
@@ -669,16 +1168,34 @@ class StockWeeklyProjector:
             ),
         ).fetchall()
 
-    def drain(self, *, limit=4):
+    @contextmanager
+    def _inspection(self, memo):
+        with self.store.connector() as conn:
+            with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                yield conn, cur
+            if memo.get("proof_updates"):
+                from market_data_foundation.storage.tdx_stock_weekly_proof import (
+                    persist_proofs,
+                )
+
+                # Never write on GET or in the inspection snapshot. Keep the
+                # same database connection for the independent proof commit.
+                persist_proofs(conn, memo)
+
+    def drain(self, *, limit=4, priority_day=None):
         """Refresh weeks with stale daily inputs, roster, or calendar context."""
         require(type(limit) is int and 1 <= limit <= 20, "tdx_weekly_refresh_limit")
-        pending = []
-        with (
-            self.store.connector() as conn,
-            conn.transaction(),
-            conn.cursor(row_factory=dict_row) as cur,
-        ):
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        require(priority_day is None or type(priority_day) is date, "tdx_weekly_day")
+        from market_data_foundation.storage.tdx_stock_weekly_refresh import (
+            already_checked,
+            confirmed_key,
+            inspection_keys,
+            remember_checked,
+        )
+
+        pending, unsealed, checked, memo = [], [], [], {}
+        with self._inspection(memo) as (conn, cur):
             # Keep the clock, candidate weeks, and their validity in one snapshot.
             cutoff = cur.execute("SELECT transaction_timestamp() AS now").fetchone()[
                 "now"
@@ -694,7 +1211,39 @@ class StockWeeklyProjector:
             # Archive fills invalidate published weeks. Only ordinary changes
             # can schedule a first generation without an explicit refresh.
             weeks = cur.execute(
-                """SELECT week_start FROM mdf_tdx_daily.stock_weekly_daily_changes
+                """SELECT week_start, ARRAY(
+                    SELECT g.version
+                    FROM mdf_tdx_daily.stock_derived_weekly_generation g
+                    JOIN mdf_tdx_daily.kline_commit_evidence e
+                      ON e.family='stock-derived-weekly' AND e.version_id=g.version
+                    WHERE g.week_start=changed.week_start AND e.committed_at IS NULL
+                      AND mdf_tdx_daily.kline_visible_at(
+                        'stock-derived-weekly',g.version,NULL) <= %(cutoff)s
+                ) AS unsealed,
+                -- Only immutable publication metadata, never daily/bar rows.
+                -- Bind every visible version and commit, not just max/count.
+                (SELECT sha256(convert_to(jsonb_agg(
+                    (g.version,g.context_key,g.source_cutoff,g.scope,v.committed,
+                     g.xmin::text,g.ctid::text)
+                    ORDER BY g.version)::text,'UTF8'))
+                 FROM mdf_tdx_daily.stock_derived_weekly_generation g
+                 CROSS JOIN LATERAL (SELECT mdf_tdx_daily.kline_visible_at(
+                    'stock-derived-weekly',g.version,NULL) AS committed) v
+                 WHERE g.week_start=changed.week_start
+                   AND g.source_cutoff <= %(cutoff)s AND v.committed <= %(cutoff)s
+                ) AS generations,
+                (SELECT sha256(convert_to(jsonb_agg(
+                    (d.source,d.batch_id,d.available_at,d.xmin::text,d.ctid::text)
+                    ORDER BY d.source,d.batch_id)::text,'UTF8'))
+                 FROM mdf_tdx_daily.stock_weekly_daily_changes d
+                 WHERE d.week_start=changed.week_start
+                   AND d.available_at <= %(cutoff)s
+                ) AS daily,
+                EXISTS (SELECT FROM mdf_tdx_daily.stock_weekly_daily_changes d
+                        WHERE d.week_start=changed.week_start
+                          AND d.available_at IS NULL) AS uncertain
+                FROM (
+                SELECT week_start FROM mdf_tdx_daily.stock_weekly_daily_changes
                 WHERE source <> %(archive)s AND available_at <= %(cutoff)s
                 UNION
                 SELECT d.week_start FROM mdf_tdx_daily.stock_weekly_daily_changes d
@@ -707,24 +1256,56 @@ class StockWeeklyProjector:
                 WHERE source_cutoff <= %(cutoff)s
                   AND mdf_tdx_daily.kline_visible_at(
                     'stock-derived-weekly',version,NULL) <= %(cutoff)s
-                ORDER BY week_start DESC""",
+                ) changed ORDER BY week_start DESC""",
                 dict(cutoff=cutoff, archive=ARCHIVE_SOURCE),
             ).fetchall()
+            if priority_day is not None:
+                target = priority_day - timedelta(days=priority_day.weekday())
+                weeks.sort(key=lambda row: row["week_start"] != target)
+            keys = inspection_keys(self.store, conn, cur, weeks, cutoff, floor, memo)
             for row in weeks:
                 week = row["week_start"]
+                unsealed.extend(row.get("unsealed", ()))
+                key = keys.get(week)
+                if already_checked(key):
+                    checked.append(key)
+                    continue
                 context = self._context(
                     week, cutoff, None, with_members=False, connection=conn
                 )
-                if (
-                    context is not None
-                    and self._selected_generation(
-                        conn, cur, week, cutoff, context, allow_roster_reuse=True
-                    )
-                    is None
-                ):
+                if context is None:
+                    continue
+                selected = self._selected_generation(
+                    conn,
+                    cur,
+                    week,
+                    cutoff,
+                    context,
+                    allow_roster_reuse=True,
+                    memo=memo,
+                )
+                if selected is None:
                     pending.append(week)
+                elif key is not None:
+                    confirmed = confirmed_key(cur, key, context, selected, memo)
+                    if confirmed is not None:
+                        checked.append(confirmed)
+        remember_checked(checked)
+
+        # A crash between COMMIT and seal leaves a readable but short-lived
+        # pg_xact_commit_timestamp. Seal that original version, never reissue it.
+        if unsealed:
+            with self.store.connector() as conn:
+                for version in unsealed[:limit]:
+                    require(
+                        tdx_kline_visibility.seal(conn, P0_SCHEMA, FAMILY, version)
+                        is not None,
+                        "tdx_stock_derived_weekly_commit_evidence_missing",
+                    )
 
         # Recheck on the writer's own snapshot after releasing the inspection one.
+        # A bounded pass leaves all remaining invalidations in the existing
+        # change ledger and generation context for the next drain or publication.
         rebuilt = []
         for week in pending:
             projection = self.refresh(week)

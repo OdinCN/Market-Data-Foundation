@@ -3,10 +3,13 @@
 import gzip
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import time
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -408,17 +411,60 @@ def test_jolts_worker_composition_uses_shared_default_only_for_jolts(
     assert CpiRequestControl(path).lock_path.exists()
 
 
+@contextmanager
+def _jolts_child(script):
+    child = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        bufsize=0,
+    )
+    try:
+        yield child
+    finally:
+        # Also clean up if the fixture never reaches the transfer or an assertion fails.
+        try:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=2)
+        finally:
+            child.stdin.close()
+            child.stdout.close()
+
+
+def _await_jolts_body(child, *, timeout=15):
+    if not select.select([child.stdout], [], [], timeout)[0]:
+        raise TimeoutError("JOLTS worker startup timed out")
+    if child.stdout.read(1) != b"B":
+        raise RuntimeError("JOLTS worker exited or sent invalid body signal")
+
+
+def test_jolts_stalled_startup_is_bounded_and_reaped():
+    with _jolts_child("import os; os.read(0, 1)") as child:
+        with pytest.raises(TimeoutError, match="startup timed out"):
+            _await_jolts_body(child, timeout=0.2)
+    assert child.returncode == -signal.SIGKILL
+
+
+def test_jolts_early_exit_is_not_body_readiness():
+    with _jolts_child("raise SystemExit(17)") as child:
+        with pytest.raises(RuntimeError, match="worker exited"):
+            _await_jolts_body(child)
+        assert child.wait(timeout=2) == 17
+
+
 def test_killed_jolts_transfer_releases_lock_retains_count_and_interrupt_guard(
     monkeypatch, tmp_path
 ):
+    from datetime import datetime, timedelta
+
     path = tmp_path / "shared.json"
     ready = tmp_path / "body-started"
     monkeypatch.setattr(transport, "DEFAULT_REQUEST_CONTROL_PATH", path)
     monkeypatch.setattr(transport, "TOTAL_SECONDS", 1.2)
-    real = subprocess.Popen
-    children = []
     script = f"""
-import os, time
+import os
+if os.read(0, 1) != b"G": raise SystemExit(2)
 from pathlib import Path
 from market_data_foundation.historical import bls_material_transport as t
 class Response:
@@ -430,7 +476,8 @@ class Response:
     def raw(self): return self
     def stream(self, *args, **kwargs):
         Path({str(ready)!r}).write_text("started")
-        time.sleep(60)
+        os.write(1, b"B")
+        os.read(0, 1)
         yield b"never returned"
 class Session:
     def __enter__(self): return self
@@ -443,27 +490,49 @@ t._worker(
 )
 """
 
-    def slow(args, **options):
-        child = real([sys.executable, "-c", script], **options)
-        children.append(child)
-        return child
+    with _jolts_child(script) as child:
+        # Force startup beyond the transfer budget. No request can start before G.
+        assert not select.select([child.stdout], [], [], 1.3)[0]
+        assert not ready.exists() and not path.exists()
+        child.stdin.write(b"G")
+        _await_jolts_body(child)
+        assert ready.read_text() == "started" and child.poll() is None
+        with pytest.raises(CpiRequestControlError, match="request_in_flight"):
+            with CpiRequestControl(path).attempt():
+                pytest.fail("worker must hold the shared lock during the body")
 
-    monkeypatch.setattr(transport.subprocess, "Popen", slow)
-    observed = []
-    with pytest.raises(BlsWebError, match="timeout"):
-        transport.fetch_bls_material(
-            URL.replace("cpi_", "jolts_"), "jolts", observer=observed.append
-        )
-    assert ready.exists() and children[0].poll() is not None and not observed
+        # Only now start the real supervisor deadline against the blocked worker.
+        children = []
+
+        def running(args, **options):
+            assert args[4] == "jolts" and args[7] == str(path)
+            children.append(child)
+            return child
+
+        monkeypatch.setattr(transport.subprocess, "Popen", running)
+        observed = []
+        with pytest.raises(BlsWebError, match="timeout"):
+            transport.fetch_bls_material(
+                URL.replace("cpi_", "jolts_"), "jolts", observer=observed.append
+            )
+        # Check before fixture cleanup: transport, not the fixture, killed and reaped.
+        assert children == [child] and child.returncode == -signal.SIGKILL
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
+        assert not observed
+
     state = json.loads(path.read_text())
     assert len(state["requests"]) == 1 and state["in_flight_at"] is not None
-    assert not (tmp_path / "result.json").exists()
-    with pytest.raises(CpiRequestControlError, match="request_interrupted"):
-        with CpiRequestControl(path).attempt():
+    assert not (tmp_path / "result.json").exists() and not (tmp_path / "body").exists()
+    at = datetime.fromisoformat(state["checked_at"])
+    until = datetime.fromisoformat(state["in_flight_at"]) + timedelta(seconds=30)
+    with pytest.raises(CpiRequestControlError, match="request_interrupted") as caught:
+        with CpiRequestControl(path, clock=lambda: at).attempt():
             pytest.fail("not admitted after interrupted exchange")
     state = json.loads(path.read_text())
     assert len(state["requests"]) == 1 and state["in_flight_at"] is None
-    assert state["recovery_until"] is not None
+    assert state["recovery_until"] == until.isoformat()
+    assert caught.value.retry_at == until
 
 
 @pytest.mark.parametrize(

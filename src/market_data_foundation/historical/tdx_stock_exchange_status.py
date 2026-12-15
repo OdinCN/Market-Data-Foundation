@@ -4,7 +4,7 @@ import json
 import os
 import re
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -91,6 +91,77 @@ class ExchangeStatus:
         self.sha256 = sha256(raw).hexdigest()
         self._cutoff = cutoff
         self._today = cutoff.astimezone(SHANGHAI).date()
+
+    def visibility_key(self, sessions=None):
+        """Stable on a clock tick, different across a material visibility edge."""
+        if sessions is None:
+            # The file digest binds all values. The active visibility frontier
+            # and clipped endpoints distinguish different views of that file.
+            return (
+                self.sha256,
+                self._today.isoformat(),
+                max(
+                    (
+                        clock.astimezone(UTC).isoformat()
+                        for values in self._suspensions.values()
+                        for _, _, clock in values
+                        if clock <= self._cutoff
+                    ),
+                    default=None,
+                ),
+                max(
+                    (
+                        clock.astimezone(UTC).isoformat()
+                        for values in self._delisted.values()
+                        for _, clock in values
+                        if clock <= self._cutoff
+                    ),
+                    default=None,
+                ),
+            )
+        days = set(sessions)
+        # Only actual facts effective for these sessions bind a new publication.
+        return (
+            sorted(
+                (key, day.isoformat())
+                for key, facts in self._suspensions.items()
+                for first, last, clock in facts
+                if clock <= self._cutoff
+                and first <= sessions[-1]
+                and last >= sessions[0]
+                for day in days
+                if first <= day <= min(last, self._today)
+            ),
+            sorted(
+                (key, day.isoformat())
+                for key, facts in self._delisted.items()
+                for day, clock in facts
+                if day <= min(sessions[-1], self._today) and clock <= self._cutoff
+            ),
+        )
+
+    def next_change(self, sessions):
+        """First later instant at which this file can change this week's facts."""
+        clocks = (
+            (day, stamp)
+            for entries in self._suspensions.values()
+            for start, end, stamp in entries
+            for day in sessions
+            if start <= day <= end
+        )
+        ends = (
+            (day, stamp)
+            for entries in self._delisted.values()
+            for day, stamp in entries
+            if day <= sessions[-1]
+        )
+        edges = (
+            max(stamp, datetime.combine(day, datetime.min.time(), SHANGHAI))
+            for pairs in (clocks, ends)
+            for day, stamp in pairs
+        )
+        change = min((t for t in edges if t > self._cutoff), default=None)
+        return change.astimezone(UTC).isoformat() if change else None
 
     def suspensions(self, key, start, end):
         return [

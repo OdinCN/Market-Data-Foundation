@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 
 from market_data_foundation.canonical.model import require
+from market_data_foundation.historical.tdx_p0_jobs import refresh_after_publication
 from market_data_foundation.historical.tdx_p0_roster import build_roster
 
 
@@ -53,4 +54,5 @@ def publish_roster(store, raw, provider, directory_proof):
         available_at=datetime.now(UTC).isoformat(),
     )
     store.save_universe(snapshot)
+    refresh_after_publication(store)
     return store.universe(snapshot_id=snapshot["snapshot_id"])

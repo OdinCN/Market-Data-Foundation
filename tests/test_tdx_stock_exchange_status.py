@@ -351,3 +351,208 @@ def test_explicit_status_rebuild_requires_visible_publication(bind, monkeypatch)
     publish.assert_not_called()
     assert projector.refresh(WEEK, rebuild_for_status=True)["version"] == "revised"
     publish.assert_called_once()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_original_binding_and_later_withdrawal(bind, monkeypatch, explicit):
+    """Even a pinned directory cannot expose a withdrawn halt as current."""
+    from market_data_foundation.storage import tdx_stock_weekly_derived as derived
+
+    path = bind(suspensions=[event(start="2020-01-06", end="2020-01-10")])
+    store, conn, cur = postgres_fixture([])
+    projector = StockWeeklyProjector(store)
+    scope = dict(
+        snapshot_id="original",
+        sessions=[str(d) for d in DAYS[:5]],
+        pending_sessions=[],
+    )
+    snapshot = dict(
+        snapshot_id="original",
+        details={},
+        members=[dict(market=KEY[0], instrument=KEY[1], evidence=EVIDENCE)],
+    )
+    context = scope, snapshot, DAYS[:5], set()
+    cur.fetchone.return_value = {"version": "inserted"}
+    monkeypatch.setattr(derived.tdx_kline_visibility, "register", MagicMock())
+    version = projector._publish(conn, cur, WEEK, PUBLISHED, *context)
+    stored = cur.execute.call_args_list[0].args[1][-1].obj
+    assert stored.keys() == scope.keys() | {"_exchange"}
+    assert stored["_exchange"]["roster"] and stored["_exchange"]["facts"]
+    assert "_exchange" not in scope
+    assert version == derived._version(
+        [derived.FAMILY, str(WEEK), scope, PUBLISHED.isoformat()]
+    )
+    row = cur.copy.return_value.__enter__.return_value.write_row.call_args.args[0][-1]
+    assert row.obj["state"] == "NO_TRADES"
+    prior = dict(
+        version=version,
+        scope=scope,
+        source_cutoff=PUBLISHED,
+        exchange_binding=stored["_exchange"],
+    )
+    monkeypatch.setattr(projector, "_generation", lambda *a, **kw: prior)
+
+    def select(cutoff, memo=None):
+        return projector._selected_generation(
+            conn, cur, WEEK, cutoff, context, allow_roster_reuse=not explicit, memo=memo
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "read_bytes", lambda *_: pytest.fail("file read"))
+        path.write_bytes(b"broken")
+        assert select(CUTOFF) == prior
+        path.unlink()
+        assert select(CUTOFF) == prior
+
+    bind(available_at=CUTOFF.isoformat())
+    assert select(CUTOFF - timedelta(microseconds=1)) == prior
+    assert select(CUTOFF) is None
+    path.write_bytes(b"broken replacement")
+    memo = {}
+    assert select(CUTOFF, memo) is None and memo["unbound_gap"]
+
+
+def test_same_digest_cannot_hide_a_later_effective_halt(bind):
+    from market_data_foundation.storage.tdx_stock_weekly_proof import PublishedStatus
+
+    delayed = event(start="2020-01-07", end="2020-01-09")
+    delayed["available_at"] = CUTOFF.isoformat()
+    bind(suspensions=[delayed])
+    status = load_exchange_status(PUBLISHED)
+    publication = PublishedStatus.bind(
+        dict(snapshot_id="original", members=[], details={}),
+        dict(
+            snapshot_id="original",
+            sessions=list(map(str, DAYS[:5])),
+            pending_sessions=[],
+        ),
+        status,
+        DAYS[:5],
+        PUBLISHED,
+    )
+    assert publication.current(DAYS[:5], CUTOFF - timedelta(microseconds=1))
+    assert not publication.current(DAYS[:5], CUTOFF)
+
+
+def test_legacy_exact_comparison_requires_committed_current_inputs(bind, monkeypatch):
+    """A read can verify the old week, but only refresh can retain the comparison."""
+    from market_data_foundation.storage import tdx_stock_weekly_derived as derived
+
+    proof = derived.proof
+    days = DAYS[:5]
+    halt = event(start=str(days[0]), end=str(days[-1]))
+    bind(suspensions=[halt])
+    scope = dict(snapshot_id="old", sessions=list(map(str, days)), pending_sessions=[])
+    snapshot = dict(
+        snapshot_id="old",
+        members=[dict(market=KEY[0], instrument=KEY[1], evidence=EVIDENCE)],
+        details={},
+    )
+    exact = dict(
+        version="old-week",
+        source_cutoff=BEFORE,
+        published_at=BEFORE,
+        daily_key="original",
+        scope=scope,
+    )
+    store, conn, cur = postgres_fixture([])
+    projector = StockWeeklyProjector(store)
+    monkeypatch.setattr(projector, "_generation", lambda *a, **kw: exact)
+    monkeypatch.setattr(proof, "_FACTS", proof.OrderedDict())
+    monkeypatch.setattr(proof, "proof_rosters", lambda *a: "headers")
+    inputs = dict(issuer="local", member="seal", writable=True)
+
+    def namespace(_, memo):
+        memo["persistent_namespace"] = inputs["issuer"]
+        memo["namespace"] = ("reader", "boot", 7, 8, inputs["writable"])
+        return memo["namespace"]
+
+    monkeypatch.setattr(proof, "proof_namespace", namespace)
+    monkeypatch.setattr(proof, "_members", lambda *a: inputs["member"])
+    (row,) = derived._stock_rows(
+        snapshot,
+        [],
+        week_start=WEEK,
+        sessions=days,
+        pending=set(),
+        cutoff=CUTOFF,
+        exchange=load_exchange_status(CUTOFF),
+    )
+    assert row["state"] == "NO_TRADES"
+    daily = MagicMock(return_value=[])
+    monkeypatch.setattr(projector, "_daily_inputs", daily)
+    receipt = None
+
+    def select(sql, params):
+        assert sql.lstrip().startswith("SELECT") and params == ("old-week",)
+        if "stock_derived_weekly_bar" in sql:
+            return [dict(market=KEY[0], instrument=KEY[1], result=row)]
+        if "stock_derived_weekly_generation" in sql:
+            cur.fetchone.return_value = dict(xid="10", tid="(0,7)")
+        else:
+            assert "stock_derived_weekly_proof" in sql
+            cur.fetchone.return_value = receipt
+        return cur
+
+    cur.execute.side_effect = select
+
+    def read(at, *, memo=None, pinned=False, replay=True):
+        daily.reset_mock()
+        result = projector._selected_generation(
+            conn,
+            cur,
+            WEEK,
+            at,
+            (scope, snapshot, days, set()),
+            allow_roster_reuse=not pinned,
+            memo=memo,
+        )
+        assert daily.call_count == int(replay)
+        return result
+
+    assert read(CUTOFF) is exact
+    memo = {}
+    assert read(CUTOFF, memo=memo) is exact
+    token, stamp = memo["proof_updates"]["old-week"]
+    assert stamp == CUTOFF
+    committed = CUTOFF + timedelta(seconds=3)
+    receipt = dict(input_key=token, checked_at=stamp, committed=committed)
+    assert read(committed - timedelta(microseconds=1)) is exact
+    assert read(committed, replay=False) is exact
+    assert read(committed, pinned=True, replay=False) is exact
+    # Even a cross-roster certificate with identical weekly facts cannot
+    # consume this receipt: no origin or default publication was established.
+    cert = proof.certificate(
+        cur,
+        WEEK,
+        exact,
+        scope,
+        load_exchange_status(committed),
+        committed,
+        {},
+        store._calendar_table,
+        days,
+        snapshot=snapshot,
+    )
+    assert cert and not proof.proven(cur, cert, {}, committed)
+    for source, field, change in (
+        (inputs, "member", "new"),
+        (inputs, "issuer", "other"),
+        (inputs, "writable", False),
+        (exact, "daily_key", "corrected"),
+        (receipt, "committed", None),
+        (receipt, "checked_at", CUTOFF - timedelta(seconds=1)),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(source, field, change)
+            assert read(committed) is exact
+    saved, receipt = receipt, None
+    assert read(committed) is exact
+    receipt = saved
+    bind(suspensions=[halt], revision=2)
+    assert read(committed) is exact
+    bind(available_at=committed.isoformat())
+    memo = {}
+    assert read(committed, memo=memo) is None
+    assert "proof_updates" not in memo
+    assert read(committed, pinned=True) is None

@@ -6,7 +6,7 @@ import threading
 import tomllib
 from contextlib import nullcontext
 from copy import copy
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from functools import cache
 from pathlib import Path
 
@@ -280,18 +280,13 @@ class PgStore:
             connection.close()
             self.writers.connection = None
 
-    def refresh_derived_weeks(self, day):
+    def refresh_derived_weeks(self, day=None):
+        """Drain locally invalidated weeks after a daily or roster publication."""
         from market_data_foundation.storage.tdx_stock_weekly_derived import (
             StockWeeklyProjector,
-            installed,
         )
 
-        with self.connector() as conn:
-            if not installed(conn):
-                return
-        projector = StockWeeklyProjector(self)
-        projector.refresh(day - timedelta(days=day.weekday()))
-        projector.drain(limit=1)
+        return StockWeeklyProjector(self).drain(limit=20, priority_day=day)
 
     def write(self, batch):
         conn = getattr(self.writers, "connection", None)
@@ -844,6 +839,9 @@ class PgStore:
         from market_data_foundation.historical.tdx_stock_exchange_status import (
             load_exchange_status,
         )
+        from market_data_foundation.storage.tdx_stock_weekly_halts import (
+            stock_retained_halts,
+        )
 
         exchange = load_exchange_status(as_of)
         params = dict(
@@ -869,29 +867,43 @@ class PgStore:
                 + " SELECT * FROM versions ORDER BY trading_day",
                 params,
             ).fetchall()
-            suspensions = self._retained_suspensions(cur, params)
+            # Select the listing episode from a complete exchange directory.
+            # Its date scopes signed halt evidence; lifecycle trimming still
+            # requires its own proof. Daily acquisition keeps its original reader.
             lifecycle = cur.execute(
-                """SELECT m.evidence FROM mdf_tdx_daily.p0_members m
+                """SELECT m.evidence->>'listing_date' AS listed,
+                       CASE WHEN m.evidence->>'sha256' ~ '^[0-9a-f]{64}$'
+                          OR m.evidence#>>'{listing_evidence,sha256}' ~ '^[0-9a-f]{64}$'
+                       THEN m.evidence END AS evidence
+                FROM mdf_tdx_daily.p0_members m
                 JOIN mdf_tdx_daily.p0_universes u USING (snapshot_id)
                 WHERE (m.market,m.instrument)=(%(market)s,%(instrument)s)
                   AND u.available_at <= %(cutoff)s
                   AND u.details->>'roster_kind'='exchange_lifecycle'
-                  AND (m.evidence->>'listing_date' IS NOT NULL
-                       OR m.evidence->>'delist_date' IS NOT NULL)
-                  AND (m.evidence->>'sha256' ~ '^[0-9a-f]{64}$'
-                       OR m.evidence#>>'{listing_evidence,sha256}' ~ '^[0-9a-f]{64}$')
+                  AND (SELECT count(*)=3 AND bool_and((s->>'state'='COMPLETE') IS TRUE)
+                       FROM jsonb_array_elements(u.details->'markets') s)
                 ORDER BY u.available_at DESC,u.snapshot_id DESC LIMIT 1""",
                 params,
             ).fetchone()
             evidence = lifecycle["evidence"] if lifecycle else None
+            calendar = self.on_connection(conn).trading_calendar(
+                as_of=as_of, start=start, end=end
+            )
+            sessions = {day for day, opened in calendar.items() if opened}
+            sessions.update(row["trading_day"] for row in bars)
+            key = market, instrument
+            suspensions = stock_retained_halts(
+                cur,
+                key,
+                lifecycle.get("listed") if lifecycle else None,
+                sorted(sessions),
+                as_of,
+            )
             if exchange is not None:
-                key = market, instrument
                 suspensions.extend(exchange.suspensions(key, start, end))
             return dict(
                 rows=bars,
-                calendar=self.on_connection(conn).trading_calendar(
-                    as_of=as_of, start=start, end=end
-                ),
+                calendar=calendar,
                 suspensions=suspensions,
                 lifecycle=evidence,
                 exchange=exchange,

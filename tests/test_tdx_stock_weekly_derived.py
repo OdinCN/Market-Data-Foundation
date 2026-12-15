@@ -650,6 +650,71 @@ def test_exchange_status_change_invalidates_roster_reuse(
     assert projector.read(week, visible) is None
 
 
+def test_pinned_refresh_cannot_displace_the_default_comparison(
+    roster_rollover, monkeypatch
+):
+    from market_data_foundation.storage import tdx_stock_weekly_derived as derived
+
+    projector, state, cursor = roster_rollover
+    week, cutoff, generation = state["week"], state["changed"], state["generation"]
+    original = generation["scope"]["snapshot_id"]
+    document = dict(
+        format=FORMAT, available_at=cutoff.isoformat(), suspensions=[], delisted=[]
+    )
+    raw = json.dumps(document).encode()
+    monkeypatch.setattr(
+        derived, "load_exchange_status", lambda at: ExchangeStatus(raw, at)
+    )
+    monkeypatch.setattr(
+        derived.tdx_kline_visibility, "seal", lambda *_: (generation["published_at"],)
+    )
+
+    # Simulate the one persisted comparison slot per version. Selection,
+    # strict replay, paging and the choice to queue an update are real.
+    proof = derived.proof
+    namespace = ("local", 1, 2, True)
+
+    def identify(_, memo):
+        memo.update(namespace=namespace, persistent_namespace="local")
+        return namespace
+
+    monkeypatch.setattr(proof, "proof_namespace", identify)
+    cert = (1, namespace, generation["version"], "default", None)
+    monkeypatch.setattr(proof, "certificate", lambda *a, **kw: cert)
+    slot = dict(input_key="default", checked_at=cutoff, committed=cutoff)
+    execute = cursor.execute.side_effect
+
+    def query(sql, params=None):
+        if sql == "SELECT transaction_timestamp() AS now":
+            return MagicMock(**{"fetchone.return_value": {"now": after}})
+        if "FROM mdf_tdx_daily.stock_derived_weekly_proof" in sql:
+            assert params == (generation["version"],)
+            return MagicMock(**{"fetchone.return_value": slot})
+        return execute(sql, params)
+
+    cursor.execute.side_effect = query
+    daily = MagicMock(return_value=state["daily"])
+    monkeypatch.setattr(StockWeeklyProjector, "_daily_inputs", daily)
+    assert projector.read(week, cutoff, snapshot_id=original)["total"] == 2
+    daily.assert_called_once()
+    for offset in (0, 1):
+        after = cutoff + timedelta(seconds=offset + 1)
+        daily.reset_mock()
+        assert projector.refresh(week, snapshot_id=original) == generation
+        daily.assert_called_once()
+        cursor.executemany.assert_not_called()
+        page = projector.read(week, after, offset=offset, limit=1)
+        assert page["version"] == generation["version"] and page["total"] == 2
+        assert page["rows"] == [state["retained"][offset]["result"]]
+        daily.assert_called_once()
+
+    # Neither a stale key nor an absent comparison is a free pass.
+    for slot in (dict(input_key="stale"), None):
+        daily.reset_mock()
+        assert StockWeeklyProjector(projector.store).read(week, cutoff)["total"] == 2
+        daily.assert_called_once()
+
+
 def test_refresh_and_drain_share_default_roster_proof(roster_rollover, monkeypatch):
     projector, state, _ = roster_rollover
     week, cutoff = state["week"], state["changed"]
