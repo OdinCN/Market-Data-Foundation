@@ -205,3 +205,12 @@ def test_forged_short_length_with_matching_prefix_crc_is_not_a_partial_success()
 def test_invalid_bj_directory_cannot_return_a_verified_replay(report):
     with pytest.raises(ContractError):
         replay_beijing_archive(_material(_zip([(_BJ, report)])))
+
+
+@pytest.mark.parametrize("offset", [28, 30, 32, 34])
+def test_source_package_rejects_short_directory_reads_and_wrong_disk(offset):
+    raw = bytearray(_zip([(_BJ, _REPORT)]))
+    # Corruption at acquisition, before the in-memory material digest is pinned.
+    raw[raw.index(b"PK\x01\x02") + offset] += 1
+    with pytest.raises(ContractError, match="tdx_config_directory_mismatch"):
+        replay_beijing_archive(_material(bytes(raw)))

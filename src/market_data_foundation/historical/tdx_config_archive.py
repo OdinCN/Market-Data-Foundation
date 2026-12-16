@@ -17,6 +17,7 @@ _MAX_TOTAL = 16 * 1024**2
 _MAX_COUNT = 256
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _LOCAL = struct.Struct("<4s5H3I2H")
+_CENTRAL = struct.Struct("<4s24x4H10x")
 _END = struct.Struct("<4s4H2IH")
 
 
@@ -107,6 +108,14 @@ def _members(raw: bytes) -> dict[str, bytes]:
         and offset + size + _END.size == len(raw),
         "tdx_config_archive_structure",
     )
+    # ZipFile tolerates short reads in the final directory entry. Check the
+    # declared spans (and member disks) before processing variable-length fields.
+    pos = offset
+    for _ in range(count):
+        tag, name_len, extra_len, comment_len, volume = _CENTRAL.unpack_from(raw, pos)
+        require(tag == b"PK\x01\x02" and volume == 0, "tdx_config_directory_mismatch")
+        pos += _CENTRAL.size + name_len + extra_len + comment_len
+    require(pos == offset + size, "tdx_config_directory_mismatch")
     with ZipFile(BytesIO(raw)) as archive:
         entries = sorted(archive.infolist(), key=lambda entry: entry.header_offset)
     require(
