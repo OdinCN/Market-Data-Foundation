@@ -12,6 +12,7 @@ from .adapter import (
     decode,
     observe,
 )
+from .archive import BeijingArchiveReplay, replay_beijing_archive
 from .schema import (
     DECODE_REVISION,
     FIELD_FACTS,
@@ -35,6 +36,7 @@ __all__ = [
     "FIELD_FACTS",
     "SDK_VERSION",
     "UPSTREAM_COMMIT",
+    "BeijingArchiveReplay",
     "DirectoryObservation",
     "DirectoryRecord",
     "DirectoryRequest",
@@ -52,6 +54,7 @@ __all__ = [
     "category_hints",
     "decode",
     "observe",
+    "replay_beijing_archive",
     "snapshot_universe",
     "source_mappings",
 ]
