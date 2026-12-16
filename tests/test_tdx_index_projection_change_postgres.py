@@ -7,7 +7,7 @@ native runtime source path and its SHA256 must be recorded by the runner.
 import importlib.util
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -16,6 +16,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from market_data_foundation.historical.index_kline_store import Store as PublicStore
 from market_data_foundation.storage.tdx_index_projection_change import (
     bind,
     seal,
@@ -48,6 +49,41 @@ def test_retained_store_real_commits_retries_rollback_bypasses_and_zero_releases
 
     store = runtime.Store(connect, schema)
     day = date(2026, 11, 16)
+
+    reader = PublicStore(schema)
+
+    def check(conn, cutoff, version, expected):
+        args = dict(
+            period="1d",
+            cutoff=cutoff,
+            start=day,
+            end=day,
+            official_ids=["synthetic:index"],
+            security_ids=["index:1:009999"],
+            source_version=version,
+            source_run=None,
+            upper=None,
+            upper_at=None,
+            latest=True,
+            exact_sid=True,
+            offset=0,
+            limit=1,
+        )
+        page = reader.read(conn, args, slots=True)
+        assert page.total == len(page.rows) == int(expected is not None)
+        assert [r["source_version"] for r in page.rows] == (
+            [expected] if expected else []
+        )
+        assert page.observed == ({day} if expected else set())
+        assert len(reader.instruments(conn, args)) == page.total
+
+    def committed(conn, publication):
+        return conn.execute(
+            sql.SQL(
+                "SELECT pg_xact_commit_timestamp(xmin) FROM {} WHERE publication_id=%s"
+            ).format(sql.Identifier(schema, "index_projection_change")),
+            (publication,),
+        ).fetchone()[0]
 
     def release(version):
         with connect() as conn:
@@ -89,6 +125,7 @@ def test_retained_store_real_commits_retries_rollback_bypasses_and_zero_releases
             )
             old = release("synthetic-old")
             assert store.publish(owner, (old,))
+            check(witness, clock(witness), None, old.source_version)
             old_rows = store.execute(
                 owner, "SELECT r::text,xmin::text FROM __SCHEMA__.index_kline_release r"
             )
@@ -103,6 +140,7 @@ def test_retained_store_real_commits_retries_rollback_bypasses_and_zero_releases
             )
             before = snapshot(witness, schema, clock(witness))
             assert not before["complete"] and before["events"] == []
+            check(witness, clock(witness), None, old.source_version)
             new = release("synthetic-correction")
             with owner.transaction():
                 decided = clock(owner)
@@ -118,7 +156,15 @@ def test_retained_store_real_commits_retries_rollback_bypasses_and_zero_releases
                 assert store.publish(owner, (new,), decision=decision)
                 held = clock(witness)
                 assert snapshot(witness, schema, held)["events"] == []
-            seal(owner, schema)
+                check(owner, held, new.source_version, None)  # no physical clock
+            published_at = committed(witness, decision["publication_id"])
+            tick = timedelta(microseconds=1)
+            for sealed in (False, True):
+                if sealed:
+                    seal(owner, schema)
+                check(witness, published_at - tick, new.source_version, None)
+                check(witness, published_at - tick, None, old.source_version)
+                check(witness, published_at, None, new.source_version)
             after = clock(witness)
             published = snapshot(witness, schema, after)
             assert len(published["events"]) == 2
@@ -139,8 +185,18 @@ def test_retained_store_real_commits_retries_rollback_bypasses_and_zero_releases
                     visible_at=decided,
                     releases=0,
                 )
-                assert store.publish(owner, (), decision=event)
-                seal(owner, schema)
+                with owner.transaction():
+                    assert store.publish(owner, (), decision=event)
+                    check(owner, clock(owner), new.source_version, None)
+                at = committed(witness, event["publication_id"])
+                prior = new.source_version if action == "withdraw" else None
+                current = new.source_version if action == "restore" else None
+                for sealed in (False, True):
+                    if sealed:
+                        seal(owner, schema)
+                    check(witness, at - tick, new.source_version, prior)
+                    check(witness, at, new.source_version, current)
+                    check(witness, at, None, current or old.source_version)
                 latest = snapshot(witness, schema, clock(witness))
                 assert any(
                     row["publication_id"] == event["publication_id"]
