@@ -5,7 +5,9 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import MagicMock, call
 
 import pytest
+from psycopg import OperationalError
 
+from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical.tdx_stock_exchange_status import (
     FORMAT,
     ExchangeStatus,
@@ -713,6 +715,88 @@ def test_pinned_refresh_cannot_displace_the_default_comparison(
         daily.reset_mock()
         assert StockWeeklyProjector(projector.store).read(week, cutoff)["total"] == 2
         daily.assert_called_once()
+
+
+def test_refresh_disconnect_before_seal_preserves_failure(
+    roster_rollover, inspection, monkeypatch
+):
+    from market_data_foundation.storage import tdx_stock_weekly_derived as derived
+
+    projector, state, _ = roster_rollover
+    conn, _ = inspection
+    conn.closed = False
+    lost = ConnectionError("lost before seal")
+
+    def interrupt(connection, *_):
+        assert connection is conn
+        connection.closed = True
+        connection.transaction.side_effect = OperationalError("connection closed")
+        raise lost
+
+    monkeypatch.setattr(derived.tdx_kline_visibility, "seal", interrupt)
+    with pytest.raises(ConnectionError) as caught:
+        projector.refresh(state["week"])
+    assert caught.value is lost
+    assert conn.transaction.call_count == 2  # acquire and build, no new transaction
+    conn.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_builder_releases_live_session_lock_once(inspection, fail):
+    conn, _ = inspection
+    conn.closed = False
+    conn.execute.return_value.fetchone.return_value = (True,)
+    week = date(2026, 11, 9)
+    key = (week.toordinal(),)
+    primary = ValueError("build")
+
+    if fail:
+        with pytest.raises(ValueError) as caught:
+            with StockWeeklyProjector._builder(conn, week):
+                raise primary
+        assert caught.value is primary
+    else:
+        with StockWeeklyProjector._builder(conn, week):
+            pass
+    assert conn.execute.call_args_list == [
+        call("SET LOCAL lock_timeout='5s'"),
+        call("SELECT pg_advisory_lock(721606,%s)", key),
+        call("SELECT pg_advisory_unlock(721606,%s)", key),
+    ]
+    assert conn.transaction.call_count == 2
+
+
+def test_builder_preserves_primary_and_reports_secondary_unlock_error(inspection):
+    conn, _ = inspection
+    conn.closed = False
+    primary, cause = ValueError("build"), OSError("source")
+    cleanup = OperationalError("private details")
+    with pytest.raises(ValueError) as caught:
+        with StockWeeklyProjector._builder(conn, date(2026, 11, 9)):
+            conn.execute.side_effect = cleanup
+            raise primary from cause
+    assert caught.value is primary and primary.__cause__ is cause
+    assert primary.weekly_unlock_error is cleanup
+    assert primary.__notes__ == ["tdx_stock_weekly_unlock_failed: OperationalError"]
+
+
+def test_builder_propagates_standalone_unlock_failure(inspection):
+    conn, _ = inspection
+    conn.closed = False
+    error = OperationalError("unlock")
+    with pytest.raises(OperationalError) as caught:
+        with StockWeeklyProjector._builder(conn, date(2026, 11, 9)):
+            conn.transaction.side_effect = error
+    assert caught.value is error
+
+
+def test_builder_rejects_unowned_lock_on_exit(inspection):
+    conn, _ = inspection
+    conn.closed = False
+    conn.execute.return_value.fetchone.return_value = (False,)
+    with pytest.raises(ContractError, match="tdx_stock_weekly_unlock_failed"):
+        with StockWeeklyProjector._builder(conn, date(2026, 11, 9)):
+            pass
 
 
 def test_refresh_and_drain_share_default_roster_proof(roster_rollover, monkeypatch):

@@ -132,6 +132,10 @@ def _version(parts):
     return digest(payload.encode())
 
 
+def _bar_key(row):
+    return row["market"], row["instrument"], row["trading_day"]
+
+
 def _suspended_sessions(events, sessions, cutoff):
     return (
         frozenset(confirmed_no_trade(sessions, (), events, cutoff=cutoff))
@@ -490,6 +494,106 @@ class StockWeeklyProjector:
             dict(week=week_start, context=_version([FAMILY, scope]), cutoff=cutoff),
         ).fetchone()
 
+    def _same_revised_week(self, cur, exact, binding, context, cutoff, memo):
+        """A status edit need not change this generation's actual sessions.
+
+        Only relax a raw status-key miss on a verified same-roster prefix.
+        The caller checks the daily frontier, retained halts and original
+        publisher proofs as before. Never transfer this result to another week.
+        """
+        scope, snapshot, sessions, _ = context
+        if not binding.roster or not binding.facts or exact["scope"] != scope:
+            return False
+        source = exact["source_cutoff"]
+        current = load_exchange_status(cutoff)
+        revised = current and current.revised_week(source, sessions)
+        if not revised:
+            return False
+        previous, changed = revised
+        if (
+            previous.sha256 != binding.sha256
+            or previous.published_at > source
+            or (binding.next and datetime.fromisoformat(binding.next) <= cutoff)
+        ):
+            return False
+        snapshot = _proof_snapshot(
+            cur,
+            snapshot,
+            sessions,
+            source,
+            memo.setdefault("members", {}),
+            memo.get("history"),
+        )
+        if binding != proof.PublishedStatus.bind(
+            snapshot, scope, previous, sessions, source
+        ):
+            return False
+
+        # Keep the builder's input predicate. When the first or last
+        # delisting changes that predicate, both input sets must agree.
+        rows = self._daily_inputs(cur, snapshot, sessions, cutoff, current, changed)
+        if previous.has_delistings != current.has_delistings:
+            prior_rows = self._daily_inputs(
+                cur, snapshot, sessions, cutoff, previous, changed
+            )
+            if sorted(rows, key=_bar_key) != sorted(prior_rows, key=_bar_key):
+                return False
+        daily = defaultdict(list)
+        for row in rows:
+            key = row["market"], row["instrument"]
+            if key in changed:
+                daily[key].append(row)
+        for member in snapshot["members"]:
+            key = member["market"], member["instrument"]
+            if key not in changed:
+                continue
+            bars = daily[key]
+            dates = {row["trading_day"] for row in bars}
+            if (
+                len(dates) != len(bars)
+                or not dates.issubset(sessions)
+                or any(
+                    row[field] is None or row[field] < 0
+                    for row in bars
+                    for field in ("volume", "amount")
+                )
+            ):
+                return False
+            # lifecycle resolves the listing episode and vetoes an endpoint
+            # on either positive volume or positive turnover.
+            old = previous.lifecycle(key, member["evidence"], bars)
+            new = current.lifecycle(key, member["evidence"], bars)
+            active = []
+            for day in sessions:
+                state = stock_session_lifecycle(day, old)
+                now = stock_session_lifecycle(day, new)
+                if "UNKNOWN" in (state, now):
+                    return False
+                if state != now:
+                    memo["status_change"] = True
+                    return False
+                if state == "ACTIVE":
+                    active.append(day)
+            retained = [
+                event
+                for event in snapshot["details"].get("suspensions", ())
+                if (event["market"], event["instrument"]) == key
+            ]
+            no_trade = [
+                confirmed_no_trade(
+                    active,
+                    bars,
+                    retained + status.suspensions(key, sessions[0], sessions[-1]),
+                    cutoff=clock,
+                )
+                for status, clock in ((previous, source), (current, cutoff))
+            ]
+            if no_trade[0] != no_trade[1]:
+                memo["status_change"] = True
+                return False
+            changed.remove(key)
+        return not changed
+
     def _selected_generation(
         self,
         conn,
@@ -537,7 +641,11 @@ class StockWeeklyProjector:
                 if binding:
                     exchange = proof.PublishedStatus(**binding)
                     try:
-                        if not exchange.current(sessions, cutoff):
+                        if not exchange.current(
+                            sessions, cutoff
+                        ) and not self._same_revised_week(
+                            cur, exact, exchange, context, cutoff, inspection
+                        ):
                             return None
                     except ContractError:
                         # A *different*, unverified binding is not a correction.
@@ -960,11 +1068,30 @@ class StockWeeklyProjector:
         with conn.transaction():
             conn.execute("SET LOCAL lock_timeout='5s'")
             conn.execute("SELECT pg_advisory_lock(721606,%s)", key)
+
+        def unlock():
+            with conn.transaction():
+                row = conn.execute(
+                    "SELECT pg_advisory_unlock(721606,%s)", key
+                ).fetchone()
+                require(row and row[0], "tdx_stock_weekly_unlock_failed")
+
         try:
             yield
-        finally:
-            with conn.transaction():
-                conn.execute("SELECT pg_advisory_unlock(721606,%s)", key)
+        except BaseException as primary:
+            # A closed session cannot unlock. A second fault during cleanup
+            # must not replace the build error or its original cause.
+            try:
+                if not conn.closed:
+                    unlock()
+            except Exception as cleanup:
+                primary.weekly_unlock_error = cleanup
+                primary.add_note(
+                    f"tdx_stock_weekly_unlock_failed: {type(cleanup).__name__}"
+                )
+            raise
+        else:
+            unlock()
 
     def refresh(
         self,
@@ -1149,23 +1276,33 @@ class StockWeeklyProjector:
         return name
 
     @staticmethod
-    def _daily_inputs(cur, snapshot, sessions, cutoff, exchange):
+    def _daily_inputs(cur, snapshot, sessions, cutoff, exchange, changed=None):
         bounded = "trading_day BETWEEN %(start)s AND %(end)s AND " + (
             "EXISTS (SELECT 1 FROM members m WHERE (m.market,m.instrument)="
             "(b.market,b.instrument))"
             if exchange is not None and exchange.has_delistings
             else member_scope()
         )
+        params = dict(
+            start=sessions[0],
+            end=sessions[-1],
+            cutoff=cutoff,
+            snapshot=snapshot["snapshot_id"],
+        )
+        if changed is not None:
+            # Eligibility comparisons need trading activity only for revised
+            # identities. Apply the same filter to current and corrected bars.
+            markets, codes = zip(*sorted(changed), strict=True)
+            params.update(markets=list(markets), codes=list(codes))
+            bounded += (
+                " AND (b.market,b.instrument) IN (SELECT * FROM unnest("
+                "%(markets)s::smallint[],%(codes)s::text[]))"
+            )
         return cur.execute(
-            visible_versions(bounded, materialize_members=True)
+            visible_versions(bounded, materialize_members=changed is None)
             + " SELECT market,instrument,trading_day,open,high,low,close,volume,amount"
             " FROM versions",
-            dict(
-                start=sessions[0],
-                end=sessions[-1],
-                cutoff=cutoff,
-                snapshot=snapshot["snapshot_id"],
-            ),
+            params,
         ).fetchall()
 
     @contextmanager

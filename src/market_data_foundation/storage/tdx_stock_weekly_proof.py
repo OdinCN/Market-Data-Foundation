@@ -23,6 +23,7 @@ from psycopg.rows import dict_row
 from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical.tdx_p0_roster import a_share
 from market_data_foundation.historical.tdx_stock_exchange_status import (
+    bound_status_digest,
     load_exchange_status,
 )
 from market_data_foundation.historical.tdx_stock_weekly_daily import (
@@ -475,7 +476,7 @@ class PublishedStatus(NamedTuple):
     def current(self, sessions, cutoff):
         if self.next and datetime.fromisoformat(self.next) <= cutoff:
             return False
-        if self.sha256 == os.getenv("MDF_TDX_STOCK_STATUS_SHA256", "").lower():
+        if self.sha256 == bound_status_digest():
             return True
         # A different binding is not evidence until validated and visible.
         status = load_exchange_status(cutoff)
