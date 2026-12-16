@@ -11,8 +11,11 @@ from market_data_foundation.storage.tdx_stock_status_ingest import bind_stock_st
 
 receipt = store.publish_stock_status(
     directory=stream_dir,
-    raw=parent_bytes, expected_sha256=parent_digest,
-    batch_id=source_batch_id, changes=events, sources=originals,
+    raw=parent_bytes,
+    expected_sha256=parent_digest,
+    batch_id=source_batch_id,
+    changes=events,
+    sources=originals,
     sessions=ordered_session_dates,
 )
 with bind_stock_status(receipt["path"].read_bytes(), expected_sha256=receipt["sha256"]):
