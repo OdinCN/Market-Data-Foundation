@@ -280,6 +280,14 @@ class PgStore:
             connection.close()
             self.writers.connection = None
 
+    def publish_stock_status(self, **batch):
+        """Advance exchange evidence and recheck only its weekly projections."""
+        from market_data_foundation.storage.tdx_stock_status_ingest import (
+            publish_stock_status,
+        )
+
+        return publish_stock_status(self, **batch)
+
     def refresh_derived_weeks(self, day=None):
         """Drain locally invalidated weeks after a daily or roster publication."""
         from market_data_foundation.storage.tdx_stock_weekly_derived import (

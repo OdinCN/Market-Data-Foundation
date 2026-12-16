@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import MagicMock
 from urllib.parse import urlencode
 
 import pytest
@@ -625,3 +626,40 @@ def test_roster_pin_filters_read_through_before_count_and_pagination(monkeypatch
         statement.index(exclusion) < statement.index("), filtered")
         for statement in statements[2:]
     )
+
+
+@pytest.mark.parametrize(
+    ("period", "bound", "tracked"),
+    [("1d", True, True), ("1d", False, False), ("1w", True, False)],
+)
+def test_publication_lookup_precedes_bar_join_for_bound_daily_pages(
+    monkeypatch, period, bound, tracked
+):
+    store = Store("mdf_p3_canonical_kernel_r1_fixture")
+    monkeypatch.setattr(store, "_tracking_bound", lambda _: bound)
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchall.side_effect = [[dict(total=0, first=None, last=None)], [], [], []]
+    store.read(
+        conn,
+        dict(period=period, cutoff=NOW, exact_sid=True, exclude_read_through=True),
+        slots=True,
+    )
+    queries = [call.args[0].as_string() for call in cursor.execute.call_args_list]
+    assert len(queries) == 4  # summary, detail, slots, verified empty evidence
+    for query in queries:
+        if not tracked:
+            assert "index_projection_change" not in query
+            assert "i.source_version=r.source_version" in query
+            continue
+        before, after = query.split("), selected AS (")
+        assert "SELECT DISTINCT source_version FROM eligible" in before
+        assert "r.source_version=%(source_version)s" in before
+        assert "r.available_at<=%(cutoff)s" in before
+        assert "event_id='release:'||k.release_id" in before
+        assert "event_id='publication:'||d.publication_id" in before
+        assert before.count("index_kline_ingest") == 1
+        assert "index_kline_ingest" not in after
+        assert "index_projection_change" not in after
+        assert "JOIN active_release r USING(release_id)" in after
+        assert "AND r.source_version NOT LIKE 'read-through:%%'" in after
