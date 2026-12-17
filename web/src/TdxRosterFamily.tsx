@@ -294,7 +294,11 @@ export function TdxRosterQuery({ transport, generation }: FamilyProps) {
                 id: `${m.market}:${m.instrument}`,
                 search: `${m.instrument} ${m.name}`,
                 cells: [
-                  exchanges[m.market],
+                  m.market === 1 &&
+                  m.evidence.listing_board === "STAR" &&
+                  m.evidence.security_type === "CDR"
+                    ? "沪市 · 科创板 · CDR"
+                    : exchanges[m.market],
                   m.instrument,
                   m.name,
                   [

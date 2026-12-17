@@ -912,3 +912,14 @@ def test_real_host_shares_week_session_and_enforces_read_boundary(
     assert [method for method, _ in weekly.calls] == (
         ["query", "query"] if assembled else []
     )
+
+
+def test_star_cdr_week_uses_the_shanghai_daily_identity():
+    store = DailyInputStore()
+    with client_for(runtime=local_runtime(store)) as client:
+        doc = checked_json(
+            client.get(DAILY, params=dict(STOCK_SCOPE, market=1, instrument="689009"))
+        )
+    assert (store.calls[0]["market"], store.calls[0]["instrument"]) == (1, "689009")
+    assert doc["rows"][0]["code"] == "sh689009"
+    assert doc["source"] == "derived_daily" and doc["provider_requests"] == 0

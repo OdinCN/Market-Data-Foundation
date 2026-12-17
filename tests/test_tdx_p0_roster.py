@@ -11,6 +11,7 @@ from zipfile import ZipFile
 import pytest
 
 from market_data_foundation.canonical.model import ContractError
+from market_data_foundation.historical.tdx_p0_exchange_import import publish_roster
 from market_data_foundation.historical.tdx_p0_jobs import coverage
 from market_data_foundation.historical.tdx_p0_roster import (
     annual_calendar,
@@ -349,7 +350,8 @@ def test_originals_replay_cdr_retired_and_bj_selected_layer_boundary(tmp_path):
             ),
             dict(
                 A_STOCK_CODE="689009",
-                COMPANY_ABBR="CDR",
+                COMPANY_ABBR="九号有限公司",
+                SEC_NAME_CN="九号公司",
                 LIST_DATE="20201029",
                 DELIST_DATE="-",
                 STOCK_TYPE="8",
@@ -393,8 +395,18 @@ def test_originals_replay_cdr_retired_and_bj_selected_layer_boundary(tmp_path):
     )
     snapshot = build_roster(manifest, provider)
     members = {(m["market"], m["instrument"]): m for m in snapshot["members"]}
-    assert (1, "689009") not in members
-    assert len(members) == 4
+    # The same record in the main-board fixture must not qualify a second time.
+    cdr = members[1, "689009"]
+    assert len(members) == 5
+    assert cdr["name"] == "九号公司"
+    assert cdr["evidence"]["kind"] == "sh_star"
+    assert cdr["evidence"]["listing_board"] == "STAR"
+    assert cdr["evidence"]["security_type"] == "CDR"
+    assert lifecycle(cdr, date(2020, 10, 28)) == "NOT_YET_LISTED"
+    assert lifecycle(cdr, date(2020, 10, 29)) == "ACTIVE"
+    assert lifecycle(cdr, date(2026, 11, 13)) == "UNKNOWN"
+    assert snapshot["details"]["markets"][1]["current_count"] == 1
+    assert snapshot["details"]["markets"][1]["missing_in_provider"] == ["689009"]
     assert members[1, "600001"]["name"] == "retired"
     assert lifecycle(members[0, "000003"], date(2002, 6, 13)) == "ACTIVE"
     assert (
@@ -821,3 +833,49 @@ def test_coverage_does_not_count_pending_market_even_with_all_positive_bars():
     assert result["markets"][1]["expected_trading_count"] is None
     assert result["markets"][1]["exchange_evidence_pending"] is True
     assert result["markets"][1]["complete"] is False
+
+
+def test_star_cdr_replay_keeps_old_publication_and_source_boundaries(tmp_path):
+    def raw(kind, code, stock_type):
+        path = tmp_path / kind
+        payload = json.dumps(
+            dict(
+                pageHelp=dict(total=1),
+                result=[
+                    dict(
+                        STOCK_TYPE=stock_type,
+                        A_STOCK_CODE=code,
+                        SEC_NAME_CN="九号公司",
+                        LIST_DATE="20201029",
+                        DELIST_DATE="-",
+                    )
+                ],
+            )
+        ).encode()
+        path.write_bytes(payload)
+        return dict(
+            kind=kind,
+            path=str(path),
+            sha256=sha256(payload).hexdigest(),
+            received_at="2026-12-17T08:05:00+00:00",
+        )
+
+    provider = dict(snapshot_id="p", members=[])
+    main = raw("sh_main", "689111", "1")
+    manifest = dict(valid_through="2026-12-17", skipped_census_markets=[0, 2])
+    manifest["sources"] = [main, raw("sh_star", "689009", "1")]
+    assert not build_roster(manifest, provider)["members"]
+    manifest["sources"] = [main, raw("sh_star", "689009", "8")]
+    payload = json.dumps(manifest).encode()
+    old_id = "exchange-" + sha256(payload + b"\0p").hexdigest()[:32]
+    old = dict(snapshot_id=old_id, members=[])
+    versions = {old_id: old}
+    store = SimpleNamespace(
+        save_universe=lambda v: versions.setdefault(v["snapshot_id"], v),
+        universe=lambda snapshot_id: versions[snapshot_id],
+    )
+    current = publish_roster(store, payload, provider, None)
+    assert current["snapshot_id"] != old_id
+    assert [m["instrument"] for m in current["members"]] == ["689009"]
+    assert publish_roster(store, payload, provider, None) is current
+    assert len(versions) == 2 and versions[old_id] is old and not old["members"]

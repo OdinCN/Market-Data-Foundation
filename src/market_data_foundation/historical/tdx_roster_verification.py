@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from market_data_foundation.canonical.model import instant, require
-from market_data_foundation.historical.tdx_p0_roster import a_share
+from market_data_foundation.historical.tdx_p0_roster import a_share, is_star_cdr
 
 SOURCE_BINDING = "mdf.binding.tdx-v100.stock.roster"
 REVISION = "directory-members-r1"
@@ -16,6 +16,14 @@ def receipt_time(value):
     parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
     instant(parsed)
     return parsed
+
+
+def directory_member(scope, code):
+    """Unmarked jobs used the pre-CDR filter, including on resumed pages."""
+    market = scope["market"]
+    return a_share(market, code) and (
+        not is_star_cdr(market, code) or scope.get("includes_star_cdr") is True
+    )
 
 
 def verify_step(step, identity, *, cutoff=None):
@@ -48,7 +56,7 @@ def verify_step(step, identity, *, cutoff=None):
         times.append(observed)
         for item in items:
             code = item["Code"]
-            if not a_share(market, code):
+            if not directory_member(step, code):
                 continue
             require((market, code) not in rows, "tdx_directory_duplicate")
             rows[market, code] = dict(
@@ -86,6 +94,7 @@ def verify_step(step, identity, *, cutoff=None):
         request_id=identity,
         source_binding=SOURCE_BINDING,
         state="COMPLETE",
+        includes_star_cdr=step.get("includes_star_cdr", False),
         directory_count=offset,
         members=len(rows),
         evidence=step["evidence"],
@@ -179,6 +188,13 @@ def publication_verification(snapshot, jobs, cutoff):
                 *details.get("directory_missing_candidates", []),
             ]:
                 proof = member.get("evidence", {}).get("directory_verification")
+                # A completed legacy job may have resumed over a newer census.
+                if (
+                    is_star_cdr(member["market"], member["instrument"])
+                    and scopes[member["market"]].get("includes_star_cdr") is False
+                ):
+                    require(proof is None, "tdx_directory_receipt_identity")
+                    continue
                 require(isinstance(proof, dict), "tdx_directory_receipt_missing")
                 if proof is not None:
                     require(
