@@ -188,6 +188,13 @@ def publication_verification(snapshot, jobs, cutoff):
                 *details.get("directory_missing_candidates", []),
             ]:
                 proof = member.get("evidence", {}).get("directory_verification")
+                # A completed legacy job may have resumed over a newer census.
+                if (
+                    is_star_cdr(member["market"], member["instrument"])
+                    and scopes[member["market"]].get("includes_star_cdr") is False
+                ):
+                    require(proof is None, "tdx_directory_receipt_identity")
+                    continue
                 require(isinstance(proof, dict), "tdx_directory_receipt_missing")
                 if proof is not None:
                     require(

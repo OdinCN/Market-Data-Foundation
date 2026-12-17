@@ -878,9 +878,14 @@ class DailyJobs:
                 exchange_name = evidence.pop("exchange_name", known["name"])
                 known["name"] = exchange_name
                 proof = receipts.get(key)
-                evidence["directory_verification"] = proof or absence(
-                    scopes[known["market"]], known["instrument"]
-                )
+                scope = scopes[known["market"]]
+                if directory_member(scope, known["instrument"]):
+                    evidence["directory_verification"] = proof or absence(
+                        scope, known["instrument"]
+                    )
+                else:
+                    # A resumed pre-CDR job never checked this security.
+                    evidence.pop("directory_verification", None)
                 if proof and proof["name"] != exchange_name:
                     evidence["directory_name"] = proof["name"]
                     evidence["directory_name_observed_at"] = proof["observed_at"]
@@ -927,6 +932,7 @@ class DailyJobs:
                     for m in previous_members
                     if (m["market"], m["instrument"]) not in receipts
                     and (m["market"], m["instrument"]) not in known
+                    and directory_member(scopes[m["market"]], m["instrument"])
                 }.values()
             )
             record.pop("directory_failures", None)

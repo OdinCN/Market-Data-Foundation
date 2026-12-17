@@ -575,3 +575,74 @@ def test_legacy_directory_scope_does_not_rewrite_history(tmp_path, monkeypatch):
     sh["members"][0]["name"] = "改动旧名"
     with pytest.raises(ContractError, match="tdx_directory_members_drift"):
         verify_steps(replay)
+
+
+@pytest.mark.parametrize("failed_market", [1, 2])
+def test_legacy_refresh_resumed_after_cdr_listing_remains_unverified(
+    tmp_path, monkeypatch, failed_market
+):
+    rig = Rig(tmp_path, monkeypatch)
+    rig.codes[1]["689009"] = "九号公司"
+    rig.fail.add(failed_market)
+    partial = rig.manual()
+    assert partial["state"] == "PARTIAL"
+    jobs = rig.runtime.jobs
+    job = jobs.read(partial["request_id"])
+    # Restore a pre-upgrade checkpoint, before or after the Shanghai page.
+    for step in job["steps"]:
+        step.pop("includes_star_cdr")
+        if step["market"] == 1:
+            step["members"] = [
+                m for m in step["members"] if m["instrument"] != "689009"
+            ]
+    jobs.save(job)
+    rig.current = at("2026-11-18T10:01:00")
+    official = deepcopy(rig.store.snapshots[0])
+    official.update(
+        snapshot_id="exchange-18", observed_at=rig.current, available_at=rig.current
+    )
+    official["members"].append(
+        dict(
+            market=1,
+            instrument="689009",
+            name="九号公司",
+            evidence=dict(
+                kind="sh_star",
+                listing_board="STAR",
+                security_type="CDR",
+                listing_date="2020-10-29",
+                valid_through="2026-11-18",
+            ),
+        )
+    )
+    rig.store.snapshots.append(official)
+    rig.current = at("2026-11-18T11:01:00")
+    rig.fail.clear()
+    jobs.resume(job["request_id"], launch=False)
+    done = jobs.run(job["request_id"])
+    assert done["state"] == "COMPLETE"
+    current = rig.query()
+    assert current["directory_verification"]["state"] == "VERIFIED"
+    rows = keyed(current)
+    assert rows["600000"]["directory_membership_state"] == "PRESENT"
+    assert rows["000009"]["directory_membership_state"] == "ABSENT"
+    row = rows["689009"]
+    assert row["membership_state"] == "ACTIVE"
+    assert row["directory_membership_state"] == "UNVERIFIED"
+    assert row["roster_membership_state"] == "UNVERIFIED"
+    assert row["roster_verification"] is row["roster_verified_at"] is None
+    assert "directory_verification" not in row["evidence"]
+    pinned = current["directory_snapshot_id"]
+    for hour, expected in [(12, "PRESENT"), (13, "ABSENT")]:
+        rig.current = at(f"2026-11-18T{hour}:01:00")
+        if expected == "ABSENT":
+            rig.codes[1].pop("689009")
+        assert rig.manual()["state"] == "COMPLETE"
+        assert keyed(rig.query())["689009"]["directory_membership_state"] == expected
+    old = rig.query(snapshot_id=current["snapshot_id"], directory_snapshot_id=pinned)
+    assert keyed(old)["689009"]["directory_membership_state"] == "UNVERIFIED"
+    # A new Shanghai job must still supply the actual per-security proof.
+    latest = rig.store.snapshots[-1]
+    member = next(m for m in latest["members"] if m["instrument"] == "689009")
+    member["evidence"].pop("directory_verification")
+    assert rig.query()["directory_verification"]["state"] == "UNVERIFIED"
