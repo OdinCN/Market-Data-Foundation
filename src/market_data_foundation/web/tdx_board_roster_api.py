@@ -28,6 +28,10 @@ QUERY = {
     "offset",
     "limit",
 }
+IDENTITY = QUERY - {"category", "industry_scope", "summary"} | {
+    "source_version",
+    "archive_sha256",
+}
 DETAIL = {"sector_id", "snapshot_id", "as_of", "day"}
 LIMITATION = "retained_replay_only; live_sector_executor_not_qualified"
 HELP = dict(
@@ -69,7 +73,12 @@ def response(document, status=200):
 
 def parameters(request, method):
     query = request.query_params
-    fields = QUERY if method == "query" else DETAIL if method == "detail" else set()
+    fields = {
+        "query": QUERY,
+        "detail": DETAIL,
+        "identity": IDENTITY,
+        "members": IDENTITY | {"market", "code"},
+    }.get(method, ())
     require(
         all(
             k in fields and len(query.getlist(k)) == 1 and (query[k] or k == "search")
@@ -78,6 +87,14 @@ def parameters(request, method):
         "sector_query_parameters",
     )
     values = dict(query)
+    if method in {"identity", "members"}:
+        require("source_version" in values, "sector_source_version")
+        require(len(values.get("search", "")) <= 128, "sector_search")
+        if "archive_sha256" in values:
+            require(
+                re.fullmatch(r"[0-9a-f]{64}", values["archive_sha256"]),
+                "sector_archive_sha256",
+            )
     if method == "detail":
         require(
             0 < len(values.get("sector_id", "")) <= 180 and "snapshot_id" in values,
@@ -120,13 +137,33 @@ def parameters(request, method):
     return values
 
 
-def board_roster_router(*, read_session=None):
+def board_roster_router(*, read_session=None, identity_directory=None):
     router = APIRouter(prefix=PREFIX, tags=["tdx-board-roster-local"])
 
     def read(request, method):
         try:
             values = parameters(request, method)
-            if read_session is None:
+            if method in {"identity", "members"}:
+                if identity_directory is None:
+                    return response(
+                        {
+                            "classification": "sector_identity_not_assembled",
+                            "provider_requests": 0,
+                        },
+                        503,
+                    )
+                from market_data_foundation.historical.tdx_board_identity_read import (
+                    read_board_identity,
+                )
+                from market_data_foundation.historical.tdx_board_members import (
+                    read_board_members,
+                )
+
+                lookup = (
+                    read_board_members if method == "members" else read_board_identity
+                )
+                result = lookup(identity_directory, read_session=read_session, **values)
+            elif read_session is None:
                 return response(
                     {
                         "classification": "tdx_board_reader_not_assembled",
@@ -134,8 +171,9 @@ def board_roster_router(*, read_session=None):
                     },
                     503,
                 )
-            with read_session() as reader:
-                result = getattr(reader, method)(**values)
+            else:
+                with read_session() as reader:
+                    result = getattr(reader, method)(**values)
             return response({**result, "title": TITLE, "provider_requests": 0})
         except ContractError as error:
             classification, status = error.args[0], 400
@@ -151,13 +189,46 @@ def board_roster_router(*, read_session=None):
     def query(request: Request):
         return read(request, "query")
 
+    @router.get("/identity")
+    def identity(request: Request):
+        return read(request, "identity")
+
+    @router.get("/members")
+    def members(request: Request):
+        return read(request, "members")
+
     @router.get("/detail")
     def detail(request: Request):
         return read(request, "detail")
 
     @router.get("/help")
     def help():
-        return response(HELP)
+        if identity_directory is None:
+            return response(HELP)
+        return response(
+            {
+                **HELP,
+                "endpoints": {
+                    **HELP["endpoints"],
+                    "identity": PREFIX + "/identity",
+                    "members": PREFIX + "/members",
+                },
+                "parameters": {
+                    **HELP["parameters"],
+                    "members": (
+                        "按 identity 的 source_version 和可见时点核同包成分。"
+                        "search 默认且仅覆盖概念 880524 含可转债。"
+                        "反查同时传 market（0 深、1 沪、2 北）和六位 code。"
+                        "仅为观察记录，不推断生效日或权重。"
+                    ),
+                    "identity": (
+                        "source_version 必填，使用原始采集号而非发布号。"
+                        "search 精确核对简称、全称或代码；省略查全名录。"
+                        "可用 snapshot_id 和 archive_sha256 核对同版。"
+                    ),
+                },
+            }
+        )
 
     @router.get("/status")
     def status(request: Request):

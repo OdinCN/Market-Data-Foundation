@@ -222,6 +222,11 @@ def main():
         help="Admitted retained board catalog schema, read only",
     )
     parser.add_argument(
+        "--tdx-board-identity-directory",
+        type=Path,
+        help="Trusted retained sector-list job root, local identity GET only",
+    )
+    parser.add_argument(
         "--tdx-board-kline-public-schema",
         help="Existing SQL reader for retained native ordinary board bars",
     )
@@ -626,6 +631,7 @@ def main():
         etf_kline_read_session=etf_kline_read_session,
         etf_weekly_readthrough=etf_weekly_readthrough,
         board_roster_read_session=board_roster_read_session,
+        board_identity_directory=args.tdx_board_identity_directory,
         board_kline_read_session=board_kline_read_session,
         board_statistics_read_session=board_statistics_read_session,
         stock_weekly_read_session=stock_weekly_read_session,
