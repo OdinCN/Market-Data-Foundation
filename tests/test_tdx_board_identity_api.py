@@ -30,7 +30,11 @@ def _json(data):
 
 @pytest.fixture
 def retained(tmp_path):
-    data = identities_input()
+    return _retain(tmp_path, identities_input())
+
+
+def _retain(tmp_path, data):
+    concept = data["rows"][0]["native_code"]
     acquisition = data["source_version"]
     job = tmp_path / "sector-list" / acquisition
     job.mkdir(parents=True)
@@ -70,14 +74,14 @@ def retained(tmp_path):
         provider_requests=2,
     )
     views = {
-        "concept": ["880534"],
+        "concept": [concept],
         "statistics": ["880001"],
         "style": ["880979"],
         "region": [],
     }
     for scope in INDUSTRY:
         codes = ["881263"] if scope == "research_l3" else []
-        views["all:" + scope] = ["880534", "880979", *codes]
+        views["all:" + scope] = [concept, "880979", *codes]
         views["industry:" + scope] = codes
     catalog = dict(
         archive_sha256=data["archive_sha256"],

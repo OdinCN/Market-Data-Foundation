@@ -20,3 +20,27 @@
 `day` 限制观测日，`offset` 和 `limit` 用于翻页。省略 `search` 返回分页名录。
 重名返回全部匹配候选，不能把第一条当答案。统计项保留原生 ID，不补行情代码；
 缺少同批证据的名称不视作已确认的别名。此入口只读，不查询成分或行情。
+
+## 同采集批次的板块成分
+
+`GET /api/r5/tdx/sector/members` 和 `/identity` 共用上面的目录、可见性和钉版参数。
+仅覆盖概念「含可转债」880524。例：`?source_version=<采集ID>&search=880524&limit=50`。
+必须指定原始采集 ID；多个采集可能使用同一个名录发布号，但成分不同。
+翻页时保持原条件并带回 `search_as_of`（作为 `as_of`）、`snapshot_id`、
+`archive_sha256` 和 `next_offset`（作为 `offset`）。不读取最新包替代缺件。
+
+- 正向查询省略 `search` 默认 880524。可用同包已核的原生代码、名称或别名。
+  只有当同包配置及名录唯一确认该概念时，才读取 `spblock.dat` 中对应原始标题下的成员。
+  `MEMBERS` 按文件行序分页，`member_count` 是该篮子的全部市场代码对数，
+  `total` 是本次筛选后、分页前的条数。文件摘要见 `archive_members`。
+  `header.line` 与各行的 `line` 从 1 开始。保留七位 `raw_key`、`raw_market`、
+  六位 `code` 和按通达信口径解释的 `market`，未知市场不猜测，返回 null。
+- 反查在同一请求中增加 `market`（0 深、1 沪、2 北）和六位 `code`，
+  同码跨市分别判断。只有该范围确实覆盖时才返回 `MEMBER` 或 `NON_MEMBER`。
+  `UNCOVERED` 是身份已找到、未能核定成分；`AMBIGUOUS`、`UNVERIFIED`、
+  `NO_MATCH` 分别表示重名、缺证或未知。以上四种均不等于非成员，分母为 null。
+  可用同条件查 `/identity` 核对候选。`unmapped` 列出未绑定的文件标题，
+  即使字面相似也不做其他板块归属推断。
+- `classification_date`、`received_at` 标识观测，`available_at` 是固定原件可见下界，
+  不是业务调入时间。对比两次可见观测的市场代码对，差集只说明观测间变化；
+  无变化也不能证明中间始终未变。不推断实际生效区间、权重或完整历史。

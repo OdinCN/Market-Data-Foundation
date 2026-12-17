@@ -11,10 +11,11 @@ from zoneinfo import ZoneInfo
 from market_data_foundation.canonical.model import ContractError, require
 from market_data_foundation.historical.record_lineage import bounded_archive_bytes
 from market_data_foundation.historical.tdx_board_identity import (
-    board_identities,
+    identities_from_archive,
     resolve_board,
 )
 from market_data_foundation.historical.tdx_board_roster_contract import INDUSTRY
+from market_data_foundation.historical.tdx_config_archive import replay_config
 
 _JOB = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _VIEWS = {"concept", "style", "region", "statistics"} | {
@@ -90,18 +91,15 @@ def _rows(catalog):
     return rows
 
 
-def read_board_identity(
+def read_board_snapshot(
     directory,
     *,
     source_version,
     read_session=None,
     snapshot_id=None,
     archive_sha256=None,
-    search="",
     day=None,
     as_of=None,
-    offset=0,
-    limit=100,
 ):
     """Never infer a collection or a configuration version from the release ID."""
     require(_JOB.fullmatch(source_version), "sector_source_version")
@@ -150,13 +148,16 @@ def read_board_identity(
             _MISMATCH,
         )
         require(archive_sha256 in (None, digest), "sector_identity_archive_mismatch")
-        identities = board_identities(
-            _rows(catalog),
-            nodes=catalog["nodes"],
+        archive = replay_config(
+            _archive(job, provenance, digest, catalog["items"]),
             source_version=source_version,
             archive_sha256=digest,
+        )
+        identities = identities_from_archive(
+            _rows(catalog),
+            nodes=catalog["nodes"],
             archive_members=catalog["archive_members"],
-            raw=_archive(job, provenance, digest, catalog["items"]),
+            archive=archive,
         )
     except ContractError:
         raise
@@ -176,16 +177,27 @@ def read_board_identity(
                 "sector_snapshot_not_visible",
             )
             available = max(available, release["available_at"])
+    return (
+        identities,
+        archive,
+        dict(
+            source_version=source_version,
+            publication_request_id=publication,
+            snapshot_id=version,
+            staged_sha256=sha256(staged).hexdigest(),
+            receipt_sha256=sha256(receipt).hexdigest(),
+            classification_date=classified.isoformat(),
+            received_at=received.isoformat(),
+            finished_at=finished.isoformat(),
+            available_at=available.isoformat(),
+            search_as_of=cutoff.isoformat(),
+        ),
+    )
+
+
+def read_board_identity(directory, *, search="", offset=0, limit=100, **selection):
+    identities, _, metadata = read_board_snapshot(directory, **selection)
     return dict(
         **resolve_board(identities, search, offset=offset, limit=limit),
-        source_version=source_version,
-        publication_request_id=publication,
-        snapshot_id=version,
-        staged_sha256=sha256(staged).hexdigest(),
-        receipt_sha256=sha256(receipt).hexdigest(),
-        classification_date=classified.isoformat(),
-        received_at=received.isoformat(),
-        finished_at=finished.isoformat(),
-        available_at=available.isoformat(),
-        search_as_of=cutoff.isoformat(),
+        **metadata,
     )

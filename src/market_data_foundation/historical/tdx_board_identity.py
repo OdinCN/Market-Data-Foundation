@@ -203,6 +203,15 @@ def board_identities(
     archive = replay_config(
         raw, source_version=source_version, archive_sha256=archive_sha256
     )
+    return identities_from_archive(
+        rows, nodes=nodes, archive=archive, archive_members=archive_members
+    )
+
+
+def identities_from_archive(rows, *, nodes, archive, archive_members):
+    """Use the same verified config object as other same-acquisition reads."""
+    source_version = archive.manifest.source_version
+    archive_sha256 = archive.manifest.archive_sha256
     hashes = {
         m.name: m.sha256
         for m in archive.manifest.members

@@ -73,7 +73,12 @@ def response(document, status=200):
 
 def parameters(request, method):
     query = request.query_params
-    fields = {"query": QUERY, "detail": DETAIL, "identity": IDENTITY}.get(method, ())
+    fields = {
+        "query": QUERY,
+        "detail": DETAIL,
+        "identity": IDENTITY,
+        "members": IDENTITY | {"market", "code"},
+    }.get(method, ())
     require(
         all(
             k in fields and len(query.getlist(k)) == 1 and (query[k] or k == "search")
@@ -82,7 +87,7 @@ def parameters(request, method):
         "sector_query_parameters",
     )
     values = dict(query)
-    if method == "identity":
+    if method in {"identity", "members"}:
         require("source_version" in values, "sector_source_version")
         require(len(values.get("search", "")) <= 128, "sector_search")
         if "archive_sha256" in values:
@@ -138,7 +143,7 @@ def board_roster_router(*, read_session=None, identity_directory=None):
     def read(request, method):
         try:
             values = parameters(request, method)
-            if method == "identity":
+            if method in {"identity", "members"}:
                 if identity_directory is None:
                     return response(
                         {
@@ -150,10 +155,14 @@ def board_roster_router(*, read_session=None, identity_directory=None):
                 from market_data_foundation.historical.tdx_board_identity_read import (
                     read_board_identity,
                 )
-
-                result = read_board_identity(
-                    identity_directory, read_session=read_session, **values
+                from market_data_foundation.historical.tdx_board_members import (
+                    read_board_members,
                 )
+
+                lookup = (
+                    read_board_members if method == "members" else read_board_identity
+                )
+                result = lookup(identity_directory, read_session=read_session, **values)
             elif read_session is None:
                 return response(
                     {
@@ -184,6 +193,10 @@ def board_roster_router(*, read_session=None, identity_directory=None):
     def identity(request: Request):
         return read(request, "identity")
 
+    @router.get("/members")
+    def members(request: Request):
+        return read(request, "members")
+
     @router.get("/detail")
     def detail(request: Request):
         return read(request, "detail")
@@ -195,9 +208,19 @@ def board_roster_router(*, read_session=None, identity_directory=None):
         return response(
             {
                 **HELP,
-                "endpoints": {**HELP["endpoints"], "identity": PREFIX + "/identity"},
+                "endpoints": {
+                    **HELP["endpoints"],
+                    "identity": PREFIX + "/identity",
+                    "members": PREFIX + "/members",
+                },
                 "parameters": {
                     **HELP["parameters"],
+                    "members": (
+                        "按 identity 的 source_version 和可见时点核同包成分。"
+                        "search 默认且仅覆盖概念 880524 含可转债。"
+                        "反查同时传 market（0 深、1 沪、2 北）和六位 code。"
+                        "仅为观察记录，不推断生效日或权重。"
+                    ),
                     "identity": (
                         "source_version 必填，使用原始采集号而非发布号。"
                         "search 精确核对简称、全称或代码；省略查全名录。"
