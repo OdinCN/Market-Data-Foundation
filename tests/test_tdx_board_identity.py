@@ -29,7 +29,7 @@ def identities_input(**replace_files):
             "3|MSCIA50|MSCI中国A50|0\r\n"
         ),
         "incon.dat": "#TDXRSHY\nX30|电力设备\nX3002|电池\nX300201|锂电池\n######",
-        "ihelp.dat": "总市值：示例定义\n",
+        "ihelp.dat": "#FUNC_TDXStatZS,统计指数\n总市值：示例定义\n",
         "ilong.dat": "1|880096|||ETF统计指数\n",
     }
     stream = BytesIO()
@@ -91,7 +91,7 @@ def identities_input(**replace_files):
             category="statistics",
             taxonomy="statistics",
             level=None,
-            statistics_evidence=dict(file="ihelp.dat", line=1, definition="示例定义"),
+            statistics_evidence=dict(file="ihelp.dat", line=2, definition="示例定义"),
             source_ref=None,
             legacy_id=None,
         ),
@@ -183,7 +183,7 @@ def test_statistics_is_a_directory_identity_not_a_quote():
         assert row["quote_state"] == "STATISTICS_NATIVE_FIELDS"
         assert row["identity_evidence"] == {
             "statistics_file": "ihelp.dat",
-            "statistics_line": 1,
+            "statistics_line": 2,
         }
     assert resolve_board(catalog, "sh880001")["state"] == "NO_MATCH"
 

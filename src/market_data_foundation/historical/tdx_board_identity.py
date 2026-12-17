@@ -9,6 +9,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from market_data_foundation.canonical.model import ContractError, require
+from market_data_foundation.historical.tdx_board_statistic_evidence import (
+    statistic_proofs,
+)
+from market_data_foundation.historical.tdx_board_view_evidence import board_views
 from market_data_foundation.historical.tdx_config_archive import replay_config
 from market_data_foundation.historical.tdx_roster import search_text
 
@@ -144,7 +148,7 @@ def _ordinary(row, config, legacy, nodes):
     ), node["name"] if node else None
 
 
-def _statistic(row, files):
+def _statistic(row, files, proofs):
     require(
         row["quote_code"] is None
         and row["quote_state"] == "STATISTICS_NATIVE_FIELDS"
@@ -165,12 +169,11 @@ def _statistic(row, files):
         and definition,
         "sector_identity_statistic_evidence",
     )
-    text = files[name][line - 1].strip()
-    if name == "ilong.dat":
-        valid = text == f"1|{row['native_code']}|||{definition}"
-    else:
-        valid = text == definition or text.partition("：")[2] == definition
-    require(valid, "sector_identity_statistic_definition")
+    require(
+        evidence == proofs.get(row["native_code"])
+        and ("context_line" not in evidence or type(evidence["context_line"]) is int),
+        "sector_identity_statistic_definition",
+    )
     return dict(statistics_file=name, statistics_line=line), None
 
 
@@ -208,7 +211,9 @@ def board_identities(
     )
 
 
-def identities_from_archive(rows, *, nodes, archive, archive_members):
+def identities_from_archive(
+    rows, *, nodes, archive, archive_members, directory=None, view_evidence=None
+):
     """Use the same verified config object as other same-acquisition reads."""
     source_version = archive.manifest.source_version
     archive_sha256 = archive.manifest.archive_sha256
@@ -235,6 +240,13 @@ def identities_from_archive(rows, *, nodes, archive, archive_members):
         "sector_identity_secondary_coverage",
     )
     classes = _nodes(files["incon.dat"], nodes)
+    rows = tuple(rows)
+    names = (
+        {r["native_code"]: r["directory_name"] for r in rows}
+        if directory is None
+        else directory
+    )
+    proofs = statistic_proofs(files, names, config)
     result = {}
     for row in rows:
         code = row["native_code"]
@@ -250,7 +262,9 @@ def identities_from_archive(rows, *, nodes, archive, archive_members):
         stat = row["category"] == "statistics"
         require((code in config) != stat, "sector_identity_config_mismatch")
         evidence, node_name = (
-            _statistic(row, files) if stat else _ordinary(row, config, legacy, classes)
+            _statistic(row, files, proofs)
+            if stat
+            else _ordinary(row, config, legacy, classes)
         )
         result[code] = dict(
             native_code=code,
@@ -270,6 +284,17 @@ def identities_from_archive(rows, *, nodes, archive, archive_members):
             identity_evidence=evidence,
         )
     require(config.keys() <= result.keys(), "sector_identity_directory_incomplete")
+    if view_evidence is not None:
+        native, supplied, industry = view_evidence
+        require(
+            result.keys() - config.keys() == proofs.keys(),
+            "sector_identity_statistics_coverage",
+        )
+        expected, observed_industry = board_views(config, classes, result, native)
+        require(
+            supplied == expected and industry == observed_industry,
+            "sector_identity_views_mismatch",
+        )
     records = tuple(result[code] for code in sorted(result))
     aliases = files["tdxbk.cfg"]
     gaps = _aliases(aliases, records)

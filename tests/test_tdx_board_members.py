@@ -136,13 +136,15 @@ def test_not_covered_is_not_nonmembership(tmp_path):
 def test_missing_concept_view_cannot_prove_membership(tmp_path):
     job = _sample(tmp_path)
     staged = job / "staged.json"
-    data = json.loads(staged.read_bytes())
+    original = staged.read_bytes()
+    data = json.loads(original)
     data[0]["board_catalog"]["views"]["concept"] = []
     staged.write_text(json.dumps(data))
     with _client(job) as client:
-        doc = _get(client, job, market="1", code="000001")
-        assert doc["state"] == "UNCOVERED" and doc["member_count"] is None
-        assert doc["coverage"]["mapped_headers"] == 0 and doc["rows"] == []
+        doc = _get(client, job, 400, market="1", code="000001")
+        assert doc["classification"] == "sector_identity_views_mismatch"
+        staged.write_bytes(original)
+        assert _get(client, job, market="1", code="000001")["state"] == "MEMBER"
 
 
 def test_preserve_unmapped_market_without_guessing_from_code(tmp_path):

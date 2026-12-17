@@ -1,6 +1,7 @@
 """HTTP and real host composition over retained acquisitions, without sockets."""
 
 import json
+import struct
 from base64 import b64encode
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -33,7 +34,57 @@ def retained(tmp_path):
     return _retain(tmp_path, identities_input())
 
 
-def _retain(tmp_path, data):
+def _classifications(views, industry):
+    ids = {
+        (10000, 0): f"all:{industry}",
+        (10001, 0): "industry:research_l2",
+        (10002, 0): "industry:research_l3",
+        (10004, 0): "concept",
+        (10005, 0): "style",
+        (10006, 0): "region",
+        (10008, 0): "industry:research_l1",
+        (10009, 0): "industry:research_l2",
+        (10010, 0): "industry:research_l3",
+        (10000, 1): f"all:{industry}",
+    }
+    # Fake quote values are zero; use fully framed synthetic identities.
+    for (domain, visit), view in ids.items():
+        native = views[view]
+        for begin in range(0, len(native) + 1, 80):
+            page = native[begin : begin + 80]
+            yield _classification(domain, visit, begin, page)
+        if len(native) % 80:
+            yield _classification(domain, visit, len(native), [])
+
+
+def _classification(domain, visit, offset, codes):
+    message = domain * 1024 + visit * 512 + offset
+    header = struct.pack("<BIBHHH", 12, message, 1, 20, 20, 0x054B)
+    sent = header + struct.pack("<9H", domain, 0, offset, 100, 0, 5, 0, 1, 0)
+    raw = struct.pack("<HH", 0, len(codes)) + b"".join(
+        struct.pack("<B6sH", 1, code.encode("ascii"), 0) + bytes(77) for code in codes
+    )
+    header = struct.pack(
+        "<4sBIBHHH", b"\xb1\xcb\x74\x00", 28, message, 0, 0x054B, len(raw), len(raw)
+    )
+    return dict(
+        operation="GetClassifiedBoard",
+        market=1,
+        code=f"{domain}:{visit}",
+        start=offset,
+        count=100,
+        period=9,
+        success=True,
+        request_wire_writes=1,
+        requested_at=EARLIER,
+        received_at=EARLIER,
+        request_wire=b64encode(sent).decode(),
+        response_wire=b64encode(header + raw).decode(),
+        source_projection=b64encode(raw).decode(),
+    )
+
+
+def _retain(tmp_path, data, *, views=None, industry="research_l3"):
     concept = data["rows"][0]["native_code"]
     acquisition = data["source_version"]
     job = tmp_path / "sector-list" / acquisition
@@ -50,14 +101,39 @@ def _retain(tmp_path, data):
     page = dict(
         operation="GetCode", market=1, success=True, source_projection=dict(List=names)
     )
-    raw = _json([event, page])
-    request = dict(
-        operation=event["operation"],
-        code=event["code"],
-        raw_sha256=sha256(_json(event)).hexdigest(),
-    )
+    if views is None:
+        views = {
+            "concept": [concept],
+            "statistics": ["880001"],
+            "style": ["880979"],
+            "region": [],
+        }
+        for scope in INDUSTRY:
+            codes = ["881263"] if scope == "research_l3" else []
+            views["all:" + scope] = [*codes, concept, "880979"]
+            views["industry:" + scope] = codes
+    classifications = list(_classifications(views, industry))
+    events = [event, *classifications, page]
+    raw = _json(events)
+    requests = [
+        dict(
+            raw_sha256=sha256(_json(r)).hexdigest(),
+            operation=r["operation"],
+            code=r["code"],
+        )
+        for r in [event, *classifications]
+    ]
+    for request, fact in zip(requests[1:], classifications, strict=True):
+        request.update(
+            {
+                k: fact[k]
+                for k in ("market", "start", "count", "requested_at", "received_at")
+            }
+        )
     source = dict(
-        raw_sha256=sha256(raw).hexdigest(), provider_requests=2, requests=[request]
+        raw_sha256=sha256(raw).hexdigest(),
+        provider_requests=len(events),
+        requests=requests,
     )
     provenance = dict(source, artifact=str(job), normalized_at=EARLIER)
     receipt = dict(
@@ -68,27 +144,18 @@ def _retain(tmp_path, data):
         finished_at=AT,
         publication_request_id=PUBLICATION,
         versions=[SNAPSHOT],
-        rows=4,
-        acquired_rows=4,
+        rows=len(data["rows"]),
+        acquired_rows=len(data["rows"]),
         provenance=provenance,
-        provider_requests=2,
+        provider_requests=len(events),
     )
-    views = {
-        "concept": [concept],
-        "statistics": ["880001"],
-        "style": ["880979"],
-        "region": [],
-    }
-    for scope in INDUSTRY:
-        codes = ["881263"] if scope == "research_l3" else []
-        views["all:" + scope] = [concept, "880979", *codes]
-        views["industry:" + scope] = codes
     catalog = dict(
         archive_sha256=data["archive_sha256"],
         archive_members=data["archive_members"],
         nodes=data["nodes"],
         items={row["native_code"]: row for row in data["rows"]},
         views=views,
+        native_industry=industry,
     )
     document = dict(
         classification_date=receipt["snapshot_day"],
@@ -99,7 +166,7 @@ def _retain(tmp_path, data):
     (job / "receipt.json").write_bytes(_json(receipt))
     (job / "provenance.json").write_bytes(_json(source))
     (job / "raw-batch.json").write_bytes(raw)
-    (job / "staged.json").write_bytes(_json([document, provenance, 2]))
+    (job / "staged.json").write_bytes(_json([document, provenance, len(events)]))
     (job / "zhb.zip").write_bytes(data["raw"])
     return job
 

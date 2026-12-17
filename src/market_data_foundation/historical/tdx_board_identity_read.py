@@ -15,6 +15,7 @@ from market_data_foundation.historical.tdx_board_identity import (
     resolve_board,
 )
 from market_data_foundation.historical.tdx_board_roster_contract import INDUSTRY
+from market_data_foundation.historical.tdx_board_view_evidence import classified_views
 from market_data_foundation.historical.tdx_config_archive import replay_config
 
 _JOB = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -22,6 +23,35 @@ _VIEWS = {"concept", "style", "region", "statistics"} | {
     f"{kind}:{scope}" for kind in ("industry", "all") for scope in INDUSTRY
 }
 _MISMATCH = "sector_identity_evidence_mismatch"
+_STAT = re.compile(r"88[01][0-9]{3}")
+_CLASSIFIED = "GetClassifiedBoard"
+_REQUEST_FIELDS = ("code", "market", "start", "count", "requested_at", "received_at")
+
+
+def _event_digest(event):
+    canonical = json.dumps(
+        event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return sha256(canonical).hexdigest()
+
+
+def _classification_pages(events, requests):
+    pages = [r for r in events if r["operation"] == _CLASSIFIED]
+    saved = [r for r in requests if r["operation"] == _CLASSIFIED]
+    require(0 < len(pages) == len(saved) <= 512, _MISMATCH)
+    expected = {r["raw_sha256"]: r for r in saved}
+    require(len(expected) == len(saved), _MISMATCH)
+    for page in pages:
+        request = expected.pop(_event_digest(page), None)
+        require(
+            request is not None
+            and all(
+                type(request[k]) is type(page[k]) and request[k] == page[k]
+                for k in _REQUEST_FIELDS
+            ),
+            _MISMATCH,
+        )
+    return classified_views(pages)
 
 
 def _bytes(job, name, maximum):
@@ -44,13 +74,10 @@ def _archive(job, provenance, expected, items):
     events = json.loads(batch)
     (event,) = [r for r in events if r["operation"] == "GetConfigFile"]
     (request,) = [r for r in source["requests"] if r["operation"] == "GetConfigFile"]
-    canonical = json.dumps(
-        event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
     require(
         event["success"] is True
         and event["code"] == request["code"] == "zhb.zip"
-        and sha256(canonical).hexdigest() == request["raw_sha256"]
+        and _event_digest(event) == request["raw_sha256"]
         and event["source_projection"] == b64encode(raw).decode("ascii"),
         _MISMATCH,
     )
@@ -62,11 +89,13 @@ def _archive(job, provenance, expected, items):
         require(page["success"] is True, _MISMATCH)
         for row in page["source_projection"]["List"]:
             code = row["Code"]
-            if code in items:
+            if code in items or _STAT.fullmatch(code):
                 require(code not in names, _MISMATCH)
                 names[code] = row["Name"].strip()
-    require(names == {k: v["directory_name"] for k, v in items.items()}, _MISMATCH)
-    return raw
+    require(
+        all(names.get(k) == v["directory_name"] for k, v in items.items()), _MISMATCH
+    )
+    return raw, names, _classification_pages(events, source["requests"])
 
 
 def _rows(catalog):
@@ -148,16 +177,17 @@ def read_board_snapshot(
             _MISMATCH,
         )
         require(archive_sha256 in (None, digest), "sector_identity_archive_mismatch")
+        raw, names, native = _archive(job, provenance, digest, catalog["items"])
         archive = replay_config(
-            _archive(job, provenance, digest, catalog["items"]),
-            source_version=source_version,
-            archive_sha256=digest,
+            raw, source_version=source_version, archive_sha256=digest
         )
         identities = identities_from_archive(
             _rows(catalog),
             nodes=catalog["nodes"],
             archive_members=catalog["archive_members"],
             archive=archive,
+            directory=names,
+            view_evidence=(native, catalog["views"], catalog["native_industry"]),
         )
     except ContractError:
         raise
