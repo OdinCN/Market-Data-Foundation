@@ -574,3 +574,31 @@ def test_held_intraday_version_is_not_mistaken_for_after_close_completion():
     assert current["rows"][0]["persisted"] is False
     assert current["provider_requests"] == 1
     assert rig.store.rows == [partial]
+
+
+def test_star_cdr_local_bar_and_as_of_remain_source_free(tmp_path):
+    store = ReadStore([local(code="689009")], codes=[(1, "689009")])
+    rig = Rig(store, now=at("16:00"))
+    params = dict(
+        market=1, instrument="689009", start=str(DAY), end=str(DAY), local_only="true"
+    )
+    with rig.client(tmp_path) as client:
+        read = client.get(PREFIX + "/query", params=params)
+        assert read.status_code == 200, read.text
+        (bar,) = read.json()["rows"]
+        assert bar["instrument"] == "689009" and bar["persisted"]
+        assert read.json()["provider_requests"] == 0
+        old = client.get(
+            PREFIX + "/query", params=dict(params, as_of=at("15:36").isoformat())
+        )
+        assert old.status_code == 200 and old.json()["rows"] == []
+        # The default path validates code scope before considering gap fills.
+        params.pop("local_only")
+        default = client.get(PREFIX + "/query", params=params)
+        assert default.status_code == 200 and default.json()["rows"] == [bar]
+        for market, code in [(1, "795009"), (0, "689009"), (2, "689009")]:
+            bad = client.get(
+                PREFIX + "/query", params=dict(params, market=market, instrument=code)
+            )
+            assert bad.status_code == 400
+    assert not rig.sources

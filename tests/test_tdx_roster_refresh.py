@@ -11,7 +11,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from market_data_foundation.canonical.model import ContractError
 from market_data_foundation.historical import tdx_p0_jobs, tdx_roster
+from market_data_foundation.historical.tdx_roster_verification import verify_steps
 from market_data_foundation.web import tdx_roster_api
 from market_data_foundation.web.tdx_daily_api import (
     DailyRuntime,
@@ -533,3 +535,43 @@ def test_daily_trading_names_follow_dated_receipts_without_advancing_lifecycle(
         == "C科创样本"
     )
     assert rig.store.snapshots[0] == prior_copy
+
+
+def test_star_cdr_in_directory_is_verified_but_not_promoted(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    rig.codes[1].update({"689009": "九号公司", "689888": "测试凭证", "795009": "申购"})
+    rig.codes[0]["689009"] = "其他市场"
+    job = rig.manual()
+    assert job["state"] == "COMPLETE"
+    rows = rig.query(search="689")["rows"]
+    assert [(r["market"], r["instrument"]) for r in rows] == [
+        (1, "689009"),
+        (1, "689888"),
+    ]
+    assert rows[0]["roster_name"] == "九号公司"
+    for row in rows:
+        assert row["roster_membership_state"] == "IN_DIRECTORY"
+        assert row["membership_state"] == "UNKNOWN"
+        assert row["listing_date"] is None
+    assert not rig.query(search="795009")["rows"]
+    assert all(m["instrument"] != "689009" for m in rig.store.snapshots[-1]["members"])
+
+
+def test_legacy_directory_scope_does_not_rewrite_history(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    rig.codes[1]["689009"] = "九号公司"
+    current = rig.manual()
+    assert (1, "689009") in verify_steps(current)[0]
+    replay = deepcopy(current)
+    sh = next(step for step in replay["steps"] if step["market"] == 1)
+    sh["members"] = [m for m in sh["members"] if m["instrument"] != "689009"]
+    with pytest.raises(ContractError, match="tdx_directory_members_drift"):
+        verify_steps(replay)
+    # Before the change, a complete SH job stored the page but filtered CDRs.
+    sh.pop("includes_star_cdr")
+    rows, scopes = verify_steps(replay)
+    assert (1, "689009") not in rows and (1, "600000") in rows
+    assert scopes[1]["members"] == 1
+    sh["members"][0]["name"] = "改动旧名"
+    with pytest.raises(ContractError, match="tdx_directory_members_drift"):
+        verify_steps(replay)

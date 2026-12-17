@@ -354,3 +354,47 @@ it("uses recorded markets for historical roster jobs instead of the shared daily
   expect(row.scope).toBe("深市、北交所 A 股名册（来源目录快照）");
   expect(row.schedule).toBe("tdx-roster-auto");
 });
+
+it("labels an exchange-confirmed STAR CDR without renaming the security", async () => {
+  const f = fixture();
+  const transport: Transport = async (path, init) => {
+    if (!String(path).includes("/query")) return f.transport(path, init);
+    return Response.json({
+      ...status,
+      rows: [
+        {
+          market: 1,
+          instrument: "689009",
+          name: "九号公司",
+          membership_state: "ACTIVE",
+          evidence: {
+            listing_date: "2020-10-29",
+            listing_board: "STAR",
+            security_type: "CDR",
+          },
+        },
+        {
+          market: 1,
+          instrument: "689888",
+          name: "目录候选",
+          membership_state: "UNKNOWN",
+          evidence: {},
+        },
+      ],
+      total: 2,
+      offset: 0,
+      next_offset: null,
+      provider_requests: 0,
+      sources: [],
+    });
+  };
+  render(<TdxRosterQuery {...props} transport={transport} />);
+  await screen.findByText("有据日期名册");
+  fireEvent.click(screen.getByRole("button", { name: "查询数据" }));
+  const table = await screen.findByRole("region", { name: "名册结果" });
+  const row = within(table).getByRole("row", { name: /689009/ });
+  expect(within(row).getByText("沪市 · 科创板 · CDR")).toBeTruthy();
+  expect(within(row).getByRole("cell", { name: "九号公司" })).toBeTruthy();
+  expect(within(row).getByText("2020-10-29")).toBeTruthy();
+  expect(within(table).getAllByText(/CDR/)).toHaveLength(1);
+});
