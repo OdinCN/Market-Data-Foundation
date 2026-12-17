@@ -1779,7 +1779,12 @@ def create_timeseries_preview(
     from market_data_foundation.web.tdx_roster_api import roster_router
 
     app.include_router(
-        roster_router(tdx_runtime, readonly_profile=full_workbench_read_only)
+        roster_router(
+            tdx_runtime,
+            readonly_profile=full_workbench_read_only,
+            fund_roster_read_session=fund_roster_read_session,
+            index_roster_read_session=index_roster_read_session,
+        )
     )
     from market_data_foundation.web.tdx_index_catalog_api import catalog_router
     from market_data_foundation.web.tdx_workbench_reads import register_workbench_reads
