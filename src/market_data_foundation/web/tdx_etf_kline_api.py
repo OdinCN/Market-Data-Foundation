@@ -99,7 +99,10 @@ HELP = dict(
 )
 
 
-def etf_kline_router(*, read_session=None, weekly_readthrough=None, strategy_path=None):
+def etf_kline_router(
+    *, read_session=None, weekly_readthrough=None, strategy_path=None,
+    continuation_pins=False,
+):
     router = APIRouter(tags=["tdx-etf-native-local"])
 
     @router.get(PREFIX + "/status")
@@ -160,7 +163,11 @@ def etf_kline_router(*, read_session=None, weekly_readthrough=None, strategy_pat
             if plan is not None:
                 result = weekly_readthrough.fill(result, plan)
             if legacy:
-                result = legacy_weekly_result(result, params)
+                pins = (
+                    {"catalog_version": result["catalog_version"]}
+                    if continuation_pins else {}
+                )
+                result = {**legacy_weekly_result(result, params), **pins}
             return JSONResponse(
                 jsonable_encoder(result), headers={"Cache-Control": "no-store"}
             )
