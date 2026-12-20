@@ -578,10 +578,23 @@ function Help() {
   );
 }
 
+function RouteQuery(props: FamilyProps) {
+  const version = props.route.fields.get("version");
+  if (version !== null)
+    return (
+      <p role="alert">
+        这个指数 K 线链接包含旧版固定参数 <code>version={version}</code>，
+        无法确认它指行情来源版本还是指数目录版本，未执行查询。
+        如果确认不需要固定版本，可从链接中只移除 <code>version</code> 后重开。
+      </p>
+    );
+  return <Query key={props.route.fields.get("as_of") ?? ""} {...props} />;
+}
+
 export const TDX_LOCAL_INDEX_KLINE_READER: RuntimeAssetReader = {
   asset: { identity: "mdf.market.tdx.index.daily.native", revision: "r1" },
   title,
   historyCutoff: true,
-  Query: (props) => <Query key={props.route.fields.get("as_of") ?? ""} {...props} />,
+  Query: RouteQuery,
   ApiHelp: Help,
 };

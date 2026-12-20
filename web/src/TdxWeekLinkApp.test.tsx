@@ -14,12 +14,13 @@ afterEach(() => {
 
 type Family = "index" | "stock";
 
-function link(family: Family, asOf?: string) {
+function link(family: Family, asOf?: string, version?: string) {
   const params = new URLSearchParams({
     ui: "r5", view: "assets", asset: `mdf.market.tdx.${family}.weekly.native`,
     asset_revision: "r1",
   });
   if (asOf) params.set("as_of", asOf);
+  if (version) params.set("version", version);
   return "#" + params;
 }
 
@@ -108,3 +109,103 @@ it.each(["index", "stock"] as const)(
     }
   }, 20000,
 );
+
+it("refuses an untyped index week version on first load and route changes without querying or rewriting the hash", async () => {
+  const bridge = asgi("synthetic_releases", "native_week_links_exchange.py");
+  const requests: URL[] = [];
+  const receipts: { status: number; body: any }[] = [];
+  const path = "/api/r5/tdx/index/kline/query";
+  const transport: Transport = async (input, init) => {
+    const url = new URL(String(input), "https://fixture.invalid");
+    expect(init?.method ?? "GET").toBe("GET");
+    if (url.pathname === "/api/r5/packages") return Response.json(catalog("index"));
+    if (url.pathname.startsWith("/api/r5/tdx/index/")) {
+      requests.push(url);
+      if (url.pathname === path) {
+        const actual = await bridge.exchange({ path: url.pathname + url.search, method: "GET" });
+        receipts.push(actual);
+        return Response.json(actual.body, { status: actual.status });
+      }
+    }
+    return Response.json({ status: "UNKNOWN" }, { status: 404 });
+  };
+  const selectHash = async (target: string) => {
+    await act(async () => {
+      history.replaceState(null, "", target);
+      window.dispatchEvent(new Event("hashchange"));
+    });
+  };
+  const blocked = async (pin: string, hash: string, count: number) => {
+    const alert = await screen.findByText(/无法确认它指行情来源版本还是指数目录版本/);
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(within(alert).getByText(`version=${pin}`)).toBeTruthy();
+    expect(location.hash).toBe(hash);
+    expect(screen.queryByRole("button", { name: "查询数据" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "搜索名录" })).toBeNull();
+    expect(screen.queryByRole("table", { name: "指数K线结果" })).toBeNull();
+    expect(requests).toHaveLength(count);
+  };
+  const read = async (i: number, count: number) => {
+    fireEvent.change(await screen.findByRole("combobox", { name: "查询方式" }), { target: { value: "latest" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询数据" }));
+    await screen.findByRole("table", { name: "指数K线结果" });
+    expect(requests).toHaveLength(i + 1);
+    const url = requests[i];
+    expect(url.pathname).toBe(path);
+    expect(url.searchParams.get("as_of")).toBe(points[i].beijing ?? null);
+    expect(url.searchParams.get("weekly_source")).toBe("native");
+    expect(url.searchParams.has("version")).toBe(false);
+    expect(url.searchParams.has("catalog_snapshot_id")).toBe(false);
+    expect(receipts[i].status).toBe(200);
+    expect(receipts[i].body.provider_requests).toBe(0);
+    expect(receipts[i].body.rows).toHaveLength(count);
+    expect(receipts[i].body.rows.every((r: any) => r.source_mode === "native_retained")).toBe(true);
+  };
+
+  const initial = link("index", points[0].input, "v-old");
+  history.replaceState(null, "", initial);
+  render(<App transport={transport} />);
+  await blocked("v-old", initial, 0);
+
+  await selectHash(link("index", points[0].input)); // Deliberate unpin; exact cutoff is unchanged.
+  await read(0, 2);
+
+  const changed = link("index", points[1].input, "older-directory");
+  await selectHash(changed);
+  await blocked("older-directory", changed, 1); // The previous result cannot survive the new pin.
+
+  await selectHash(link("index", points[1].input));
+  await read(1, 3);
+
+  await selectHash(link("index"));
+  await read(2, 3);
+  console.info("index-week-untyped-pin", "no requests for either opaque pin", "unpinned native rows 2/3/3");
+}, 20000);
+
+it("the real index weekly routes distinguish the two legacy version meanings and the unified route rejects generic version", async () => {
+  const bridge = asgi("synthetic_releases", "native_week_links_exchange.py");
+  const legacy = "/api/r5/tdx/index/weekly/query?";
+  const fields = "day=2026-11-27&version=directory-held-old";
+  const ordinary = await bridge.exchange({ path: legacy + "market=1&instrument=000001&" + fields, method: "GET" });
+  expect(ordinary.status).toBe(200);
+  expect(ordinary.body.snapshot_id).toBe("directory-current");
+  expect(ordinary.body.rows).toHaveLength(0); // This value is not a published source version in the fixture.
+  const ordinaryKnown = await bridge.exchange({
+    path: legacy + "market=1&instrument=000001&day=2026-11-27&version=v-old", method: "GET",
+  });
+  expect(ordinaryKnown.status).toBe(200);
+  expect(ordinaryKnown.body.rows).toHaveLength(1);
+  expect(ordinaryKnown.body.rows[0].version).toBe("v-old");
+  const exact = await bridge.exchange({ path: legacy + "security_id=index%3A1%3A000001&" + fields, method: "GET" });
+  expect(exact.status).toBe(200);
+  expect(exact.body.snapshot_id).toBe("directory-held-old");
+  expect(exact.body.rows).toHaveLength(1);
+  expect(exact.body.rows[0].version).toBe("v-old"); // Source is not filtered by that directory identity.
+  const unified = await bridge.exchange({
+    path: "/api/r5/tdx/index/kline/query?period=1w&mode=latest&weekly_source=native&version=directory-held-old", method: "GET",
+  });
+  expect(unified.status).toBe(400);
+  expect(unified.body.classification).toBe("tdx_index_parameters");
+  expect([ordinary, ordinaryKnown, exact, unified].map((r) => r.body.provider_requests)).toEqual([0, 0, 0, 0]);
+  console.info("index-week-version-contract", "ordinary source 0/1 rows", "exact directory 1 row", "unified 400");
+}, 12000);
