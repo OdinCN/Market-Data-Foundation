@@ -125,6 +125,10 @@ def parameters(request, method):
     return values
 
 
+class BoardReadUnavailable(RuntimeError):
+    """The selected read capability is not assembled on this binding."""
+
+
 def board_kline_router(*, read_session=None):
     router = APIRouter(tags=["tdx-board-native-kline-local"])
 
@@ -151,6 +155,8 @@ def board_kline_router(*, read_session=None):
                     else getattr(reader, method)(**values)
                 )
             return response(document)
+        except BoardReadUnavailable as error:
+            classification, status = error.args[0], 503
         except ContractError as error:
             classification, status = error.args[0], 400
         except ValueError:
