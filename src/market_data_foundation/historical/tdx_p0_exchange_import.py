@@ -6,7 +6,7 @@ from hashlib import sha256
 
 from market_data_foundation.canonical.model import require
 from market_data_foundation.historical.tdx_p0_jobs import refresh_after_publication
-from market_data_foundation.historical.tdx_p0_roster import build_roster
+from market_data_foundation.historical.tdx_p0_roster import build_roster, is_star_cdr
 
 
 def import_directory(store, snapshot_id, job_path=None):
@@ -47,9 +47,15 @@ def publish_roster(store, raw, provider, directory_proof):
     snapshot = build_roster(manifest, provider)
     if directory_proof:
         snapshot["details"]["provider_directory_job"] = directory_proof
+    # The same retained inputs may already have a pre-CDR publication. Keep
+    # that version intact and give the expanded projection a stable new key.
+    identity = sha256(raw + b"\0" + provider["snapshot_id"].encode())
+    if any(
+        is_star_cdr(m["market"], m["instrument"]) for m in snapshot.get("members", [])
+    ):
+        identity.update(b"\0star-cdr-v1")
     snapshot.update(
-        snapshot_id="exchange-"
-        + sha256(raw + b"\0" + provider["snapshot_id"].encode()).hexdigest()[:32],
+        snapshot_id="exchange-" + identity.hexdigest()[:32],
         observed_at=max(s["received_at"] for s in manifest["sources"]),
         available_at=datetime.now(UTC).isoformat(),
     )

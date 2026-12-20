@@ -19,13 +19,18 @@ from market_data_foundation.canonical.model import require
 
 PATTERNS = {
     0: r"(000|001|002|003|300|301|302)[0-9]{3}",
-    1: r"(600|601|603|605|688)[0-9]{3}",
+    1: r"(600|601|603|605|688|689)[0-9]{3}",
     2: r"(4[0-9]{5}|8[0-9]{5}|92[0-9]{4})",
 }
 
 
 def a_share(market, code):
+    """Code eligibility for the equity roster, including Shanghai STAR CDRs."""
     return bool(re.fullmatch(PATTERNS[market], code))
+
+
+def is_star_cdr(market, code):
+    return market == 1 and re.fullmatch(r"689[0-9]{3}", code) is not None
 
 
 def xlsx_rows(raw):
@@ -453,6 +458,9 @@ def build_roster(manifest, provider_snapshot):
         for row in rows:
             if row["STOCK_TYPE"] not in {"1", "8"}:
                 continue
+            cdr = is_star_cdr(1, row["A_STOCK_CODE"])
+            if cdr and (kind != "sh_star" or row["STOCK_TYPE"] != "8"):
+                continue
             # SEC_NAME_CN is the session's trading short name, including exchange
             # designations. Older retained reports may only carry the company name.
             trading_name = row.get("SEC_NAME_CN")
@@ -465,6 +473,7 @@ def build_roster(manifest, provider_snapshot):
                 date.fromisoformat(row["LIST_DATE"]).isoformat(),
                 None if row["DELIST_DATE"] == "-" else row["DELIST_DATE"],
                 proof,
+                **({"listing_board": "STAR", "security_type": "CDR"} if cdr else {}),
             )
     parser = MappingTable()
     mapping_proof = {}

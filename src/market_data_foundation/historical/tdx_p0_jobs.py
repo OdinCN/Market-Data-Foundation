@@ -33,6 +33,7 @@ from market_data_foundation.historical.tdx_roster import (
 from market_data_foundation.historical.tdx_roster_verification import (
     REVISION,
     absence,
+    directory_member,
     verify_steps,
 )
 from market_data_foundation.historical.tdx_stock_exchange_status import (
@@ -42,11 +43,6 @@ from market_data_foundation.integration.tdx_daily_ingest import native_bar
 from market_data_foundation.storage.tdx_daily_pg import PRIMARY_SOURCE, Batch
 
 MARKETS = {0: "SZ", 1: "SH", 2: "BJ"}
-PATTERNS = {
-    0: r"(000|001|002|003|300|301|302)[0-9]{3}",
-    1: r"(600|601|603|605|688)[0-9]{3}",
-    2: r"(4[0-9]{5}|8[0-9]{5}|92[0-9]{4})",
-}
 
 
 def refresh_after_publication(store, day=None):
@@ -765,6 +761,7 @@ class DailyJobs:
                     market=m,
                     state="PENDING",
                     offset=0,
+                    includes_star_cdr=m == 1,
                     members=[],
                     evidence=[],
                     duplicates=[],
@@ -798,7 +795,7 @@ class DailyJobs:
                     seen = {v["instrument"] for v in step["members"]}
                     new_members = []
                     for v in rows:
-                        if not re.fullmatch(PATTERNS[m], v["Code"]):
+                        if not directory_member(step, v["Code"]):
                             continue
                         require(v["Code"] not in seen, "tdx_directory_duplicate")
                         seen.add(v["Code"])
@@ -881,9 +878,14 @@ class DailyJobs:
                 exchange_name = evidence.pop("exchange_name", known["name"])
                 known["name"] = exchange_name
                 proof = receipts.get(key)
-                evidence["directory_verification"] = proof or absence(
-                    scopes[known["market"]], known["instrument"]
-                )
+                scope = scopes[known["market"]]
+                if directory_member(scope, known["instrument"]):
+                    evidence["directory_verification"] = proof or absence(
+                        scope, known["instrument"]
+                    )
+                else:
+                    # A resumed pre-CDR job never checked this security.
+                    evidence.pop("directory_verification", None)
                 if proof and proof["name"] != exchange_name:
                     evidence["directory_name"] = proof["name"]
                     evidence["directory_name_observed_at"] = proof["observed_at"]
@@ -930,6 +932,7 @@ class DailyJobs:
                     for m in previous_members
                     if (m["market"], m["instrument"]) not in receipts
                     and (m["market"], m["instrument"]) not in known
+                    and directory_member(scopes[m["market"]], m["instrument"])
                 }.values()
             )
             record.pop("directory_failures", None)

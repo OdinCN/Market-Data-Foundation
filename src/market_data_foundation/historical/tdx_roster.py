@@ -19,6 +19,7 @@ from market_data_foundation.historical.tdx_p0_contract import SOURCE as DAILY_SO
 from market_data_foundation.historical.tdx_p0_roster import lifecycle
 from market_data_foundation.historical.tdx_roster_verification import (
     absence,
+    directory_member,
     publication_verification,
     receipt_time,
 )
@@ -392,8 +393,9 @@ def query(
             )
             and any(name_term in key for key in name_keys(name))
         ]
-        if proof is None and m["market"] in scopes:
-            proof = absence(scopes[m["market"]], m["instrument"])
+        scope = scopes.get(m["market"])
+        if proof is None and scope and directory_member(scope, m["instrument"]):
+            proof = absence(scope, m["instrument"])
         directory_state = proof["state"] if same_day and proof else "UNVERIFIED"
         official_state = lifecycle(m, day)
         roster_state = (
