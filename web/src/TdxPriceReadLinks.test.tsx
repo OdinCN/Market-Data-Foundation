@@ -51,6 +51,12 @@ it.each(families)("opens the retained %s weekly read link on its current registe
   const transport: Transport = async (input, init) => {
     const url = new URL(String(input), "https://fixture.invalid");
     reqs.push({ url, method: init?.method ?? "GET" });
+    if (family === "etf" && url.pathname === "/api/r5/tdx/etf/daily/instruments")
+      return Response.json({
+        period: "1w", as_of: quoteAt, catalog_version: "local-catalog", version: "local-etf-week",
+        provider_requests: 0, total: 1, limit: 50, offset: 0, next_offset: null,
+        rows: [{ market: 1, instrument: "519990", name: "样本沪ETF", start: "2026-11-30", end: "2026-12-02" }],
+      });
     return ["etf", "index"].includes(family) && url.pathname.endsWith("/query")
       ? Response.json(retainedResult(family))
       : Response.json({ reason: "fixture_offline" }, { status: 503 });
@@ -61,7 +67,16 @@ it.each(families)("opens the retained %s weekly read link on its current registe
   });
   expect((screen.getByRole("combobox", { name: "周期" }) as HTMLSelectElement).value).toBe("1w");
   if (family === "etf" || family === "index") {
-    fireEvent.change(screen.getByRole("combobox", { name: "查询方式" }), { target: { value: "latest" } });
+    if (family === "etf") {
+      fireEvent.click(screen.getByRole("button", { name: "搜索名录与留存" }));
+      await screen.findByRole("option", { name: /SH 519990/ });
+      fireEvent.change(screen.getByLabelText("ETF 标的"), { target: { value: "1:519990" } });
+      fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: "2026-11-30" } });
+      fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-12-02" } });
+      expect(reqs.filter(({ url }) => url.pathname === "/api/r5/tdx/etf/daily/instruments")).toHaveLength(1);
+    } else {
+      fireEvent.change(screen.getByRole("combobox", { name: "查询方式" }), { target: { value: "latest" } });
+    }
     const button = screen.getByRole<HTMLButtonElement>("button", { name: "查询数据" });
     expect(button.disabled).toBe(false);
     fireEvent.click(button);
@@ -74,7 +89,9 @@ it.each(families)("opens the retained %s weekly read link on its current registe
     expect(query.pathname).toBe(family === "etf" ? "/api/r5/tdx/etf/daily/query" : "/api/r5/tdx/index/kline/query");
     expect(Object.fromEntries(query.searchParams)).toEqual(
       family === "etf"
-        ? { period: "1w", local_only: "true", order: "desc", limit: "50", offset: "0", weekly_source: "native" }
+        ? { period: "1w", local_only: "true", order: "desc", limit: "50", offset: "0",
+            weekly_source: "native", market: "1", instrument: "519990", as_of: quoteAt,
+            catalog_version: "local-catalog", start: "2026-11-30", end: "2026-12-02" }
         : { period: "1w", mode: "latest", local_only: "true", limit: "50", offset: "0", weekly_source: "native" },
     );
   }
