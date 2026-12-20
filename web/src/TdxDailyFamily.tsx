@@ -862,7 +862,12 @@ function TdxStockPriceQuery(props: FamilyProps) {
       <div hidden={period !== "1d"}>
         <TdxDailyQuery {...props} />
       </div>
-      {period === "1w" && <TdxStockWeeklyQuery {...props} />}
+      {period === "1w" && (
+        <TdxStockWeeklyQuery
+          key={props.route.fields.get("as_of") ?? ""}
+          {...props}
+        />
+      )}
     </>
   );
 }
@@ -884,6 +889,7 @@ export const TDX_FAMILY: RuntimeFamily = {
     resumePath: "/api/r5/tdx/daily/jobs/resume",
   },
   asset: TDX_DAILY,
+  historyCutoff: true,
   title: "沪深北 A 股原生 K 线",
   Query: TdxStockPriceQuery,
   ApiHelp: TdxStockPriceHelp,

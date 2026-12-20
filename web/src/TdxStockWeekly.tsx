@@ -320,7 +320,7 @@ export function TdxStockWeeklyQuery({
   const queryCutoff = (!cross && picker.data?.as_of) || asOf;
   if (queryCutoff) params.set("as_of", queryCutoff);
   if (version) params.set("version", version);
-  else if (source === "native") params.set("weekly_source", "native");
+  if (source === "native") params.set("weekly_source", "native");
   if (!cross && member) {
     params.set("market", String(member.market));
     params.set("instrument", member.instrument);

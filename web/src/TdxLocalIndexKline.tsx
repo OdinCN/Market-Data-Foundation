@@ -15,6 +15,7 @@ import {
   beijingInputToIso,
   beijingInstantKey,
   formatBeijingTime,
+  toBeijingIso,
 } from "./beijingTime";
 import type { FamilyProps, RuntimeAssetReader } from "./RuntimeFamily";
 import { useVisiblePolling } from "./useVisiblePolling";
@@ -252,8 +253,11 @@ function Query({ transport, generation, route }: FamilyProps) {
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [session, setSession] = useState("");
-  const [history, setHistory] = useState(false);
-  const [cutoff, setCutoff] = useState("");
+  const routeTime = route.fields.get("as_of") ?? "";
+  const [history, setHistory] = useState(Boolean(routeTime));
+  const [cutoff, setCutoff] = useState(
+    toBeijingIso(routeTime).replace(/\+08:00$/, ""),
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Result | null>(null);
@@ -305,7 +309,7 @@ function Query({ transport, generation, route }: FamilyProps) {
     setPublication(params, choices);
   }
   if (asOf) params.set("as_of", asOf);
-  if (period === "1w" && !crossSection && weeklySource === "native") {
+  if (period === "1w" && weeklySource === "native") {
     params.set("weekly_source", "native");
   }
   if (mode === "range") {
@@ -577,6 +581,7 @@ function Help() {
 export const TDX_LOCAL_INDEX_KLINE_READER: RuntimeAssetReader = {
   asset: { identity: "mdf.market.tdx.index.daily.native", revision: "r1" },
   title,
-  Query,
+  historyCutoff: true,
+  Query: (props) => <Query key={props.route.fields.get("as_of") ?? ""} {...props} />,
   ApiHelp: Help,
 };
