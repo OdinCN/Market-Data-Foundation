@@ -1,0 +1,18 @@
+[Unit]
+Description=MDF explicitly granted worker %i (not installed or started automatically)
+ConditionPathExists=/etc/mdf/capabilities/%i.json
+ConditionPathExists=/etc/mdf/grants/%i.json
+[Service]
+Type=simple
+User=mdf
+Group=mdf
+WorkingDirectory=/
+ExecStart=/bin/sh /opt/mdf/current/bin/mdf-release worker --role %i --config-root /etc/mdf --state-root /var/lib/mdf
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/mdf /opt/mdf/releases
+ReadWritePaths=/var/lib/mdf
+UMask=0077
+Restart=no

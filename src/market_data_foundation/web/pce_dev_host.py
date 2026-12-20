@@ -143,6 +143,15 @@ def admitted(request: Request, *, origin=ORIGIN):
         # Existing read gates consume that declaration; mutation gates keep
         # their explicit origin checks.
         state = getattr(request.scope.get("app"), "state", None)
+        profile = getattr(state, "mdf_release_read_profile", None)
+        if profile is not None:
+            from market_data_foundation.web.release_profile import ReleaseReadProfile
+
+            return (
+                isinstance(profile, ReleaseReadProfile)
+                and getattr(state, "mdf_dev_read_origin", None) == profile.origin
+                and profile.admits(request)
+            )
         if origin == CANDIDATE_ORIGIN and request.method in {"GET", "HEAD"}:
             origin = getattr(state, "mdf_dev_read_origin", origin)
         if (

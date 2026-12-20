@@ -1,0 +1,150 @@
+import hashlib
+import io
+import json
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+from starlette.requests import Request
+
+from market_data_foundation.release.command import (
+    ROLES,
+    checked_roots,
+    read_args,
+    worker_args,
+)
+from market_data_foundation.web.pce_dev_host import admitted
+from market_data_foundation.web.release_profile import ReleaseReadProfile
+from scripts.mdf_release_install import install
+
+
+def request(profile, method="GET", headers=None, peer="127.0.0.1"):
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            mdf_release_read_profile=profile, mdf_dev_read_origin=profile.origin
+        )
+    )
+    return Request(
+        dict(
+            type="http",
+            headers=headers
+            if headers is not None
+            else [(b"host", b"reader.example.test")],
+            client=(peer, 7123),
+            app=app,
+            method=method,
+        )
+    )
+
+
+def profile():
+    return ReleaseReadProfile(
+        "127.0.0.1", 47133, "https://reader.example.test", ("127.0.0.1/32",)
+    )
+
+
+def test_network_identity_is_explicit_and_never_authorizes_writes(tmp_path):
+    p = profile()
+    assert p.listener == ("127.0.0.1", 47133)
+    assert admitted(request(p), origin=p.origin)
+    assert admitted(request(p, "HEAD"), origin=p.origin)
+    assert not admitted(request(p, "POST"), origin=p.origin)
+    assert not admitted(request(p, peer="127.0.0.2"), origin=p.origin)
+    assert not admitted(
+        request(p, headers=[(b"host", b"localhost:47133")]), origin=p.origin
+    )
+    assert not admitted(
+        request(
+            p,
+            headers=[
+                (b"host", b"reader.example.test"),
+                (b"origin", b"https://other.test"),
+            ],
+        ),
+        origin=p.origin,
+    )
+    with pytest.raises(ValueError):
+        ReleaseReadProfile.load(tmp_path / "missing.json")
+
+
+def test_unconfigured_roles_do_not_create_state(tmp_path):
+    rel, conf, state = [tmp_path / p for p in ("rel", "conf", "state")]
+    for p in (rel, conf, state):
+        p.mkdir()
+    checked_roots(rel, conf, state)
+    with pytest.raises(ValueError):
+        checked_roots(rel, conf, conf)
+    with pytest.raises(ValueError):
+        read_args(rel, conf, state)
+    for role in ROLES:
+        with pytest.raises(ValueError):
+            worker_args(role, rel, conf, state)
+    assert not list(state.iterdir())
+    net = dict(
+        listen_ip="127.0.0.1",
+        listen_port=47133,
+        origin="https://reader.example.test",
+        peers=["127.0.0.1/32"],
+    )
+    (conf / "network.json").write_text(json.dumps(net))
+    file, args = read_args(rel, conf, state)
+    assert file == "mdf_cpi_timeseries_web.py" and "--release-read-profile" in args
+    assert not any(a.startswith("--allow") or a.startswith("--enable") for a in args)
+
+
+def test_activation_binds_only_one_role_and_capability(tmp_path):
+    config = tmp_path / "config"
+    for sub in ("capabilities", "grants"):
+        (config / sub).mkdir(parents=True, exist_ok=True)
+    cap = config / "capabilities/cpi.json"
+    data = json.dumps(
+        {"role": "cpi", "args": ["--job-directory", "@state/cpi/jobs"]}
+    ).encode()
+    cap.write_bytes(data)
+    with pytest.raises(ValueError):
+        worker_args("cpi", tmp_path / "rel", config, tmp_path / "state")
+    (config / "grants/cpi.json").write_text(
+        json.dumps(
+            {
+                "role": "cpi",
+                "activate": True,
+                "capability_sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    )
+    file, args = worker_args("cpi", tmp_path / "rel", config, tmp_path / "state")
+    assert file == "mdf_cpi_timeseries_worker.py" and args == [
+        "--asset",
+        "cpi",
+        "--opt-in-cpi-worker",
+        "--job-directory",
+        str(tmp_path / "state/cpi/jobs"),
+    ]
+    cap.write_bytes(data + b" ")
+    with pytest.raises(ValueError):
+        worker_args("cpi", tmp_path / "rel", config, tmp_path / "state")
+
+
+def test_install_only_new_release_with_external_digest(tmp_path):
+    package = tmp_path / "demo.tgz"
+    data = b"fresh build\n"
+    files = {"example.txt": {"exec": False, "sha256": hashlib.sha256(data).hexdigest()}}
+    manifest = json.dumps(
+        {"format": 1, "release_id": "example", "files": files}
+    ).encode()
+    with tarfile.open(package, "w:gz") as tar:
+        for name, value in {"example.txt": data, "CONTENTS.json": manifest}.items():
+            m = tarfile.TarInfo(name)
+            m.size = len(value)
+            tar.addfile(m, io.BytesIO(value))
+    out = tmp_path / "new"
+    out.mkdir()
+    with pytest.raises(ValueError, match="checksum"):
+        install(package, "0" * 64, out)
+    assert not list(out.iterdir())
+    sha = hashlib.sha256(package.read_bytes()).hexdigest()
+    target = install(package, sha, out)
+    assert target == out / "example" and (target / "example.txt").read_bytes() == data
+    with pytest.raises(FileExistsError):
+        install(package, sha, out)
+    assert list(out.iterdir()) == [target]
