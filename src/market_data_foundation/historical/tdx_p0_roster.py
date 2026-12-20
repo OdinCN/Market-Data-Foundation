@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 
 from pypdf import PdfReader
 
-from market_data_foundation.canonical.model import require
+from market_data_foundation.canonical.model import ContractError, require
+
+BSE_CENSUS_URL = "https://www.bse.cn/nqxxController/nqxxCnzq.do"
 
 PATTERNS = {
     0: r"(000|001|002|003|300|301|302)[0-9]{3}",
@@ -130,10 +132,32 @@ def annual_calendar(raw, market, year, proof):
     return result
 
 
-def bse_page(raw):
-    match = re.fullmatch(rb"\s*null\((.*)\)\s*;?\s*", raw, re.S)
+def bse_page(raw, proof=None):
+    """Read retained null(...) or a single JSONP page bound to its POST."""
+    match = re.fullmatch(
+        rb"\s*(null|jQuery[0-9]{1,32}_[0-9]{1,20})\((.*)\)\s*;?\s*", raw, re.S
+    )
     require(match is not None, "tdx_bj_jsonp")
-    return json.loads(match[1])[0]
+    callback = match[1].decode("ascii")
+    proof = proof or {}
+    url = proof.get("url", "")
+    if callback == "null":
+        require(not urlsplit(url).query, "tdx_bj_callback_mismatch")
+    else:
+        require(
+            proof.get("method") == "POST"
+            and url == f"{BSE_CENSUS_URL}?callback={callback}",
+            "tdx_bj_callback_mismatch",
+        )
+    try:
+        pages = json.loads(match[2])
+    except ValueError, RecursionError:
+        raise ContractError("tdx_bj_jsonp") from None
+    require(
+        isinstance(pages, list) and len(pages) == 1 and isinstance(pages[0], dict),
+        "tdx_bj_page_shape",
+    )
+    return pages[0]
 
 
 def bse_pages(sources, through):
@@ -144,7 +168,7 @@ def bse_pages(sources, through):
     for kind, (raw, proof) in sources.items():
         if not kind.startswith("bj_current_page_"):
             continue
-        data = bse_page(raw)
+        data = bse_page(raw, proof)
         number = int(data["number"])
         require(kind == f"bj_current_page_{number}", "tdx_bj_page_identity")
         require(number not in pages, "tdx_bj_duplicate_page")
