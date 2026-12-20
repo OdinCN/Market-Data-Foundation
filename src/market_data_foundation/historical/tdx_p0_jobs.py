@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -40,9 +41,34 @@ from market_data_foundation.historical.tdx_stock_exchange_status import (
     load_exchange_status,
 )
 from market_data_foundation.integration.tdx_daily_ingest import native_bar
+from market_data_foundation.runtime.retained_artifacts import RetainedArtifacts
 from market_data_foundation.storage.tdx_daily_pg import PRIMARY_SOURCE, Batch
 
 MARKETS = {0: "SZ", 1: "SH", 2: "BJ"}
+
+
+def record_lock(stream, *, observe):
+    """Query or mark byte zero of THIS executor file; never enumerate processes."""
+    # Supported release is Linux amd64. Other ABIs do not establish absence.
+    machine = os.uname()
+    if (
+        machine.sysname != "Linux" or machine.machine != "x86_64"
+        or struct.calcsize("P") != 8 or struct.calcsize("@hhqqi4x") != 32
+    ):
+        return None
+    # Linux amd64 UAPI (fcntl.h). A bundled CPython may omit the names.
+    # An unsupported kernel/filesystem still gives UNKNOWN, never free.
+    operation = (
+        getattr(fcntl, "F_OFD_GETLK", 36)
+        if observe else getattr(fcntl, "F_OFD_SETLK", 37)
+    )
+    layout = struct.Struct("@hhqqi4x")
+    request = layout.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 1, 0)
+    try:
+        answer = fcntl.fcntl(stream, operation, request)
+    except OSError:
+        return None
+    return layout.unpack(answer)[0]
 
 
 def refresh_after_publication(store, day=None):
@@ -143,10 +169,24 @@ def validate(command):
     )
 
 
-def batch_from_pending(pending):
-    raw = Path(pending["path"]).read_bytes()
+def pending_row(pending):
+    """Read exactly the bytes named by the saved receipt."""
+    bound = RetainedArtifacts.from_env()
+    path = (
+        bound.file(pending["path"], sha256=pending["sha256"])
+        if bound is not None
+        else Path(pending["path"])
+    )
+    raw = path.read_bytes()
     require(sha256(raw).hexdigest() == pending["sha256"], "tdx_retained_digest")
-    row = json.loads(raw)
+    return json.loads(raw)
+
+
+def batch_from_pending(pending):
+    return batch_from_row(pending, pending_row(pending))
+
+
+def batch_from_row(pending, row):
     sent, wire = verify_wire(row)
     r = row["request"]
     bars = tuple(
@@ -217,12 +257,15 @@ class DailyJobs:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise TdxError("job_running") from None
+            # The existing flock remains the authoritative write protocol.
+            # An optional OFD marker gives readers a passive per-inode probe.
+            record_lock(stream, observe=False)
             try:
                 yield
             finally:
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
-    def read(self, identity):
+    def read(self, identity, *, inspect_lock=True):
         path = self.path(identity)
         if not path.exists():
             raise TdxError("job_not_found")
@@ -243,18 +286,33 @@ class DailyJobs:
                 else item
                 for key, item in zip(refs, base)
             ]
-        return self._with_recovery_state(identity, record)
+        return self._with_recovery_state(identity, record) if inspect_lock else record
 
     def _with_recovery_state(self, identity, record):
-        if record["state"] in {"RUNNING", "QUEUED"}:
-            try:
-                with self.lock(identity):
-                    record["stored_state"] = record["state"]
-                    record["state"] = "INTERRUPTED"
-                    record["recoverable"] = True
-            except TdxError:
-                pass
-        return record
+        if record["state"] not in {"RUNNING", "QUEUED"}:
+            return record
+        lock = self.path(identity).with_suffix(".lock")
+        try:
+            with lock.open("rb") as stream:
+                observation = record_lock(stream, observe=True)
+        except FileNotFoundError:
+            reason = "missing"
+        except PermissionError:
+            reason = "permission_denied"
+        except OSError:
+            reason = "unavailable"
+        else:
+            if observation == fcntl.F_WRLCK:
+                return dict(record, lock_observation="exclusive_held")
+            # F_OFD_GETLK cannot see old flock-only executors. A free or
+            # unreadable observation is not permission to declare one dead.
+            reason = (
+                "existing_unverified"
+                if observation == fcntl.F_UNLCK else "observation_unavailable"
+            )
+        return dict(
+            record, lock_observation=reason, execution_state="UNKNOWN", recoverable=None
+        )
 
     def list(self):
         return sorted(
@@ -445,7 +503,7 @@ class DailyJobs:
         identity = command["request_id"]
         with self.lock(identity):
             if self.path(identity).exists():
-                record = self.read(identity)
+                record = self.read(identity, inspect_lock=False)
                 require(record["command"] == command, "tdx_request_identity_conflict")
                 if admission is not None:
                     require(
@@ -659,38 +717,46 @@ class DailyJobs:
 
     def resume(self, identity, *, launch=True):
         with self.lock(identity):
-            record = self.read(identity)
+            record = self.read(identity, inspect_lock=False)
             if record["state"] == "COMPLETE":
                 return record
+            resets = []
+            for step in record["steps"]:
+                pending = step.get("pending")
+                retained = pending_row(pending) if pending is not None else None
+                if step.get("classification") not in {
+                    "tdx_repeated_page",
+                    "tdx_page_no_progress",
+                    "tdx_moving_page_boundary",
+                }:
+                    continue
+                if (
+                    retained is not None
+                    and step["classification"] == "tdx_page_no_progress"
+                ):
+                    rows = retained["source_projection"]["List"] or []
+                    if (
+                        len(rows) == 1
+                        and rows[0]["Time"][:10] == step["previous_oldest"]
+                    ):
+                        continue
+                # A migrated pending receipt is not permission to recollect a page.
+                require(
+                    pending is None or RetainedArtifacts.from_env() is None,
+                    "tdx_pending_recollection_not_admitted",
+                )
+                resets.append(step)
             record["resume_count"] += 1
             if record.get("finished_at"):
                 record["last_attempt_finished_at"] = record["finished_at"]
             record["finished_at"] = None
             record["resumed_at"] = now()
-            for step in record["steps"]:
-                pending = step.get("pending")
-                terminal_overlap = False
-                if pending and step.get("classification") == "tdx_page_no_progress":
-                    retained = json.loads(Path(pending["path"]).read_bytes())
-                    rows = retained["source_projection"]["List"] or []
-                    terminal_overlap = bool(
-                        len(rows) == 1
-                        and rows[0]["Time"][:10] == step["previous_oldest"]
-                    )
-                if (
-                    step.get("classification")
-                    in {
-                        "tdx_repeated_page",
-                        "tdx_page_no_progress",
-                        "tdx_moving_page_boundary",
-                    }
-                    and not terminal_overlap
-                ):
-                    step.update(
-                        offset=0, previous_oldest=None, previous_page=None, pending=None
-                    )
-                    step["recovery_restarts"] = step.get("recovery_restarts", 0) + 1
-                    self.save(record, step)
+            for step in resets:
+                step.update(
+                    offset=0, previous_oldest=None, previous_page=None, pending=None
+                )
+                step["recovery_restarts"] = step.get("recovery_restarts", 0) + 1
+                self.save(record, step)
             record["state"] = "QUEUED"
             record.pop("classification", None)
             self.save(record)
@@ -701,9 +767,12 @@ class DailyJobs:
     def run(self, identity):
         try:
             with self.lock(identity):
-                record = self.read(identity)
+                record = self.read(identity, inspect_lock=False)
                 if record["state"] == "COMPLETE":
                     return record
+                for step in record["steps"]:
+                    if step.get("pending") is not None:
+                        pending_row(step["pending"])
                 record["state"] = "RUNNING"
                 record["started_at"] = record.get("started_at") or now()
                 self.save(record)
@@ -1229,8 +1298,8 @@ class DailyJobs:
                     # Persist immutable write identity BEFORE commit.
                     self.save(record, step)
                 pending = step["pending"]
-                batch = batch_from_pending(pending)
-                raw = json.loads(Path(pending["path"]).read_bytes())
+                raw = pending_row(pending)
+                batch = batch_from_row(pending, raw)
                 data = raw["source_projection"]
                 rows = data["List"] or []
                 days = [r["Time"][:10] for r in rows]

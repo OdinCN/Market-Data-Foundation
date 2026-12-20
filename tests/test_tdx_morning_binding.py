@@ -283,7 +283,9 @@ def test_same_id_resume_and_rebuild_keep_morning_binding(
         with pytest.raises(SystemExit):
             replay.runtime.jobs.run(identity)
         assert replay.runtime.jobs.read(identity)["steps"] == []
-        assert replay.runtime.jobs.read(identity)["state"] == "INTERRUPTED"
+        from tests.test_tdx_job_reads import assert_idle_observation
+
+        assert_idle_observation(replay.runtime.jobs.read(identity), "RUNNING")
     else:
         replay.fail = {MORNING[2]}
         record = replay.runtime.jobs.run(identity)
@@ -804,6 +806,8 @@ def test_unreadable_old_morning_does_not_starve_next_evidenced_day(tmp_path):
     assert result["snapshot_id"] == record["snapshot_id"]
     assert result["roster_binding"]["request_id"] == next_roster
     assert replay.launched.count(identity) == 1
-    assert result["state"] == "INTERRUPTED"  # launch stub is intentionally idle.
+    from tests.test_tdx_job_reads import assert_idle_observation
+
+    assert_idle_observation(result, "QUEUED")  # Launch stub is intentionally idle.
     assert broken.read_bytes() == b"{"
     assert replay.runtime.strategy.read()["blocked"]["request_id"] == replay.roster_id

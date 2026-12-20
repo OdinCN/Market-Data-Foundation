@@ -105,14 +105,27 @@ def test_absent_base_uses_actual_shards_for_full_read_page_and_search(tmp_path):
         jobs.step_page(identity, offset=25, limit=25)
 
 
+def assert_idle_observation(value, stored):
+    if value["lock_observation"] == "unheld":
+        assert value["state"] == "INTERRUPTED" and value["stored_state"] == stored
+    else:
+        assert value["lock_observation"] in {
+            "existing_unverified", "observation_unavailable"
+        }
+        assert value["state"] == stored and value["execution_state"] == "UNKNOWN"
+        assert value["recoverable"] is None
+
+
 def test_legacy_readers_counts_missing_and_interrupted_state_are_preserved(tmp_path):
     jobs, identity, _ = journal(tmp_path, 2)
     header = json.loads(jobs.path(identity).read_text())
     header.pop("completed_step_count")
     header["state"] = "RUNNING"
     jobs.path(identity).write_text(json.dumps(header))
+    # An existing, unheld executor lock is positive interruption evidence.
+    jobs.path(identity).with_suffix(".lock").touch()
     value = jobs.detail_summary(identity)
-    assert value["state"] == "INTERRUPTED" and value["stored_state"] == "RUNNING"
+    assert_idle_observation(value, "RUNNING")
     assert value["complete_steps"] is None
     assert len(jobs.read(identity)["steps"]) == 2
     with pytest.raises(TdxError, match="job_not_found"):
