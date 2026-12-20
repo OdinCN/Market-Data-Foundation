@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from market_data_foundation.historical import bls_employment_live as live
+from market_data_foundation.runtime.release_resources import release_root
 
-REPOSITORY = Path(__file__).resolve().parents[3]
+REPOSITORY = release_root()
 CONTROL = Path(
     "/srv/market-data-foundation-control/transactions/"
     "MDF-MACRO-BLS-EMPLOYMENT-VERTICAL-R1"

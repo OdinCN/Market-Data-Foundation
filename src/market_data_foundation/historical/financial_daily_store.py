@@ -3,7 +3,6 @@
 import re
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -27,6 +26,7 @@ from market_data_foundation.historical.financial_daily_source import (
     validate_batch,
 )
 from market_data_foundation.historical.verified_garage_raw import VerifiedGarageRawStore
+from market_data_foundation.runtime.release_resources import release_root
 
 SCHEMA = "mdf_financial_conditions_daily_dev_r1"
 REVISION = "financial.daily.physical.r4"
@@ -34,7 +34,7 @@ THIRD_REVISION = "financial.daily.physical.r3"
 SECOND_REVISION = "financial.daily.physical.r2"
 PREVIOUS_REVISION = "financial.daily.physical.r1"
 LOCK_ID = 7312026110503
-DDL = Path(__file__).resolve().parents[3] / "db/financial_daily/001_daily.sql"
+DDL = release_root() / "db/financial_daily/001_daily.sql"
 UPGRADE = DDL.with_name("002_origin.sql")
 
 

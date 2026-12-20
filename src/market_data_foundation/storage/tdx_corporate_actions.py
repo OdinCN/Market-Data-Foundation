@@ -7,15 +7,15 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from psycopg import sql
-from psycopg.pq import TransactionStatus
-from psycopg.rows import tuple_row
-
 from market_data_foundation.canonical.model import require
 from market_data_foundation.historical.tdx_p0_roster import a_share
 from market_data_foundation.historical.tdx_p0_source import encoded, verify_wire
+from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.runtime.tdx_watchlist import V100_DRIVER_SDK_RELEASE
 from market_data_foundation.storage import tdx_kline_visibility
+from psycopg import sql
+from psycopg.pq import TransactionStatus
+from psycopg.rows import tuple_row
 
 EVIDENCE_FAMILY = "tdx-getgbbq"
 _SDK_VERSION = "v0.0.87"
@@ -29,7 +29,7 @@ MARKETS = ("sz", "sh", "bj")
 _NUMBERS = ("C1", "C2", "C3", "C4")
 _NATIVE_FIELDS = {"Code", "Time", "Category", *_NUMBERS}
 _SQL = (
-    Path(__file__).resolve().parents[3]
+    release_root()
     / "db"
     / "tdx_corporate_actions"
     / "001_retained_replay.sql"
