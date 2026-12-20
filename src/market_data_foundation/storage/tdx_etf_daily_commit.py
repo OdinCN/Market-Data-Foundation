@@ -1,11 +1,12 @@
 """Explicit commit-clock binding to an already installed ETF daily projection."""
 
 
+from psycopg import sql
+
 from market_data_foundation.canonical.model import require
 from market_data_foundation.canonical.postgres import validate_schema
 from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage.tdx_daily_publication_change import install
-from psycopg import sql
 
 SQL_PATH = (
     release_root()

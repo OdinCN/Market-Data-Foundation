@@ -1,10 +1,11 @@
 """Commit visibility shared by native K-line producers and readers."""
 
 
-from market_data_foundation.canonical.model import require
-from market_data_foundation.runtime.release_resources import release_root
 from psycopg import sql
 from psycopg.pq import TransactionStatus
+
+from market_data_foundation.canonical.model import require
+from market_data_foundation.runtime.release_resources import release_root
 
 _SQL = (
     release_root()

@@ -1555,10 +1555,15 @@ def create_timeseries_preview(
     if release_read_profile is not None:
         from market_data_foundation.web.release_profile import ReleaseReadProfile
 
-        require(isinstance(release_read_profile, ReleaseReadProfile)
-                and dev_origin == release_read_profile.origin and not tdx_etf_list_isolated,
-                "release_read_profile_binding")
-    full_workbench_read_only = release_read_profile is not None or dev_origin == FULL_WORKBENCH_READ_ORIGIN
+        require(
+            isinstance(release_read_profile, ReleaseReadProfile)
+            and dev_origin == release_read_profile.origin
+            and not tdx_etf_list_isolated,
+            "release_read_profile_binding",
+        )
+    full_workbench_read_only = (
+        release_read_profile is not None or dev_origin == FULL_WORKBENCH_READ_ORIGIN
+    )
     if tdx_etf_list_isolated or tdx_etf_list_writer is not None:
         require(
             tdx_etf_list_isolated is True and isolated_etf_list_origin(dev_origin),

@@ -5,6 +5,11 @@ import re
 from datetime import UTC, date
 from decimal import Decimal
 
+from psycopg import sql
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
 from market_data_foundation.canonical.model import digest, instant, require
 from market_data_foundation.historical.tdx_weekly_cross_section import (
     FAMILIES,
@@ -14,10 +19,6 @@ from market_data_foundation.historical.tdx_weekly_cross_section import (
 )
 from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage import tdx_kline_visibility
-from psycopg import sql
-from psycopg.pq import TransactionStatus
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
 MIGRATION = (
     release_root()

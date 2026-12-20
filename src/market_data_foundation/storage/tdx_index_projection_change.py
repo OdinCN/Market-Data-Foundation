@@ -5,13 +5,14 @@ decisions. It does not qualify historical inputs or enable a weekly default.
 """
 
 
+from psycopg import sql
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row
+
 from market_data_foundation.canonical.model import digest, instant, require
 from market_data_foundation.canonical.postgres import validate_schema
 from market_data_foundation.historical.tdx_p0_source import encoded
 from market_data_foundation.runtime.release_resources import release_root
-from psycopg import sql
-from psycopg.pq import TransactionStatus
-from psycopg.rows import dict_row
 
 MIGRATION = (
     release_root()

@@ -28,7 +28,9 @@ class TestRetainedArtifacts(unittest.TestCase):
             with patch.dict("os.environ", {
                 "MDF_ARTIFACT_ROOT": str(new),
                 "MDF_ARTIFACT_MANIFEST": str(receipt),
-                "MDF_ARTIFACT_MANIFEST_SHA256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                "MDF_ARTIFACT_MANIFEST_SHA256": hashlib.sha256(
+                    receipt.read_bytes()
+                ).hexdigest(),
             }):
                 self.assertEqual(retained_file(old / member.name, sha256=pin), member)
                 with self.assertRaises(ArtifactMismatch):

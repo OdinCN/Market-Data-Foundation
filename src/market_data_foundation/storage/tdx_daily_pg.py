@@ -10,10 +10,11 @@ from datetime import date, datetime
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
-from market_data_foundation.canonical.model import require
-from market_data_foundation.runtime.release_resources import release_root
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
+
+from market_data_foundation.canonical.model import require
+from market_data_foundation.runtime.release_resources import release_root
 
 UNITS = "go-tdx-v1.0.0-native-int-v1"
 BASIS = "native_projection"

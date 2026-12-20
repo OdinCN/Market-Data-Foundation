@@ -110,7 +110,11 @@ def retained_stage(path, *, resuming=False):
         return path if path.is_file() else None
     if path.is_absolute() and path.is_relative_to(bound.root):
         rel = path.relative_to(bound.root)
-        if path.is_file() or rel.as_posix() in bound.members or (resuming and bound.previous is not None):
+        if (
+            path.is_file()
+            or rel.as_posix() in bound.members
+            or (resuming and bound.previous is not None)
+        ):
             return bound.file(path)
         return None
     return bound.file(path)
