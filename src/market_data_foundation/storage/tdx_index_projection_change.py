@@ -4,18 +4,17 @@ This observes Store.publish, including coverage/read-through and zero-release
 decisions. It does not qualify historical inputs or enable a weekly default.
 """
 
-from pathlib import Path
-
-from psycopg import sql
-from psycopg.pq import TransactionStatus
-from psycopg.rows import dict_row
 
 from market_data_foundation.canonical.model import digest, instant, require
 from market_data_foundation.canonical.postgres import validate_schema
 from market_data_foundation.historical.tdx_p0_source import encoded
+from market_data_foundation.runtime.release_resources import release_root
+from psycopg import sql
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row
 
 MIGRATION = (
-    Path(__file__).resolve().parents[3]
+    release_root()
     / "db/tdx_kline_visibility/004_index_projection_change.sql"
 )
 

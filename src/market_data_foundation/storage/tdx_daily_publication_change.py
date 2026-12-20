@@ -4,11 +4,6 @@ This is an incremental writer hook, not a declaration that an existing reader
 projection is synchronized or that all historic writers have been fenced.
 """
 
-from pathlib import Path
-
-from psycopg import sql
-from psycopg.pq import TransactionStatus
-from psycopg.rows import dict_row
 
 from market_data_foundation.canonical.model import (
     Decision,
@@ -20,13 +15,17 @@ from market_data_foundation.canonical.model import (
 )
 from market_data_foundation.canonical.postgres import validate_schema
 from market_data_foundation.historical.tdx_p0_source import encoded
+from market_data_foundation.runtime.release_resources import release_root
+from psycopg import sql
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row
 
 DEFINITIONS = {
     "etf": Key(Kind.DEFINITION, "mdf.market.tdx.etf.daily.native", "r1"),
     "index": Key(Kind.DEFINITION, "mdf.market.tdx.index.daily.native", "r1"),
 }
 _SQL = (
-    Path(__file__).resolve().parents[3]
+    release_root()
     / "db/tdx_kline_visibility/002_daily_publication_change.sql"
 )
 

@@ -51,6 +51,7 @@ from market_data_foundation.historical.bls_employment import (
 from market_data_foundation.historical.employment_candidate import (
     EmploymentRetainedCandidate,
 )
+from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.source_request_policy import (
     SOURCE_REQUEST_POLICY,
     SourceRequestFailed,
@@ -75,7 +76,7 @@ SOURCE_REQUEST_SECONDS = (
     + 1.0
 )
 ATTEMPT_SECONDS = SOURCE_REQUEST_SECONDS + 10.0
-REPOSITORY = Path(__file__).resolve().parents[3]
+REPOSITORY = release_root()
 SECRET_PATH = Path("/srv/market-data-foundation/config/local/secret.toml")
 ARTIFACT_ROOT = REPOSITORY / "artifacts/t03-source-qualification-r1"
 _HEADERS = {

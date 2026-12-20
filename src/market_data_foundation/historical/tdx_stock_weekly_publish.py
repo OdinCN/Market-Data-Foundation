@@ -104,7 +104,15 @@ _FIELDS = ("Open", "High", "Low", "Close", "Volume", "Amount")
 
 
 def _receipt(path):
-    checkpoint = json.loads(path.with_name("complete.json").read_bytes())
+    from market_data_foundation.runtime.retained_artifacts import RetainedArtifacts
+
+    bound = RetainedArtifacts.from_env()
+    checkpoint_path = path.with_name("complete.json")
+    if bound is not None:
+        checkpoint_path = bound.file(checkpoint_path)
+    checkpoint = json.loads(checkpoint_path.read_bytes())
+    if bound is not None:
+        path = bound.file(path, sha256=checkpoint["raw_sha256"])
     original = path.read_bytes()
     require(
         path.name == "capture.jsonl" and digest(original) == checkpoint["raw_sha256"],

@@ -4,12 +4,6 @@ import json
 import re
 from datetime import UTC, date
 from decimal import Decimal
-from pathlib import Path
-
-from psycopg import sql
-from psycopg.pq import TransactionStatus
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
 from market_data_foundation.canonical.model import digest, instant, require
 from market_data_foundation.historical.tdx_weekly_cross_section import (
@@ -18,10 +12,15 @@ from market_data_foundation.historical.tdx_weekly_cross_section import (
     closed_sessions,
     week_range,
 )
+from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage import tdx_kline_visibility
+from psycopg import sql
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 MIGRATION = (
-    Path(__file__).resolve().parents[3]
+    release_root()
     / "db"
     / "tdx_weekly_cross_section"
     / "001_projection.sql"

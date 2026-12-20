@@ -1518,6 +1518,7 @@ def create_timeseries_preview(
     worker_control=None,
     financial_options=None,
     tdx_runtime=None,
+    release_read_profile=None,
     tdx_stock_local_read=False,
     index_roster_read_session=None,
     index_kline_read_session=None,
@@ -1551,7 +1552,13 @@ def create_timeseries_preview(
         isolated_etf_list_origin,
     )
 
-    full_workbench_read_only = dev_origin == FULL_WORKBENCH_READ_ORIGIN
+    if release_read_profile is not None:
+        from market_data_foundation.web.release_profile import ReleaseReadProfile
+
+        require(isinstance(release_read_profile, ReleaseReadProfile)
+                and dev_origin == release_read_profile.origin and not tdx_etf_list_isolated,
+                "release_read_profile_binding")
+    full_workbench_read_only = release_read_profile is not None or dev_origin == FULL_WORKBENCH_READ_ORIGIN
     if tdx_etf_list_isolated or tdx_etf_list_writer is not None:
         require(
             tdx_etf_list_isolated is True and isolated_etf_list_origin(dev_origin),
@@ -1673,6 +1680,7 @@ def create_timeseries_preview(
     # new data never traverses the old canonical schema or publication model.
     app = create_app(package_host=runtime.packages)
     app.state.mdf_dev_read_origin = dev_origin
+    app.state.mdf_release_read_profile = release_read_profile
     app.state.mdf_etf_list_isolated = tdx_etf_list_isolated
     app.state.tdx_etf_list_writer = tdx_etf_list_writer
     app.state.mdf_unified_dev_macro_operations = allow_unified_dev_macro_operations

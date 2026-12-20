@@ -10,8 +10,6 @@ from datetime import UTC
 from pathlib import Path
 
 import psycopg
-from psycopg.pq import TransactionStatus
-
 from market_data_foundation.canonical.market_material import (
     MaterialReceipt,
     byte_digest,
@@ -43,6 +41,8 @@ from market_data_foundation.domain_contracts.market_universe import (
     canonical_bytes,
     content_id,
 )
+from market_data_foundation.runtime.release_resources import release_root
+from psycopg.pq import TransactionStatus
 
 from .market_dataset_codec import dumps, loads
 from .market_dataset_garage import RUN
@@ -52,7 +52,7 @@ SCHEMA = "mdf_market_dataset_dev_r1"
 SCHEMA_REVISION = "market.dataset.physical.r1"
 BINDING = "mdf.market.dataset.dev.r1"
 DDL_PATH = (
-    Path(__file__).resolve().parents[3] / "db/market_dataset/001_market_dataset.sql"
+    release_root() / "db/market_dataset/001_market_dataset.sql"
 )
 LOCK_ID = 7163301503
 
