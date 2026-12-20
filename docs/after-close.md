@@ -16,7 +16,7 @@ cutoff = datetime.fromisoformat("2026-12-14T18:00:00+08:00")
 with psycopg.connect(os.environ["MDF_READ_DSN"]) as conn:
     first = full(conn, days=[date(2026, 12, 10)], as_of=cutoff)
     delta = increment(conn, first, day=date(2026, 12, 11), as_of=cutoff)
-    latest = apply(first, delta)       # first 不变；保留它即可复核旧版
+    latest = apply(first, delta)  # first 不变；保留它即可复核旧版
     check = full(conn, days=[date(2026, 12, 10), date(2026, 12, 11)], as_of=cutoff)
 assert latest["id"] == check["id"]
 links = latest["meta"]["anchors"]["2026-12-11"]
