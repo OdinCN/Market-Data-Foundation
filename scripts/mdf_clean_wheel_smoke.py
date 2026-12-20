@@ -85,7 +85,10 @@ assert Path(httpx.__file__).resolve().is_relative_to(prefix)
 assert set(ROLES) == set(('claims consumption cpi employment gdp m3 pce ppi '
                           'retail jolts financial calendar evening').split())
 assert distribution('market-data-foundation').read_text('direct_url.json') is not None
-assert not list(Path(host.__file__).parents[2].glob('*.pth'))
+# uv seeds a brand-new venv with exactly this site policy (not a source path).
+for hook in Path(host.__file__).parents[2].glob('*.pth'):
+    assert hook.name == '_virtualenv.pth'
+    assert hook.read_text().strip() == 'import _virtualenv'
 print('clean wheel OK:', sys.version.split()[0], httpx.__version__, len(ROLES))
 """,
         )
