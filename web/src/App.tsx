@@ -910,7 +910,7 @@ export default function App({
                               title: family.title,
                               content: (
                                 <FamilyAssetReader
-                                  key={keyOf(family.asset)}
+                                  key={`${keyOf(family.asset)}:${page.fields.get("period") ?? ""}:${page.fields.get("weekly_source") ?? ""}`}
                                   family={family}
                                   transport={transport}
                                   route={page}

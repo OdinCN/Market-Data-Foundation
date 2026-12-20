@@ -238,10 +238,14 @@ function validDate(date: string) {
   );
 }
 
-function Query({ transport, generation }: FamilyProps) {
-  const [period, setPeriod] = useState<Period>("1d");
+function Query({ transport, generation, route }: FamilyProps) {
+  const [period, setPeriod] = useState<Period>(
+    route.fields.get("period") === "1w" ? "1w" : "1d",
+  );
   const [mode, setMode] = useState<Mode>("range");
-  const [weeklySource, setWeeklySource] = useState<WeeklySource>("auto");
+  const [weeklySource, setWeeklySource] = useState<WeeklySource>(
+    route.fields.get("weekly_source") === "native" ? "native" : "auto",
+  );
   const [search, setSearch] = useState("");
   const [searched, setSearched] = useState("");
   const [selected, setSelected] = useState("");

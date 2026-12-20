@@ -844,7 +844,9 @@ export function TdxStockPeriodicControl({
   );
 }
 function TdxStockPriceQuery(props: FamilyProps) {
-  const [period, setPeriod] = useState("1d");
+  const [period, setPeriod] = useState(
+    props.route.fields.get("period") === "1w" ? "1w" : "1d",
+  );
   return (
     <>
       <label>

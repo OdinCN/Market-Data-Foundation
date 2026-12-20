@@ -171,7 +171,9 @@ function sourceStatus(receipt: Readthrough) {
 
 function Query({ transport, generation, route, navigate }: FamilyProps) {
   const routeCutoff = route.fields.get("as_of") ?? "";
-  const [period, setPeriod] = useState<Period>("1d");
+  const [period, setPeriod] = useState<Period>(
+    route.fields.get("period") === "1w" ? "1w" : "1d",
+  );
   const [mode, setMode] = useState("range");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
@@ -236,6 +238,13 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
     limit: "50",
     offset: "0",
   });
+  if (
+    period === "1w" &&
+    mode !== "cross" &&
+    !sourceEnabled &&
+    route.fields.get("weekly_source") === "native"
+  )
+    params.set("weekly_source", "native");
   if (asOf) params.set("as_of", asOf);
   if (routeVersion) params.set("version", routeVersion);
   if (member && picker) {
