@@ -75,6 +75,44 @@ BJ 原报告无上述三个字段；Go Code 投影中的默认零值标 `SDK_DEF
 `index_producer_scope_conflict`，阻断该响应的 D1 转换。
 `RangeIndexes` 的上游 GetETFs 实现错误不被继承；该 operation 不在 allowlist。
 
+## 留存配置包的北证目录入口
+
+`replay_beijing_archive(material, expected=...)` 使用上述离线目录包和
+`OfflineMaterial`。使用 `PARSE_BJ_REPORT`、`(Exchange.BJ,)`、`Route.BJ_REPORT`；
+此入口的 payload 是留存的整个 `zhb.zip`，直接 `decode` 的 payload
+仍是原始 GBK 成员。调用方须从已核的采集记录独立绑定
+`request.snapshot_id`（原采集号）和 `expected_sha256`（包摘要）。
+不要使用可能跨次复用的业务发布号，也不要把待核文件自行算出的摘要用作信任锚。
+
+```python
+from market_data_foundation.candidates.tdx_security_directory import (
+    replay_beijing_archive,
+)
+
+first = replay_beijing_archive(material)
+manifest = first.manifest
+checked = replay_beijing_archive(material, expected=manifest)
+directory = checked.response
+mapping = checked.config.read("tdxzs3.cfg", source_version=manifest.source_version)
+```
+
+清单保留采集号、包名、包长、包 SHA-256 及全部成员的名称、解压字节数和
+SHA-256，按精确文件名排序。`archive_material_id` 绑定整包原材料；
+`response` 是既有 `DirectoryResponse`，材料只含同版 `tdxbjmore.cfg`，
+保留 fixture、来源、绑定和原时钟。目录缺件、空目录、坏行或重复代码不交付。
+板块等使用方也可直接调用
+`historical.tdx_config_archive.replay_config(raw, source_version=...,
+archive_sha256=..., expected=...)`，按名称与原号读成员。只提供成员原字节，
+不推断板块映射、成分、交易资格或市场全量。
+
+首验完整性以外置摘要、包结构、所有成员校验和消费方必需件为限；
+不声称来源发齐了未知文件。复验传入原 `ConfigManifest`，
+同号换包、同包换号或成员差异均拒绝。无全局缓存、自动更新和旧版回退；
+读取旧版须明确提供原号、原包和原摘要。只接受平面、非空、无加密、
+无数据描述符的常规 STORE/DEFLATE 包，包及单件分别至多 2 MiB，
+最多 256 件、总解压至多 16 MiB。错误以 `ContractError` 分类返回，
+不提取文件、不读目录、不回源，不触发数据库、采集或发布。
+
 ## 分页与容量
 
 `assemble_pages(before_count, tuple(pages), after_count)` 要求同一显式快照标识、Source、

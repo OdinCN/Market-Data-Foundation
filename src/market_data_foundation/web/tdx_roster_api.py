@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 from fastapi import APIRouter, Request
 
 from market_data_foundation.canonical.model import instant, require
-from market_data_foundation.historical import tdx_roster
+from market_data_foundation.historical import tdx_roster, tdx_security_identities
 from market_data_foundation.historical.tdx_p0_source import TdxError
 from market_data_foundation.web.gdp_api import body
 from market_data_foundation.web.tdx_daily_api import (
@@ -18,7 +18,13 @@ from market_data_foundation.web.tdx_daily_api import (
 )
 
 
-def roster_router(runtime, *, readonly_profile=False):
+def roster_router(
+    runtime,
+    *,
+    readonly_profile=False,
+    fund_roster_read_session=None,
+    index_roster_read_session=None,
+):
     router = APIRouter(prefix=tdx_roster.PREFIX, tags=["tdx-stock-roster"])
 
     def ready(write=False):
@@ -42,6 +48,7 @@ def roster_router(runtime, *, readonly_profile=False):
                 name: tdx_roster.PREFIX + path
                 for name, path in dict(
                     query="/query",
+                    identities="/identities",
                     status="/status",
                     jobs="/jobs",
                     resume="/jobs/resume",
@@ -49,6 +56,14 @@ def roster_router(runtime, *, readonly_profile=False):
                 ).items()
             },
             notes=[
+                "identities 只读名册及留存目录，必填 day 和带时区的 as_of。"
+                "最晚截止到 day 的北京时间日终，不读取行情或补取数据。",
+                "market=0深/1沪/2北，instrument=六位代码，asset=stock/etf/index。"
+                "difference 可选 sdk_only、catalog_only、conflicts、uncompared。",
+                "offset 从 0 开始，limit 为 1–1000。续页保持条件并传首屏 snapshot_id，"
+                "版本变化时从首屏重查。coverage 分市场说明已核范围。",
+                "SDK 号段仅作分类提示。股票以在市证据为准，基金只比较严格 ETF，"
+                "指数只比较标准市场非板块目录。未核归属单列，不能据差集推断退市或可交易。",
                 "search支持简称、连续拼音片段和首字母；准确输入六位代码可查看名称记录。matched_changes来自深交所简称变更或通达信沪北股票更名，matched_observed_names为曾观察到的名称。",
                 "GET只读已发布名册，零来源请求；刷新必须显式POST并进入共享执行记录。",
                 "自动和手动刷新共用GetCount/GetCode/GetBJDirectory逐页核实；roster_membership_state=IN_DIRECTORY仅依据该证券真实返回记录，roster_verified_at为原目录页received_at，同名未变也重新保存。NOT_IN_DIRECTORY表示本次完整枚举未包含，不能据此推断退市；已知退市事实优先保留。",
@@ -136,6 +151,43 @@ def roster_router(runtime, *, readonly_profile=False):
                 jobs=getattr(runtime, "jobs", None),
                 market=int(q["market"]) if "market" in q else None,
                 search=q.get("search", ""),
+                offset=int(q.get("offset", "0")),
+                limit=int(q.get("limit", "100")),
+            )
+        except Exception as error:
+            return fail(error)
+
+    @router.get("/identities")
+    def identities(request: Request):
+        try:
+            ready()
+            q = request.query_params
+            allowed = {
+                "day",
+                "as_of",
+                "market",
+                "instrument",
+                "asset",
+                "difference",
+                "snapshot_id",
+                "offset",
+                "limit",
+            }
+            require(
+                set(q) <= allowed and len(q.multi_items()) == len(q),
+                "tdx_roster_parameters",
+            )
+            return tdx_security_identities.identities(
+                runtime,
+                date.fromisoformat(q["day"]),
+                datetime.fromisoformat(q["as_of"]),
+                fund_session=fund_roster_read_session,
+                index_session=index_roster_read_session,
+                market=int(q["market"]) if "market" in q else None,
+                instrument=q.get("instrument"),
+                asset=q.get("asset"),
+                difference=q.get("difference"),
+                snapshot_id=q.get("snapshot_id"),
                 offset=int(q.get("offset", "0")),
                 limit=int(q.get("limit", "100")),
             )
