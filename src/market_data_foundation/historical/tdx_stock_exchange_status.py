@@ -4,6 +4,8 @@ import json
 import os
 import re
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, date, datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -15,6 +17,7 @@ from zoneinfo import ZoneInfo
 from market_data_foundation.canonical.model import ContractError, instant, require
 
 FORMAT = "mdf.stock.exchange.v1"
+HISTORY = "mdf.stock.exchange.history.v1"
 INVALID = "tdx_stock_status_invalid"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -41,10 +44,15 @@ def _object(pairs):
     return result
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
+def _document(raw):
+    return json.loads(raw, object_pairs_hook=_object)
+
+
+@lru_cache(maxsize=2)  # Retain both sides of a verified correction.
 def _index(raw):
     """Cache only validated facts, never the result for a particular cutoff."""
-    document = json.loads(raw, object_pairs_hook=_object)
+    document = _document(raw)
     require(document["format"] == FORMAT, INVALID)
     published = _clock(document["available_at"])
     suspensions, delisted = defaultdict(list), defaultdict(set)
@@ -87,10 +95,31 @@ def _index(raw):
 
 class ExchangeStatus:
     def __init__(self, raw, cutoff):
-        self.published_at, self._suspensions, self._delisted = _index(raw)
-        self.sha256 = sha256(raw).hexdigest()
+        if _document(raw)["format"] == HISTORY:
+            from .tdx_stock_status_updates import publication_at
+
+            view, self.published_at, self.sha256 = publication_at(raw, cutoff)
+            _, self._suspensions, self._delisted = _index(view)
+        else:
+            self.published_at, self._suspensions, self._delisted = _index(raw)
+            self.sha256 = sha256(raw).hexdigest()
+        self._raw = raw
         self._cutoff = cutoff
         self._today = cutoff.astimezone(SHANGHAI).date()
+
+    def revised_week(self, since, sessions):
+        """Compare the two verified prefixes, not the raw reported event dates."""
+        if _document(self._raw)["format"] != HISTORY or self.published_at <= since:
+            return None
+        old = ExchangeStatus(self._raw, since)
+        keys = {
+            key
+            for previous, current in zip(
+                old.visibility_key(sessions), self.visibility_key(sessions), strict=True
+            )
+            for key, _ in set(previous) ^ set(current)
+        }
+        return (old, keys) if keys else None
 
     def visibility_key(self, sessions=None):
         """Stable on a clock tick, different across a material visibility edge."""
@@ -209,7 +238,37 @@ class ExchangeStatus:
         return dict(evidence or {}, delist_date=day)
 
 
+_LOCAL = ContextVar("stock_status_publication", default=None)
+
+
+@contextmanager
+def bind_stock_status(raw, *, expected_sha256):
+    """Bind verified bytes to this caller only, including nested projection reads."""
+    require(
+        type(raw) is bytes
+        and isinstance(expected_sha256, str)
+        and sha256(raw).hexdigest() == expected_sha256.lower(),
+        "tdx_stock_status_digest",
+    )
+    token = _LOCAL.set((raw, expected_sha256.lower()))
+    try:
+        yield
+    finally:
+        _LOCAL.reset(token)
+
+
+def bound_status_digest():
+    binding = _LOCAL.get()
+    if binding is not None:
+        return binding[1]
+    return os.getenv("MDF_TDX_STOCK_STATUS_SHA256", "").lower()
+
+
 def load_exchange_status(cutoff):
+    binding = _LOCAL.get()
+    if binding is not None:
+        instant(cutoff)
+        return _load(binding[0], cutoff)
     path = os.environ.get("MDF_TDX_STOCK_STATUS_FILE", "")
     expected = os.environ.get("MDF_TDX_STOCK_STATUS_SHA256", "")
     if not path and not expected:
@@ -222,6 +281,10 @@ def load_exchange_status(cutoff):
     except OSError, ValueError:
         raise ContractError("tdx_stock_status_unreadable") from None
     require(sha256(raw).hexdigest() == expected.lower(), "tdx_stock_status_digest")
+    return _load(raw, cutoff)
+
+
+def _load(raw, cutoff):
     try:
         return ExchangeStatus(raw, cutoff)
     except ContractError:

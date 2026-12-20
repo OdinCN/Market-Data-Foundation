@@ -311,6 +311,8 @@ class Connection:
         if "clock_timestamp()" in query:
             return SimpleNamespace(fetchone=lambda: (PUBLISHED + timedelta(days=1),))
         if "to_regclass" in query:
+            if params == (SCHEMA + ".index_projection_binding",):
+                return SimpleNamespace(fetchone=lambda: (None,))
             assert params == (SCHEMA + ".index_kline_state",)
             return SimpleNamespace(fetchone=lambda: ("installed",))
         if query.startswith("SET TRANSACTION"):

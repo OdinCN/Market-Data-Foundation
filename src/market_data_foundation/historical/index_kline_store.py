@@ -25,13 +25,17 @@ COVERAGE_PIN = """AND (
 )"""
 
 
-def _visibility_sql(coverage_pin):
-    return (
-        """
+_ADMITTED = """
     WITH admitted AS (
         SELECT * FROM unnest(%(official_ids)s::text[], %(security_ids)s::text[])
         AS a(official_id,security_id)
-    ), selected AS (
+    ),"""
+
+
+def _visibility_sql(coverage_pin):
+    return (
+        _ADMITTED
+        + """ selected AS (
         SELECT DISTINCT ON ({identity},b.slot)
             b.*,r.observed_at,r.available_at,r.source_available_at,
             r.identity_snapshot,r.identity_verified_at,r.source_version,r.source_run,
@@ -66,11 +70,104 @@ ROSTER_PINNED_VISIBLE = _visibility_sql(
 )
 
 
+# Keep one relation boundary for the query, its counts and previews, route
+# inventory, and lineage pins. These are fixed SQL templates, never user input.
+_RELEASE = "__SCHEMA__.index_kline_release"
+_INGEST = "__SCHEMA__.index_kline_ingest"
+_CLOCKS = """
+    SELECT event_id,source_version,publication_id,decision,declared_at,
+        coalesce(committed_at, CASE WHEN current_setting('track_commit_timestamp')='on'
+            THEN pg_xact_commit_timestamp(xmin) END) AS actual
+    FROM __SCHEMA__.index_projection_change
+"""
+_TRACKED_RELEASE = f"""(
+    SELECT k.* FROM {_RELEASE} k
+    LEFT JOIN LATERAL (
+        {_CLOCKS} WHERE event_id='release:'||k.release_id LIMIT 1
+    ) c ON k.period='1d'
+    WHERE c.event_id IS NULL OR (
+        c.source_version=k.source_version AND c.decision='publish'
+        AND c.declared_at=k.available_at AND c.actual<=%(cutoff)s
+    )
+)"""
+
+
+# Bound daily pages can span many bars per release and releases per version.
+# Qualify just the requested releases, then apply the same latest-decision
+# rule once per version, *before* joining bars. The limits on clock lookups
+# keep each unique event_id probe parameterized, including unsealed events.
+_DAILY_RELEASES = f"""
+    eligible AS MATERIALIZED (
+        SELECT r.* FROM {_TRACKED_RELEASE} r
+        WHERE r.period=%(period)s AND r.available_at<=%(cutoff)s
+        AND (%(source_version)s::text IS NULL OR r.source_version=%(source_version)s)
+        AND (%(source_run)s::text IS NULL OR r.source_run=%(source_run)s)
+        AND (r.official_id,r.security_id) IN (SELECT * FROM admitted)
+    ), versions AS MATERIALIZED (
+        SELECT DISTINCT source_version FROM eligible
+    ), active_versions AS MATERIALIZED (
+        SELECT r.source_version FROM versions r WHERE TRUE {ACTIVE}
+    ), active_release AS (
+        SELECT e.* FROM eligible e JOIN active_versions USING(source_version)
+    ),"""
+
+
+def _tracked_sql(source):
+    # A missing event is historical, not an event with an unknown clock.
+    # A known future decision is not yet effective. An *unknown* decision
+    # must stay in the ordering as a veto: removing it might revive a
+    # withdrawn version via ACTIVE's no-decision default.
+    if source.startswith(_ADMITTED):
+        # Also covers lineage pins, inventory and the empty-slot query.
+        page = source.removeprefix(_ADMITTED).replace(ACTIVE, "")
+        source = _ADMITTED + _DAILY_RELEASES + page.replace(_RELEASE, "active_release")
+        daily = "TRUE"
+    else:
+        daily = "r.period='1d'" if _RELEASE in source else "TRUE"
+        source = source.replace(_RELEASE, _TRACKED_RELEASE)
+    decisions = f"""(
+        SELECT d.publication_id,d.source_version,d.decision_at,d.visible_at,
+            d.imported_at,
+            CASE WHEN c.event_id IS NULL OR (
+                c.actual IS NOT NULL AND c.source_version=d.source_version
+                AND c.publication_id=d.publication_id AND c.decision=d.decision
+                AND c.declared_at=d.visible_at
+            ) THEN d.decision ELSE 'unknown' END AS decision
+        FROM {_INGEST} d
+        LEFT JOIN LATERAL (
+            {_CLOCKS} WHERE event_id='publication:'||d.publication_id LIMIT 1
+        ) c ON {daily}
+        WHERE c.actual IS NULL OR c.actual<=%(cutoff)s
+    )"""
+    return source.replace(_INGEST, decisions)
+
+
 class Store:
     def __init__(self, schema):
         self.schema = validate_schema(schema)
 
+    def _tracking_bound(self, conn):
+        # Probe in the reader's snapshot, not on the shared Store: binding
+        # may be installed between requests. Do not reference 004 on old DBs.
+        binding = self.schema + ".index_projection_binding"
+        if conn.execute("SELECT to_regclass(%s)", (binding,)).fetchone()[0] is None:
+            return False
+        return bool(
+            self.execute(
+                conn,
+                "SELECT 1 FROM __SCHEMA__.index_projection_binding WHERE singleton",
+            )
+        )
+
     def execute(self, conn, source, params=None):
+        if (
+            (_RELEASE in source or _INGEST in source)
+            and params
+            and "cutoff" in params
+            and params.get("period") != "1w"
+            and self._tracking_bound(conn)
+        ):
+            source = _tracked_sql(source)
         statement = sql.SQL(
             source.replace("__SCHEMA__", sql.Identifier(self.schema).as_string())
         )
