@@ -47,10 +47,32 @@ class DailyStrategy:
             # A successful tick can clear the diagnostic during an HTTP read.
             return None
 
-    def _slot_summary(self, day, action):
+    def _writer_state(self, identity, record):
+        # Passive GETs cannot distinguish a stopped executor from a legacy
+        # flock-only writer. Only a scheduling decision may probe that lock.
+        if record["state"] not in {"RUNNING", "QUEUED"}:
+            return record
+        try:
+            with self.jobs.lock(identity):
+                # A worker may have finished since the first header read.
+                current = self.jobs.detail_summary(identity)
+                if current["state"] in {"RUNNING", "QUEUED"}:
+                    return dict(current, state="INTERRUPTED")
+                return current
+        except TdxError as error:
+            if error.classification != "job_running":
+                raise
+        except OSError:
+            # Failure to establish ownership must not authorize a retry or skip.
+            pass
+        return record
+
+    def _slot_summary(self, day, action, *, arbitrate=False):
         identity = strategy_slot_id(day, action)
         try:
             record = self.jobs.summary(identity)
+            if arbitrate:
+                record = self._writer_state(identity, record)
             if record["state"] not in {
                 "QUEUED",
                 "RUNNING",
@@ -159,7 +181,7 @@ class DailyStrategy:
                 day = previous
                 previous_update = strategy_slot_id(previous, "update")
                 if self.jobs.path(previous_update).exists():
-                    record = self._slot_summary(previous, "update")
+                    record = self._slot_summary(previous, "update", arbitrate=True)
                     if record is None or record["state"] in {
                         "COMPLETE",
                         "PARTIAL",
@@ -176,7 +198,11 @@ class DailyStrategy:
                         origin="periodic",
                     )
                     return
-                record = self._slot_summary(day, action)
+                record = self._slot_summary(
+                    day,
+                    action,
+                    arbitrate=day < latest or (action == "universe" and day == today),
+                )
                 if record is None:
                     if day < latest:
                         atomic(cursor, dict(day=min(d for d in eligible if d > day)))
