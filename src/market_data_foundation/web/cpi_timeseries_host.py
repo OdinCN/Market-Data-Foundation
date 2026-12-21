@@ -1538,6 +1538,8 @@ def create_timeseries_preview(
     stock_weekly_projection_active_from=None,
     calendar_read_host=None,
     calendar_write_binding=None,
+    archive_index_session=None,
+    archive_stock_jobs=None,
     tdx_execution_read_session=None,
     tdx_workbench_read_session=None,
     tdx_execution_schema=None,
@@ -1786,6 +1788,7 @@ def create_timeseries_preview(
     app.include_router(
         tdx_router(
             tdx_runtime,
+            archive_stock_jobs=archive_stock_jobs,
             stock_weekly_read_session=stock_weekly_read_session,
             stock_weekly_materialized=stock_weekly_materialized,
             stock_weekly_projection_active_from=stock_weekly_projection_active_from,
@@ -1816,6 +1819,7 @@ def create_timeseries_preview(
         execution_schema=tdx_execution_schema,
         workbench_schema=tdx_workbench_schema,
         execution_session=tdx_execution_read_session,
+        archive_index_session=archive_index_session,
         index_roster_read_session=index_roster_read_session,
         workbench_session=tdx_workbench_read_session,
         calendar_host=calendar_read_host,

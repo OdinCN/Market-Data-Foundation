@@ -237,6 +237,7 @@ def tdx_job_listing(jobs, *, roster=False):
 def tdx_router(
     runtime=None,
     *,
+    archive_stock_jobs=None,
     stock_weekly_read_session=None,
     stock_weekly_materialized=None,
     stock_weekly_projection_active_from: datetime | None = None,
@@ -440,6 +441,8 @@ def tdx_router(
     @router.get("/jobs/{identity}")
     def detail(identity: str, request: Request):
         try:
+            if archive_stock_jobs is not None:
+                return read_tdx_job(archive_stock_jobs, identity, request)
             ready()
             return read_tdx_job(tdx_job_reader(runtime), identity, request)
         except Exception as error:

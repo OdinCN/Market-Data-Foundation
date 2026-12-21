@@ -654,6 +654,20 @@ def main():
             separator and factory.isidentifier(), "tdx_etf_list_write_factory_invalid"
         )
         etf_writer = getattr(import_module(module), factory)()
+    archive = None
+    if release_profile is not None:
+        profile_path = args.release_read_profile.parent / "archive-read.json"
+        if profile_path.exists() or profile_path.is_symlink():
+            if identity is not None:
+                parser.error("release archive conflicts with another database identity")
+            from market_data_foundation.release.archive_bindings import ArchiveBindings
+
+            try:
+                archive = ArchiveBindings(
+                    profile_path, args.package_store_directory.parent
+                )
+            except Exception:
+                parser.exit(2, "release archive binding refused\n")
     app = create_timeseries_preview(
         settings,
         calendar_read_host=calendar_read_host,
@@ -661,6 +675,9 @@ def main():
         tdx_stock_local_read=args.tdx_stock_local_read,
         tdx_execution_schema=args.tdx_execution_schema,
         tdx_workbench_schema=args.tdx_workbench_schema,
+        archive_index_session=archive.execution if archive else None,
+        archive_stock_jobs=archive.jobs if archive else None,
+        tdx_workbench_read_session=archive.workbench if archive else None,
         tdx_etf_list_isolated=etf_origin is not None,
         tdx_etf_list_writer=etf_writer,
         index_roster_read_session=index_roster_read_session,
