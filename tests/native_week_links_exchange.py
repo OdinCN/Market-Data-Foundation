@@ -32,15 +32,21 @@ class LocalStockStore:
             "trading_day": FRI,
         }
         self.rows = [
-            base | dict(first_available_at=t, snapshot_available_at=t,
-                        open_native=price, version_identity=tag)
+            base
+            | dict(
+                first_available_at=t,
+                snapshot_available_at=t,
+                open_native=price,
+                version_identity=tag,
+            )
             for t, price, tag in ((FIRST, 12345, "test-v1"), (STEP, 24567, "test-v2"))
         ]
 
     def selected(self, cutoff, version, market=None, instrument=None):
         return next(
             (
-                item for item in reversed(self.rows)
+                item
+                for item in reversed(self.rows)
                 if item["first_available_at"] <= cutoff
                 and version in (None, item["version_identity"])
                 and market in (None, item["market"])
@@ -67,7 +73,8 @@ class LocalStockStore:
         visible = item and (not search or search in "sz300999")
         return dict(
             rows=[dict(market=0, instrument="300999", start=MON, end=FRI)]
-            if visible and not offset else [],
+            if visible and not offset
+            else [],
             version=item["version_identity"] if visible else None,
             total=int(bool(visible)),
         )

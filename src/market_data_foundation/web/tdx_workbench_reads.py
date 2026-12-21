@@ -128,8 +128,9 @@ def _history_failure(error, asset):
     )
 
 
-def execution_router(*, read_session=None, index_roster_read_session=None,
-                     archive_index_session=None):
+def execution_router(
+    *, read_session=None, index_roster_read_session=None, archive_index_session=None
+):
     router = APIRouter(tags=["tdx-historical-executions"])
 
     def register(asset, path):

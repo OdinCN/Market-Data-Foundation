@@ -29,12 +29,7 @@ _V100_VERSION, _V100_COMMIT = (
 MARKETS = ("sz", "sh", "bj")
 _NUMBERS = ("C1", "C2", "C3", "C4")
 _NATIVE_FIELDS = {"Code", "Time", "Category", *_NUMBERS}
-_SQL = (
-    release_root()
-    / "db"
-    / "tdx_corporate_actions"
-    / "001_retained_replay.sql"
-)
+_SQL = release_root() / "db" / "tdx_corporate_actions" / "001_retained_replay.sql"
 
 
 @dataclass(frozen=True)

@@ -52,9 +52,7 @@ from .postgres_runtime_config import DEFAULT_RUNTIME_PATH, load_pg_config
 SCHEMA = "mdf_market_dataset_dev_r1"
 SCHEMA_REVISION = "market.dataset.physical.r1"
 BINDING = "mdf.market.dataset.dev.r1"
-DDL_PATH = (
-    release_root() / "db/market_dataset/001_market_dataset.sql"
-)
+DDL_PATH = release_root() / "db/market_dataset/001_market_dataset.sql"
 LOCK_ID = 7163301503
 
 

@@ -1,4 +1,5 @@
 """Resolve retained evidence by explicit origin, destination and content identity."""
+
 from __future__ import annotations
 
 import hashlib
@@ -39,7 +40,8 @@ class RetainedArtifacts:
         self.members = dict(members or {})
         for key, value in self.members.items():
             if _relative(key).as_posix() != key or not (
-                isinstance(value, str) and len(value) == 64
+                isinstance(value, str)
+                and len(value) == 64
                 and all(c in "0123456789abcdef" for c in value)
             ):
                 raise ArtifactMismatch("invalid_artifact_manifest_member")

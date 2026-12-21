@@ -38,8 +38,10 @@ def test_get_existing_number_observes_without_creating_or_changing(
     app = FastAPI()
     app.include_router(tdx_router(runtime))
     url = "/api/r5/tdx/daily/jobs/" + identity
+
     def names():
         return sorted(p.relative_to(host.directory) for p in host.directory.rglob("*"))
+
     with TestClient(app) as client:
         before = names(), record_path.read_bytes(), record_path.stat().st_mtime_ns
         for suffix in ("", "?view=summary"):
@@ -49,12 +51,15 @@ def test_get_existing_number_observes_without_creating_or_changing(
             assert result["lock_observation"] == "missing"
             assert result["recoverable"] is None
         assert before == (
-            names(), record_path.read_bytes(), record_path.stat().st_mtime_ns
+            names(),
+            record_path.read_bytes(),
+            record_path.stat().st_mtime_ns,
         )
         with host.lock(identity):
             held = client.get(url).json()
             assert (held["state"], held["lock_observation"]) == (
-                "RUNNING", "exclusive_held"
+                "RUNNING",
+                "exclusive_held",
             )
         lock_before = lock.read_bytes(), lock.stat().st_mtime_ns
         assert_idle_observation(client.get(url).json(), "RUNNING")
@@ -78,7 +83,9 @@ def test_get_existing_number_observes_without_creating_or_changing(
         terminal = client.get(url).json()
         assert terminal["state"] == "COMPLETE" and "lock_observation" not in terminal
         assert before == (
-            names(), record_path.read_bytes(), record_path.stat().st_mtime_ns
+            names(),
+            record_path.read_bytes(),
+            record_path.stat().st_mtime_ns,
         )
 
 
@@ -104,9 +111,15 @@ def test_old_number_cold_resume_uses_one_verified_relocated_page(
     old.rename(new)
     assert not old_path.exists()
     manifest = tmp_path / "mapping.json"
-    manifest.write_text(json.dumps({
-        "version": 1, "previous_root": str(old), "members": {rel: pending["sha256"]}
-    }))
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "previous_root": str(old),
+                "members": {rel: pending["sha256"]},
+            }
+        )
+    )
     monkeypatch.setenv("MDF_ARTIFACT_ROOT", str(new))
     monkeypatch.setenv("MDF_ARTIFACT_MANIFEST", str(manifest))
     manifest_sha = sha256(manifest.read_bytes()).hexdigest()
@@ -135,6 +148,7 @@ def test_old_number_cold_resume_uses_one_verified_relocated_page(
     assert rebuilt.resume(identity, launch=False)["state"] == "COMPLETE"
     assert len(sources) == 2
 
+
 @pytest.mark.parametrize("style", ["ofd", "old_flock"])
 def test_external_executor_observation_has_no_journal_or_lock_effect(tmp_path, style):
     import subprocess
@@ -161,7 +175,9 @@ with Path(sys.argv[1]).open("a") as stream:
 """
     with subprocess.Popen(
         [sys.executable, "-c", worker, str(lock), style],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
     ) as process:
         try:
             assert process.stdout.readline().strip() == "ready"

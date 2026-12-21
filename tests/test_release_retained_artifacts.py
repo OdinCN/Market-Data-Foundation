@@ -22,16 +22,25 @@ class TestRetainedArtifacts(unittest.TestCase):
             member.write_bytes(b"retained")
             pin = hashlib.sha256(b"retained").hexdigest()
             receipt = base / "manifest.json"
-            receipt.write_text(json.dumps({
-                "version": 1, "previous_root": str(old), "members": {"record.json": pin}
-            }))
-            with patch.dict("os.environ", {
-                "MDF_ARTIFACT_ROOT": str(new),
-                "MDF_ARTIFACT_MANIFEST": str(receipt),
-                "MDF_ARTIFACT_MANIFEST_SHA256": hashlib.sha256(
-                    receipt.read_bytes()
-                ).hexdigest(),
-            }):
+            receipt.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "previous_root": str(old),
+                        "members": {"record.json": pin},
+                    }
+                )
+            )
+            with patch.dict(
+                "os.environ",
+                {
+                    "MDF_ARTIFACT_ROOT": str(new),
+                    "MDF_ARTIFACT_MANIFEST": str(receipt),
+                    "MDF_ARTIFACT_MANIFEST_SHA256": hashlib.sha256(
+                        receipt.read_bytes()
+                    ).hexdigest(),
+                },
+            ):
                 self.assertEqual(retained_file(old / member.name, sha256=pin), member)
                 with self.assertRaises(ArtifactMismatch):
                     retained_file(old / "unmapped.json", sha256=pin)

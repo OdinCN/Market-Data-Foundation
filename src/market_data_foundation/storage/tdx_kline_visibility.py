@@ -1,18 +1,12 @@
 """Commit visibility shared by native K-line producers and readers."""
 
-
 from psycopg import sql
 from psycopg.pq import TransactionStatus
 
 from market_data_foundation.canonical.model import require
 from market_data_foundation.runtime.release_resources import release_root
 
-_SQL = (
-    release_root()
-    / "db"
-    / "tdx_kline_visibility"
-    / "001_commit_evidence.sql"
-)
+_SQL = release_root() / "db" / "tdx_kline_visibility" / "001_commit_evidence.sql"
 
 
 def install(connection, schema):

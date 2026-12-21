@@ -14,17 +14,35 @@ from market_data_foundation.web.tdx_daily_api import tdx_router
 
 
 def profile():
-    return dict(version=1, database="archive_test", database_oid=12345,
-                role="archive_reader", schema="mdf_p3_canonical_kernel_r1_archive",
-                schema_oid=23456, schema_owner="producer", port=55234,
-                jobs="jobs", index_daily=None, official_series=None)
+    return dict(
+        version=1,
+        database="archive_test",
+        database_oid=12345,
+        role="archive_reader",
+        schema="mdf_p3_canonical_kernel_r1_archive",
+        schema_oid=23456,
+        schema_owner="producer",
+        port=55234,
+        jobs="jobs",
+        index_daily=None,
+        official_series=None,
+    )
 
 
-@pytest.mark.parametrize("change", [
-    {"role": "producer"}, {"database": "postgres"}, {"schema": "public"},
-    {"port": 18768}, {"schema_oid": True}, {"port": 54321.5},
-    {"database": "wrong/name"}, {"schema_owner": "UPPER"}, {"extra": True},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"role": "producer"},
+        {"database": "postgres"},
+        {"schema": "public"},
+        {"port": 18768},
+        {"schema_oid": True},
+        {"port": 54321.5},
+        {"database": "wrong/name"},
+        {"schema_owner": "UPPER"},
+        {"extra": True},
+    ],
+)
 def test_bad_profile_never_connects(tmp_path, change):
     with pytest.raises(ValueError):
         ArchiveDatabase(profile() | change, tmp_path)
@@ -40,8 +58,21 @@ def test_server_identity_and_close(tmp_path, monkeypatch, fault):
     (socket / ".s.PGSQL.55234").touch()
     # This is a unit double only; it cannot reach any PG endpoint.
     monkeypatch.setattr(archive_read.stat, "S_ISSOCK", lambda mode: True)
-    row = [options[k] for k in ("role", "role", "database", "database_oid",
-                                 "schema_oid", "schema_owner")] + ["on"] + [True] * 10
+    row = (
+        [
+            options[k]
+            for k in (
+                "role",
+                "role",
+                "database",
+                "database_oid",
+                "schema_oid",
+                "schema_owner",
+            )
+        ]
+        + ["on"]
+        + [True] * 10
+    )
     if fault == "schema":
         row[4] += 1
     if fault == "writer":
@@ -89,9 +120,15 @@ def test_file_identity_and_existing_stock_get(tmp_path, monkeypatch):
     root.mkdir()
     ref = f"jobs/{identity}.json"
     command = dict(request_id=identity, action="update", end="2025-01-01")
-    record = dict(request_id=identity, command=command, resume_count=1,
-                  created_at="2025-01-01T12:00:00+00:00", state="COMPLETE",
-                  step_refs=["0-000001"], completed_step_count=1)
+    record = dict(
+        request_id=identity,
+        command=command,
+        resume_count=1,
+        created_at="2025-01-01T12:00:00+00:00",
+        state="COMPLETE",
+        step_refs=["0-000001"],
+        completed_step_count=1,
+    )
     row = dict(market=0, instrument="000001", state="COMPLETE", checkpoint=7)
     shard = f"jobs/{identity}/0-000001.json"
     for key, obj in [(ref, record), (shard, row)]:
@@ -104,8 +141,10 @@ def test_file_identity_and_existing_stock_get(tmp_path, monkeypatch):
     manifest.write_text(json.dumps(spec))
     monkeypatch.setenv("MDF_ARTIFACT_ROOT", str(root))
     monkeypatch.setenv("MDF_ARTIFACT_MANIFEST", str(manifest))
-    monkeypatch.setenv("MDF_ARTIFACT_MANIFEST_SHA256",
-                       hashlib.sha256(manifest.read_bytes()).hexdigest())
+    monkeypatch.setenv(
+        "MDF_ARTIFACT_MANIFEST_SHA256",
+        hashlib.sha256(manifest.read_bytes()).hexdigest(),
+    )
     bound = ArchiveFiles(tmp_path)
     jobs = ArchiveStockJobs(bound, "jobs")
     app = FastAPI()

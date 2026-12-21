@@ -110,7 +110,8 @@ def assert_idle_observation(value, stored):
         assert value["state"] == "INTERRUPTED" and value["stored_state"] == stored
     else:
         assert value["lock_observation"] in {
-            "existing_unverified", "observation_unavailable"
+            "existing_unverified",
+            "observation_unavailable",
         }
         assert value["state"] == stored and value["execution_state"] == "UNKNOWN"
         assert value["recoverable"] is None

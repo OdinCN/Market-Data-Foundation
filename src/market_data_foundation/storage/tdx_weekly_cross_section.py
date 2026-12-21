@@ -20,12 +20,7 @@ from market_data_foundation.historical.tdx_weekly_cross_section import (
 from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage import tdx_kline_visibility
 
-MIGRATION = (
-    release_root()
-    / "db"
-    / "tdx_weekly_cross_section"
-    / "001_projection.sql"
-)
+MIGRATION = release_root() / "db" / "tdx_weekly_cross_section" / "001_projection.sql"
 VISIBLE_FAMILY = "market-derived-weekly"
 INPUT_FAMILY = "market-derived-weekly-input"
 DEFAULT_SCHEMA = "mdf_tdx_daily"

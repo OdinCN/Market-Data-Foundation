@@ -52,15 +52,18 @@ def record_lock(stream, *, observe):
     # Supported release is Linux amd64. Other ABIs do not establish absence.
     machine = os.uname()
     if (
-        machine.sysname != "Linux" or machine.machine != "x86_64"
-        or struct.calcsize("P") != 8 or struct.calcsize("@hhqqi4x") != 32
+        machine.sysname != "Linux"
+        or machine.machine != "x86_64"
+        or struct.calcsize("P") != 8
+        or struct.calcsize("@hhqqi4x") != 32
     ):
         return None
     # Linux amd64 UAPI (fcntl.h). A bundled CPython may omit the names.
     # An unsupported kernel/filesystem still gives UNKNOWN, never free.
     operation = (
         getattr(fcntl, "F_OFD_GETLK", 36)
-        if observe else getattr(fcntl, "F_OFD_SETLK", 37)
+        if observe
+        else getattr(fcntl, "F_OFD_SETLK", 37)
     )
     layout = struct.Struct("@hhqqi4x")
     request = layout.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 1, 0)
@@ -308,7 +311,8 @@ class DailyJobs:
             # unreadable observation is not permission to declare one dead.
             reason = (
                 "existing_unverified"
-                if observation == fcntl.F_UNLCK else "observation_unavailable"
+                if observation == fcntl.F_UNLCK
+                else "observation_unavailable"
             )
         return dict(
             record, lock_observation=reason, execution_state="UNKNOWN", recoverable=None

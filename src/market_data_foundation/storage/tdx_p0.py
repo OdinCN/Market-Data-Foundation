@@ -32,10 +32,7 @@ from market_data_foundation.storage.tdx_daily_pg import SQL_DIR, Counts, write_b
 
 P0_SCHEMA = "mdf_tdx_daily"
 P0_COMMIT_FAMILY = "stock-p0-daily"
-DAILY_CORRECTIONS_SQL = (
-    release_root()
-    / "db/tdx_stock_daily_corrections/001_access.sql"
-)
+DAILY_CORRECTIONS_SQL = release_root() / "db/tdx_stock_daily_corrections/001_access.sql"
 DAILY_CORRECTIONS_SIGNATURE = (
     "mdf_stock.daily_corrections_at("
     "timestamptz,integer,text,date,date,text,integer,integer)"

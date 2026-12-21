@@ -94,8 +94,17 @@ SELECT current_user, session_user, current_database(), d.oid, n.oid,
 class ArchiveDatabase:
     def __init__(self, spec, state):
         required = {
-            "version", "database", "database_oid", "role", "schema", "schema_oid",
-            "schema_owner", "port", "jobs", "index_daily", "official_series",
+            "version",
+            "database",
+            "database_oid",
+            "role",
+            "schema",
+            "schema_oid",
+            "schema_owner",
+            "port",
+            "jobs",
+            "index_daily",
+            "official_series",
         }
         allowed_shapes = (required, required | {"workbench_state"})
         check(type(spec) is dict and set(spec) in allowed_shapes)
@@ -119,19 +128,34 @@ class ArchiveDatabase:
         check(self.socket.resolve(strict=True) == self.socket)
         check(self.socket.is_dir() and stat.S_ISSOCK(sock.lstat().st_mode))
         connection = psycopg.connect(
-            host=str(self.socket), port=spec["port"], dbname=spec["database"],
-            user=spec["role"], passfile="/dev/null", sslmode="disable",
-            gssencmode="disable", connect_timeout=3, autocommit=True,
+            host=str(self.socket),
+            port=spec["port"],
+            dbname=spec["database"],
+            user=spec["role"],
+            passfile="/dev/null",
+            sslmode="disable",
+            gssencmode="disable",
+            connect_timeout=3,
+            autocommit=True,
             options="-c default_transaction_read_only=on -c search_path=pg_catalog "
-                    "-c statement_timeout=3000 -c lock_timeout=1000",
+            "-c statement_timeout=3000 -c lock_timeout=1000",
             application_name="mdf-release-archive-read",
         )
         try:
             row = connection.execute(_IDENTITY, (self.schema,)).fetchone()
-            check(row == (
-                spec["role"], spec["role"], spec["database"], spec["database_oid"],
-                spec["schema_oid"], spec["schema_owner"], "on", *([True] * 10),
-            ))
+            check(
+                row
+                == (
+                    spec["role"],
+                    spec["role"],
+                    spec["database"],
+                    spec["database_oid"],
+                    spec["schema_oid"],
+                    spec["schema_owner"],
+                    "on",
+                    *([True] * 10),
+                )
+            )
             return connection
         except BaseException:
             connection.close()
