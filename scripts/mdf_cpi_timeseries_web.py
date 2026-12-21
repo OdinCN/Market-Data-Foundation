@@ -293,9 +293,9 @@ def main():
     parser.add_argument("--config-directory", type=Path, required=True)
     parser.add_argument("--package-store-directory", type=Path, required=True)
     parser.add_argument("--environment-id", required=True)
-    parser.add_argument("--pg-role", required=True)
-    parser.add_argument("--pce-schema-owner", required=True)
-    parser.add_argument("--pce-schema-oid", type=int, required=True)
+    parser.add_argument("--pg-role")
+    parser.add_argument("--pce-schema-owner")
+    parser.add_argument("--pce-schema-oid", type=int)
     parser.add_argument("--schedule-path", type=Path, required=True)
     parser.add_argument("--history-start", default="1999-01")
     parser.add_argument("--job-directory", type=Path, required=True)
@@ -385,6 +385,29 @@ def main():
         if args.release_read_profile
         else None
     )
+    pins = (args.pg_role, args.pce_schema_owner, args.pce_schema_oid)
+    if all(value is not None for value in pins):
+        identity = DevReadIdentity(*pins)
+    elif release_profile is None or any(value is not None for value in pins):
+        parser.error("all PostgreSQL identity pins are required for a bound host")
+    else:
+        # A network-only installation has no capability arguments. Reject
+        # mixed configurations rather than silently enabling or ignoring them.
+        network_only = {
+            "opt_in_timeseries_web",
+            "release_read_profile",
+            "config_directory",
+            "package_store_directory",
+            "environment_id",
+            "schedule_path",
+            "job_directory",
+        }
+        if any(
+            name not in network_only and value != parser.get_default(name)
+            for name, value in vars(args).items()
+        ):
+            parser.error("additional capabilities require an explicit binding")
+        identity = None
     if release_profile is not None:
         args.full_workbench_read_only = True
     etf_origin = None
@@ -460,7 +483,6 @@ def main():
     require((ui / "index.html").is_file(), "preview_ui_build_required")
     require(args.schedule_path.is_absolute(), "absolute_schedule_path_required")
     os.umask(0o077)
-    identity = DevReadIdentity(args.pg_role, args.pce_schema_owner, args.pce_schema_oid)
     # The inherited settings field for old CPI identity is unused by this app.
     settings = ReadonlySettings(
         args.config_directory,

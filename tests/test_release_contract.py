@@ -90,6 +90,58 @@ def test_unconfigured_roles_do_not_create_state(tmp_path):
     file, args = read_args(rel, conf, state)
     assert file == "mdf_cpi_timeseries_web.py" and "--release-read-profile" in args
     assert not any(a.startswith("--allow") or a.startswith("--enable") for a in args)
+    assert not {"--pg-role", "--pce-schema-owner", "--pce-schema-oid"} & set(args)
+
+
+def test_unbound_runtime_never_reads_pg_config_or_connects(tmp_path, monkeypatch):
+    from market_data_foundation.canonical.consumer_read import ReadContractError
+    from market_data_foundation.web import readonly_host
+    from market_data_foundation.web.cpi_query import CpiQueryAccess
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unbound runtime accessed a DB capability")
+
+    monkeypatch.setattr(readonly_host, "load_pg_config", unexpected)
+    cfg = tmp_path / "capabilities"
+    packages = tmp_path / "packages"
+    settings = readonly_host.ReadonlySettings(cfg, packages, "release", None, None)
+    runtime = readonly_host.ReadonlyRuntime(settings, connector=unexpected)
+    assert runtime.profile is None
+    with pytest.raises(readonly_host.PackageError, match="postgres_unbound"):
+        runtime.connect()
+    with pytest.raises(readonly_host.PackageError, match="credential_storage_unbound"):
+        runtime._secret("postgres", "password")
+    for scope in runtime.scopes.values():
+        with pytest.raises(ReadContractError), scope():
+            pytest.fail("unbound runtime opened a read scope")
+    with pytest.raises(ValueError, match="readonly_unbound_pg_access"):
+        readonly_host.ReadonlyRuntime(
+            settings,
+            connector=unexpected,
+            cpi_access=CpiQueryAccess(read_permission="allowed"),
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_explicit_pg_identity_still_requires_matching_profile(tmp_path, monkeypatch):
+    from market_data_foundation.web import readonly_host
+
+    pin = readonly_host.DevReadIdentity("reader", "schema_owner", 10)
+    cfg = tmp_path / "cfg"
+    packages = tmp_path / "packages"
+    with pytest.raises(ValueError, match="readonly_incomplete_pg_binding"):
+        readonly_host.ReadonlySettings(cfg, packages, "release", pin, None)
+    settings = readonly_host.ReadonlySettings(cfg, packages, "release", pin, pin)
+    seen = []
+
+    def load(path):
+        seen.append(path)
+        return SimpleNamespace(user="other")
+
+    monkeypatch.setattr(readonly_host, "load_pg_config", load)
+    with pytest.raises(ValueError, match="readonly_role_profile_mismatch"):
+        readonly_host.ReadonlyRuntime(settings)
+    assert seen == [cfg / "runtime.toml"]
 
 
 def test_activation_binds_only_one_role_and_capability(tmp_path):

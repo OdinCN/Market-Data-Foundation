@@ -46,8 +46,7 @@ def read_args(release, config, state):
     network = local_child(config, "network.json")
     ReleaseReadProfile.load(network)
     # No DB, driver, upstream, writer, scheduler or worker capability is bound
-    # by the default profile. The three non-secret placeholder pins do not grant
-    # access; no read or write capability can be inferred from their presence.
+    # by the default profile. A network identity is not a database binding.
     return "mdf_cpi_timeseries_web.py", [
         "--opt-in-timeseries-web",
         "--release-read-profile",
@@ -58,12 +57,6 @@ def read_args(release, config, state):
         str(local_child(state, "packages")),
         "--environment-id",
         "mdf-release",
-        "--pg-role",
-        "unbound",
-        "--pce-schema-owner",
-        "unbound",
-        "--pce-schema-oid",
-        "1",
         "--schedule-path",
         str(local_child(state, "macro/cpi/schedule.json")),
         "--job-directory",

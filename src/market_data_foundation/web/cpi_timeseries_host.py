@@ -470,7 +470,10 @@ class TimeSeriesRuntime(ReadonlyRuntime):
         )
 
         self.request_control = CpiRequestControl(
-            DEFAULT_REQUEST_CONTROL_PATH, clock=clock
+            DEFAULT_REQUEST_CONTROL_PATH
+            if self.profile is not None
+            else Path(schedule_path).with_name("request-control.json"),
+            clock=clock,
         )
         self.timeseries = TimeSeriesHost(
             packages=self.packages,
@@ -1282,6 +1285,8 @@ class TimeSeriesRuntime(ReadonlyRuntime):
     def read_service(self, *, profile=CPI_PROFILE):
         # Dedicated connection with server-enforced session READ ONLY. Never call
         # build_service: GET does not require Garage/BLS credentials or clients.
+        if self.profile is None:
+            raise WebError("postgres_unbound", 503)
         connection = self.connect(
             **self.profile.connection_kwargs(),
             autocommit=True,
@@ -1552,6 +1557,8 @@ def create_timeseries_preview(
         isolated_etf_list_origin,
     )
 
+    if settings.cpi_identity is None and release_read_profile is None:
+        raise ValueError("readonly_pg_binding_required")
     if release_read_profile is not None:
         from market_data_foundation.web.release_profile import ReleaseReadProfile
 
