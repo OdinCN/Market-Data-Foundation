@@ -28,7 +28,9 @@ def main():
         def call(*args):
             subprocess.run(args, cwd=clean, env=env, check=True)
 
-        lock = clean / "runtime.txt"
+        # Keep locked wheel URLs and hashes. A fresh CI cache can contain the
+        # wheels from uv sync without the index metadata needed by a text export.
+        lock = clean / "pylock.runtime.toml"
         call(
             "uv",
             "export",
