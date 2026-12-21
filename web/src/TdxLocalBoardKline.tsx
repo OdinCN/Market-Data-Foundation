@@ -275,7 +275,11 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
     offset: "0",
     local_only: "true",
   });
-  if (period === "1w" && !cross && route.fields.get("weekly_source") === "native")
+  if (
+    period === "1w" &&
+    !cross &&
+    route.fields.get("weekly_source") === "native"
+  )
     params.set("weekly_source", "native");
   if (asOf) params.set("as_of", asOf);
   if (boardVersion) params.set("board_version", boardVersion);
