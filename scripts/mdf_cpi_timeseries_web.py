@@ -775,6 +775,10 @@ def main():
             origin = release_profile.origin
             listener = release_profile.listener
 
+            def refuse_request(self, request):
+                code = release_profile.rejection_class(request)
+                return self.respond(403, json.dumps({"classification": code}).encode())
+
         listener, handler = release_profile.listener, InstalledReadHandler
     elif args.full_workbench_read_only:
         listener, handler = FULL_WORKBENCH_READ_LISTENER, FullWorkbenchReadHandler

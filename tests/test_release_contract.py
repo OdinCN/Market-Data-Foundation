@@ -67,6 +67,28 @@ def test_network_identity_is_explicit_and_never_authorizes_writes(tmp_path):
         ReleaseReadProfile.load(tmp_path / "missing.json")
 
 
+@pytest.mark.parametrize(
+    ("host", "origin", "expected"),
+    [
+        ("reader.example.test", None, "request_not_authorized"),
+        ("reader.example.test", "https://other.test", "request_not_authorized"),
+        ("other.test", "https://reader.example.test", "request_not_authorized"),
+        ("reader.example.test", "https://reader.example.test", "release_read_only"),
+    ],
+)
+def test_release_write_refusal_is_public_and_never_grants(host, origin, expected):
+    p = profile()
+    headers = [(b"host", host.encode()), (b"content-length", b"2")]
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
+    r = request(p, "POST", headers)
+    assert not p.admits(r)
+    assert p.rejection_class(r) == expected
+    assert p.rejection_class(request(p, "POST", headers, peer="127.0.0.2")) == (
+        "request_not_authorized"
+    )
+
+
 def test_unconfigured_roles_do_not_create_state(tmp_path):
     rel, conf, state = [tmp_path / p for p in ("rel", "conf", "state")]
     for p in (rel, conf, state):

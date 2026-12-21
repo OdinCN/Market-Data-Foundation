@@ -71,13 +71,12 @@ class ReleaseReadProfile:
             obj["listen_ip"], obj["listen_port"], obj["origin"], tuple(obj["peers"])
         )
 
-    def admits(self, request: Request):
+    def _source_matches(self, request: Request, *, optional_origin: bool):
         headers = request.headers
+        origins = headers.getlist("origin")
         if (
-            request.method not in {"GET", "HEAD"}
-            or headers.getlist("host") != [urlsplit(self.origin).netloc]
-            or headers.getlist("origin") not in ([], [self.origin])
-            or headers.getlist("content-length") not in ([], ["0"])
+            headers.getlist("host") != [urlsplit(self.origin).netloc]
+            or not (origins == [self.origin] or (optional_origin and not origins))
             or headers.getlist("sec-fetch-site") not in ([], ["same-origin"], ["none"])
             or any(
                 key.startswith("x-forwarded-")
@@ -102,3 +101,19 @@ class ReleaseReadProfile:
             return any(peer in ipaddress.ip_network(n) for n in self.peers)
         except AttributeError, ValueError:
             return False
+
+    def admits(self, request: Request):
+        return (
+            request.method in {"GET", "HEAD"}
+            and request.headers.getlist("content-length") in ([], ["0"])
+            and self._source_matches(request, optional_origin=True)
+        )
+
+    def rejection_class(self, request: Request):
+        # Diagnostic only, after rejection: a same-origin write is still refused.
+        # Never echo headers, peer addresses or an internal capability inventory.
+        if request.method not in {"GET", "HEAD"} and self._source_matches(
+            request, optional_origin=False
+        ):
+            return "release_read_only"
+        return "request_not_authorized"
