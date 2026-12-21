@@ -1,0 +1,16 @@
+[Unit]
+Description=MDF stopped-write web service (manual activation only)
+ConditionPathExists=/etc/mdf/network.json
+[Service]
+Type=simple
+User=mdf
+Group=mdf
+WorkingDirectory=/
+ExecStart=/bin/sh /opt/mdf/current/bin/mdf-release serve --config-root /etc/mdf --state-root /var/lib/mdf
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/mdf /etc/mdf /opt/mdf/releases
+UMask=0077
+Restart=no

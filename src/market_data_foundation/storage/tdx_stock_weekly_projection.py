@@ -1,15 +1,15 @@
 """Explicit stock weekly projection over an isolated canonical ledger."""
 
 import re
-from pathlib import Path
 
 from psycopg import sql
 from psycopg.pq import TransactionStatus
 
 from market_data_foundation.canonical.model import require
+from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage import tdx_kline_visibility
 
-SQL_DIR = Path(__file__).resolve().parents[3] / "db/tdx_stock_weekly"
+SQL_DIR = release_root() / "db/tdx_stock_weekly"
 FAMILY = "stock-weekly"
 PUBLIC_SIGNATURE = (
     "mdf_stock.weekly_at(timestamptz,integer,text,date,date,text,integer,integer)"

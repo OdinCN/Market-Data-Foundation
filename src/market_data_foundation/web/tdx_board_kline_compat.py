@@ -333,7 +333,7 @@ def weekly_parameters(request, method):
     return values
 
 
-def weekly_read(reader, method, values):
+def weekly_read(reader, method, values, *, continuation_pins=False):
     values = dict(values)
     restricted = any(key in values for key in ("as_of", "version", "snapshot_id"))
     market = values.pop("market", "1")
@@ -341,8 +341,10 @@ def weekly_read(reader, method, values):
     missing_limit = values.pop("missing_limit", 100)
     if method == "query":
         result = reader.query(**values, legacy_weekly=True)
-        for key in ("board_version", "category", "search_as_of", "snapshot_id"):
+        for key in ("category", "search_as_of", "snapshot_id"):
             result.pop(key, None)
+        if not continuation_pins:
+            result.pop("board_version", None)
         if market != "1":
             result.update(rows=[], total=0, next_offset=None)
         result.update(

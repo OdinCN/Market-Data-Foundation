@@ -8,7 +8,6 @@ from contextlib import nullcontext
 from copy import copy
 from datetime import UTC, date, datetime
 from functools import cache
-from pathlib import Path
 
 from psycopg.errors import UndefinedTable
 from psycopg.pq import TransactionStatus
@@ -23,6 +22,7 @@ from market_data_foundation.historical.tdx_trading_calendar import (
     unanimous_legacy_days,
     year_sessions,
 )
+from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage import tdx_kline_visibility
 from market_data_foundation.storage.market_dataset_postgres import (
     connect_dev,
@@ -32,10 +32,7 @@ from market_data_foundation.storage.tdx_daily_pg import SQL_DIR, Counts, write_b
 
 P0_SCHEMA = "mdf_tdx_daily"
 P0_COMMIT_FAMILY = "stock-p0-daily"
-DAILY_CORRECTIONS_SQL = (
-    Path(__file__).resolve().parents[3]
-    / "db/tdx_stock_daily_corrections/001_access.sql"
-)
+DAILY_CORRECTIONS_SQL = release_root() / "db/tdx_stock_daily_corrections/001_access.sql"
 DAILY_CORRECTIONS_SIGNATURE = (
     "mdf_stock.daily_corrections_at("
     "timestamptz,integer,text,date,date,text,integer,integer)"

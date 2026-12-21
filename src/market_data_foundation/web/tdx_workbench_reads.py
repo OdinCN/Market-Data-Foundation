@@ -128,11 +128,16 @@ def _history_failure(error, asset):
     )
 
 
-def execution_router(*, read_session=None, index_roster_read_session=None):
+def execution_router(
+    *, read_session=None, index_roster_read_session=None, archive_index_session=None
+):
     router = APIRouter(tags=["tdx-historical-executions"])
 
     def register(asset, path):
         session = index_roster_read_session if asset == "index-list" else read_session
+        if asset == "index-daily" and archive_index_session is not None:
+            require(session is None, "tdx_execution_binding_conflict")
+            session = archive_index_session
         missing = (
             "tdx_etf_reader_not_assembled"
             if asset.startswith("etf-")
@@ -296,6 +301,7 @@ def register_workbench_reads(
     execution_schema=None,
     workbench_schema=None,
     execution_session=None,
+    archive_index_session=None,
     index_roster_read_session=None,
     workbench_session=None,
     calendar_host=None,
@@ -318,6 +324,7 @@ def register_workbench_reads(
     app.include_router(
         execution_router(
             read_session=execution_session,
+            archive_index_session=archive_index_session,
             index_roster_read_session=index_roster_read_session,
         )
     )

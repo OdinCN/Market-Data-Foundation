@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+release=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 \
+    "$release/python/bin/python3.14" -I -B -m market_data_foundation.release.command "$release" "$@"

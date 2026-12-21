@@ -8,20 +8,20 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from hashlib import sha256
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from market_data_foundation.canonical.model import require
+from market_data_foundation.runtime.release_resources import release_root
 
 UNITS = "go-tdx-v1.0.0-native-int-v1"
 BASIS = "native_projection"
 PRIMARY_SOURCE = "tdx-v100-primary"
 ARCHIVE_SOURCE = "tdx-official-hsjday-archive"
 ARCHIVE_PRIORITY = 1
-SQL_DIR = Path(__file__).resolve().parents[3] / "db" / "tdx_daily"
+SQL_DIR = release_root() / "db" / "tdx_daily"
 MAX_ROWS = 51200
 TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 

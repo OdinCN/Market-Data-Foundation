@@ -54,6 +54,7 @@ export function route(): Route {
     "index_snapshot_id",
     "sector_id",
     "board_version",
+    "period",
     "tab",
     "job",
     "diagnostic",
@@ -117,6 +118,32 @@ export function route(): Route {
   if (view === "interfaces") {
     view = "platform";
     fields.set("tab", "diagnostics");
+  }
+  // Historic price links identify a read period, never a collection protocol.
+  const priceAsset =
+    /^mdf\.market\.tdx\.(stock|sector|etf|index)\.(daily|weekly)\.native$/.exec(
+      fields.get("asset") ?? "",
+    );
+  const namedWeekly = priceAsset?.[2] === "weekly";
+  if (fields.has("period") || (view === "assets" && namedWeekly)) {
+    const period = fields.get("period");
+    const revision = fields.get("asset_revision");
+    if (
+      !priceAsset ||
+      fields.get("view") !== "assets" ||
+      fields.get("ui") !== "r5" ||
+      fields.has("operation") ||
+      (revision !== "r1" && !(namedWeekly && revision === null)) ||
+      (period !== null && period !== "1d" && period !== "1w") ||
+      (namedWeekly && period === "1d")
+    ) {
+      invalid = true;
+    } else if (!invalid && namedWeekly) {
+      fields.set("asset", `mdf.market.tdx.${priceAsset[1]}.daily.native`);
+      fields.set("asset_revision", "r1");
+      fields.set("period", "1w");
+      fields.set("weekly_source", "native");
+    }
   }
   if (fields.has("index_snapshot_id"))
     invalid ||=

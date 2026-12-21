@@ -4,7 +4,6 @@ import json
 import re
 from datetime import UTC, date
 from decimal import Decimal
-from pathlib import Path
 
 from psycopg import sql
 from psycopg.pq import TransactionStatus
@@ -18,14 +17,10 @@ from market_data_foundation.historical.tdx_weekly_cross_section import (
     closed_sessions,
     week_range,
 )
+from market_data_foundation.runtime.release_resources import release_root
 from market_data_foundation.storage import tdx_kline_visibility
 
-MIGRATION = (
-    Path(__file__).resolve().parents[3]
-    / "db"
-    / "tdx_weekly_cross_section"
-    / "001_projection.sql"
-)
+MIGRATION = release_root() / "db" / "tdx_weekly_cross_section" / "001_projection.sql"
 VISIBLE_FAMILY = "market-derived-weekly"
 INPUT_FAMILY = "market-derived-weekly-input"
 DEFAULT_SCHEMA = "mdf_tdx_daily"

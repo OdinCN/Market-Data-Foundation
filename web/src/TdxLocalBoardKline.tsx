@@ -173,7 +173,9 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
   const routeTime = route.fields.get("as_of") ?? "";
   const routeBoard = route.fields.get("board_version") ?? "";
   const [category, setCategory] = useState<Category>("all");
-  const [period, setPeriod] = useState<Period>("1d");
+  const [period, setPeriod] = useState<Period>(
+    route.fields.get("period") === "1w" ? "1w" : "1d",
+  );
   const [mode, setMode] = useState<Mode>("range");
   const [history, setHistory] = useState(Boolean(routeTime));
   const [cutoff, setCutoff] = useState(
@@ -273,6 +275,12 @@ function Query({ transport, generation, route, navigate }: FamilyProps) {
     offset: "0",
     local_only: "true",
   });
+  if (
+    period === "1w" &&
+    !cross &&
+    route.fields.get("weekly_source") === "native"
+  )
+    params.set("weekly_source", "native");
   if (asOf) params.set("as_of", asOf);
   if (boardVersion) params.set("board_version", boardVersion);
   if (picker.data) pin(params, picker.data);

@@ -1,6 +1,7 @@
 """Deterministic pages, retained recovery, local API and coverage failures."""
 
 import base64
+import fcntl
 import json
 import os
 import stat
@@ -973,6 +974,115 @@ def strategy_store():
     ]
     store.universe = lambda **_: pytest.fail("scheduler must not load membership")
     return store
+
+
+@pytest.mark.parametrize("state", ["QUEUED", "RUNNING"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_periodic_roster_recovers_only_after_writer_exit(tmp_path, state, legacy):
+    jobs = DailyJobs(tmp_path, strategy_store(), lambda _: pytest.fail("no provider"))
+    launched = []
+    jobs.launch = launched.append
+    strategy = DailyStrategy(jobs)
+    strategy.set(True)
+    close = datetime(2026, 1, 5, 7, 35, tzinfo=UTC)
+    strategy.tick(close - timedelta(hours=1))
+    identity = strategy_slot_id("2026-01-05", "universe")
+    path = jobs.path(identity)
+    atomic(path, dict(json.loads(path.read_bytes()), state=state))
+    original = path.read_bytes()
+    lock = path.with_suffix(".lock")
+    with lock.open("a") if legacy else jobs.lock(identity) as stream:
+        if legacy:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        strategy.tick(close)
+        assert launched == [identity] and path.read_bytes() == original
+        assert strategy.read()["blocked"] is None
+    # A passive GET still cannot rule out a legacy flock-only executor.
+    assert jobs.summary(identity)["execution_state"] == "UNKNOWN"
+    assert path.read_bytes() == original
+    for _ in range(2):
+        DailyStrategy(jobs).tick(close)
+    assert launched == [identity, identity]
+    assert json.loads(path.read_bytes())["resume_count"] == 1
+
+
+@pytest.mark.parametrize("action", ["universe", "update"])
+def test_previous_periodic_slot_waits_for_writer_then_advances(tmp_path, action):
+    store = strategy_store()
+    calendar = store.strategy_calendar()
+    store.strategy_calendar = lambda **_: [
+        dict(c, day=f"2026-01-{day:02}") for c in calendar for day in (5, 6)
+    ]
+    jobs = DailyJobs(tmp_path, store, lambda _: pytest.fail("no provider"))
+    launched = []
+    jobs.launch = launched.append
+    strategy = DailyStrategy(jobs)
+    strategy.set(True)
+    old = "2026-01-05"
+    close = datetime(2026, 1, 5, 7, 35, tzinfo=UTC)
+    strategy.tick(close)
+    identity = strategy_slot_id(old, action)
+    if action == "update":
+        roster = jobs.path(launched[-1])
+        atomic(
+            roster,
+            dict(
+                json.loads(roster.read_bytes()),
+                state="COMPLETE",
+                snapshot_id=uuid4().hex,
+                steps=[dict(market=m, state="COMPLETE") for m in range(3)],
+            ),
+        )
+        strategy.tick(close)
+    path = jobs.path(identity)
+    atomic(path, dict(json.loads(path.read_bytes()), state="RUNNING"))
+    saved = path.read_bytes()
+    cursor = tmp_path / "strategy-cursor.state"
+    tomorrow = close + timedelta(days=1)
+    with jobs.lock(identity):
+        strategy.tick(tomorrow)
+        assert json.loads(cursor.read_bytes())["day"] == old
+        assert launched[-1] == identity
+    for _ in range(2):
+        DailyStrategy(jobs).tick(tomorrow)
+    assert launched[-1] == strategy_slot_id("2026-01-06", "universe")
+    assert path.read_bytes() == saved
+
+
+def test_periodic_rechecks_under_lock_and_defers_if_unavailable(tmp_path, monkeypatch):
+    jobs = DailyJobs(tmp_path, strategy_store(), lambda _: pytest.fail("no provider"))
+    launched = []
+    jobs.launch = launched.append
+    strategy = DailyStrategy(jobs)
+    strategy.set(True)
+    close = datetime(2026, 1, 5, 7, 35, tzinfo=UTC)
+    strategy.tick(close - timedelta(hours=1))
+    identity = launched[0]
+    original = jobs.path(identity).read_bytes()
+
+    def unavailable(_):
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, "lock", unavailable)
+        strategy.tick(close)
+        assert launched == [identity]
+        assert jobs.path(identity).read_bytes() == original
+
+    # The previous writer finishes after the summary, before arbitration.
+    summary = jobs.summary
+
+    def finish_after_read(job_id):
+        stale = summary(job_id)
+        with jobs.lock(job_id):
+            atomic(jobs.path(job_id), dict(json.loads(original), state="COMPLETE"))
+        return stale
+
+    monkeypatch.setattr(jobs, "summary", finish_after_read)
+    assert (
+        strategy._slot_summary("2026-01-05", "universe", arbitrate=True)["state"]
+        == "COMPLETE"
+    )
 
 
 @pytest.mark.parametrize("partial_again", [False, True])

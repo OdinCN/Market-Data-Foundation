@@ -41,6 +41,7 @@ from market_data_foundation.web.readonly_host import (
     admitted_package_save,
     admitted_package_verify,
 )
+from market_data_foundation.web.release_profile import ReleaseReadProfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -88,6 +89,8 @@ class TimeSeriesHandler(CandidateHandler):
         if app is not None:
             request = Request(dict(request.scope, app=app))
             app_state = getattr(app, "state", None)
+            if getattr(app_state, "mdf_release_read_profile", None) is not None:
+                return admitted(request, origin=self.origin)
             if getattr(app_state, "mdf_etf_list_isolated", False):
                 if request.method in {"GET", "HEAD"}:
                     return admitted(request, origin=self.origin)
@@ -275,6 +278,11 @@ def main():
     listener_mode.add_argument(
         "--tdx-etf-list-port", type=int, help="Isolated loopback workbench"
     )
+    listener_mode.add_argument(
+        "--release-read-profile",
+        type=Path,
+        help="Installed read-only listener, public origin and allowed peer networks",
+    )
     parser.add_argument("--allow-tdx-etf-list-write", action="store_true")
     parser.add_argument(
         "--tdx-etf-list-write-factory",
@@ -285,9 +293,9 @@ def main():
     parser.add_argument("--config-directory", type=Path, required=True)
     parser.add_argument("--package-store-directory", type=Path, required=True)
     parser.add_argument("--environment-id", required=True)
-    parser.add_argument("--pg-role", required=True)
-    parser.add_argument("--pce-schema-owner", required=True)
-    parser.add_argument("--pce-schema-oid", type=int, required=True)
+    parser.add_argument("--pg-role")
+    parser.add_argument("--pce-schema-owner")
+    parser.add_argument("--pce-schema-oid", type=int)
     parser.add_argument("--schedule-path", type=Path, required=True)
     parser.add_argument("--history-start", default="1999-01")
     parser.add_argument("--job-directory", type=Path, required=True)
@@ -372,6 +380,36 @@ def main():
     parser.add_argument("--financial-state-directory", type=Path)
     parser.add_argument("--allow-financial-strategy", action="store_true")
     args = parser.parse_args()
+    release_profile = (
+        ReleaseReadProfile.load(args.release_read_profile)
+        if args.release_read_profile
+        else None
+    )
+    pins = (args.pg_role, args.pce_schema_owner, args.pce_schema_oid)
+    if all(value is not None for value in pins):
+        identity = DevReadIdentity(*pins)
+    elif release_profile is None or any(value is not None for value in pins):
+        parser.error("all PostgreSQL identity pins are required for a bound host")
+    else:
+        # A network-only installation has no capability arguments. Reject
+        # mixed configurations rather than silently enabling or ignoring them.
+        network_only = {
+            "opt_in_timeseries_web",
+            "release_read_profile",
+            "config_directory",
+            "package_store_directory",
+            "environment_id",
+            "schedule_path",
+            "job_directory",
+        }
+        if any(
+            name not in network_only and value != parser.get_default(name)
+            for name, value in vars(args).items()
+        ):
+            parser.error("additional capabilities require an explicit binding")
+        identity = None
+    if release_profile is not None:
+        args.full_workbench_read_only = True
     etf_origin = None
     if args.tdx_etf_list_port is not None:
         etf_origin = f"http://127.0.0.1:{args.tdx_etf_list_port}"
@@ -439,12 +477,12 @@ def main():
         ):
             parser.error("PPI requires independent schedule and job paths")
     require(sys.version_info[:3] == (3, 14, 8), "python_baseline_mismatch")
-    require(Path.cwd().resolve() == ROOT, "timeseries_worktree_cwd_required")
+    if release_profile is None:
+        require(Path.cwd().resolve() == ROOT, "timeseries_worktree_cwd_required")
     ui = ROOT / "web/dist"
     require((ui / "index.html").is_file(), "preview_ui_build_required")
     require(args.schedule_path.is_absolute(), "absolute_schedule_path_required")
     os.umask(0o077)
-    identity = DevReadIdentity(args.pg_role, args.pce_schema_owner, args.pce_schema_oid)
     # The inherited settings field for old CPI identity is unused by this app.
     settings = ReadonlySettings(
         args.config_directory,
@@ -616,6 +654,20 @@ def main():
             separator and factory.isidentifier(), "tdx_etf_list_write_factory_invalid"
         )
         etf_writer = getattr(import_module(module), factory)()
+    archive = None
+    if release_profile is not None:
+        profile_path = args.release_read_profile.parent / "archive-read.json"
+        if profile_path.exists() or profile_path.is_symlink():
+            if identity is not None:
+                parser.error("release archive conflicts with another database identity")
+            from market_data_foundation.release.archive_bindings import ArchiveBindings
+
+            try:
+                archive = ArchiveBindings(
+                    profile_path, args.package_store_directory.parent
+                )
+            except Exception:
+                parser.exit(2, "release archive binding refused\n")
     app = create_timeseries_preview(
         settings,
         calendar_read_host=calendar_read_host,
@@ -623,6 +675,9 @@ def main():
         tdx_stock_local_read=args.tdx_stock_local_read,
         tdx_execution_schema=args.tdx_execution_schema,
         tdx_workbench_schema=args.tdx_workbench_schema,
+        archive_index_session=archive.execution if archive else None,
+        archive_stock_jobs=archive.jobs if archive else None,
+        tdx_workbench_read_session=archive.workbench if archive else None,
         tdx_etf_list_isolated=etf_origin is not None,
         tdx_etf_list_writer=etf_writer,
         index_roster_read_session=index_roster_read_session,
@@ -636,8 +691,10 @@ def main():
         board_statistics_read_session=board_statistics_read_session,
         stock_weekly_read_session=stock_weekly_read_session,
         allow_unified_dev_macro_operations=args.allow_unified_dev_macro_operations,
+        release_read_profile=release_profile,
         dev_origin=(
-            etf_origin
+            (release_profile.origin if release_profile is not None else None)
+            or etf_origin
             or (
                 FULL_WORKBENCH_READ_ORIGIN
                 if args.full_workbench_read_only
@@ -729,7 +786,18 @@ def main():
     # can inspect the durable running record while one POST waits on a provider.
     listener = CANDIDATE_LISTENER
     handler = TimeSeriesHandler
-    if args.full_workbench_read_only:
+    if release_profile is not None:
+
+        class InstalledReadHandler(TimeSeriesHandler):
+            origin = release_profile.origin
+            listener = release_profile.listener
+
+            def refuse_request(self, request):
+                code = release_profile.rejection_class(request)
+                return self.respond(403, json.dumps({"classification": code}).encode())
+
+        listener, handler = release_profile.listener, InstalledReadHandler
+    elif args.full_workbench_read_only:
         listener, handler = FULL_WORKBENCH_READ_LISTENER, FullWorkbenchReadHandler
     elif etf_origin:
 

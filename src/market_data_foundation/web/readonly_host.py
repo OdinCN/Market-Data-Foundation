@@ -52,13 +52,17 @@ class ReadonlySettings:
     config_directory: Path
     package_store_directory: Path
     environment_id: str
-    cpi_identity: DevReadIdentity
-    pce_identity: DevReadIdentity
+    cpi_identity: DevReadIdentity | None
+    pce_identity: DevReadIdentity | None
     package_config_save: bool = False
 
     def __post_init__(self):
         if type(self.package_config_save) is not bool:
             raise ValueError("explicit_package_config_save_required")
+        if (self.cpi_identity is None) != (self.pce_identity is None):
+            raise ValueError("readonly_incomplete_pg_binding")
+        if self.cpi_identity is None and self.package_config_save:
+            raise ValueError("readonly_unbound_package_save")
         for path in (self.config_directory, self.package_store_directory):
             if (
                 not isinstance(path, Path)
@@ -115,14 +119,23 @@ class ReadonlyRuntime:
         pce_access=CpiQueryAccess(),
     ):
         self.settings = settings
-        self.profile = load_pg_config(settings.config_directory / "runtime.toml")
+        self.profile = (
+            load_pg_config(settings.config_directory / "runtime.toml")
+            if settings.cpi_identity is not None
+            else None
+        )
         self.connector = psycopg.connect if connector is None else connector
         self.clock = clock
         self.accesses = {"cpi": cpi_access, "pce": pce_access}
         for access in self.accesses.values():
             if not isinstance(access, CpiQueryAccess):
                 raise ValueError("readonly_explicit_access_required")
-        if any(
+        if self.profile is None and any(
+            "allowed" in (access.metadata_permission, access.read_permission)
+            for access in self.accesses.values()
+        ):
+            raise ValueError("readonly_unbound_pg_access")
+        if self.profile is not None and any(
             identity.role != self.profile.user
             for identity in (settings.cpi_identity, settings.pce_identity)
         ):
@@ -131,14 +144,14 @@ class ReadonlyRuntime:
             "cpi": _readonly_scope_factory(
                 self.connect,
                 settings.cpi_identity,
-                enabled=True,
+                enabled=self.profile is not None,
                 pg_profile=self.profile,
                 schema=CPI_SCHEMA,
             ),
             "pce": _readonly_scope_factory(
                 self.connect,
                 settings.pce_identity,
-                enabled=True,
+                enabled=self.profile is not None,
                 pg_profile=self.profile,
                 schema=PCE_SCHEMA,
             ),
@@ -163,6 +176,8 @@ class ReadonlyRuntime:
         )
 
     def _secret(self, section, name):
+        if self.profile is None:
+            raise PackageError("credential_storage_unbound")
         try:
             with (self.settings.config_directory / "secret.toml").open("rb") as stream:
                 document = tomllib.load(stream)
@@ -174,6 +189,8 @@ class ReadonlyRuntime:
             raise PackageError("credential_storage_unavailable") from None
 
     def connect(self, **options):
+        if self.profile is None:
+            raise PackageError("postgres_unbound")
         if (
             load_pg_config(self.settings.config_directory / "runtime.toml")
             != self.profile
@@ -365,6 +382,7 @@ def create_readonly_preview(
     ui_directory=None,
 ):
     require(enabled is True, "readonly_host_opt_in_required")
+    require(settings.cpi_identity is not None, "readonly_pg_binding_required")
     runtime = ReadonlyRuntime(
         settings,
         connector=connector,

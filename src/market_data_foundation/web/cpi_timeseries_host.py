@@ -470,7 +470,10 @@ class TimeSeriesRuntime(ReadonlyRuntime):
         )
 
         self.request_control = CpiRequestControl(
-            DEFAULT_REQUEST_CONTROL_PATH, clock=clock
+            DEFAULT_REQUEST_CONTROL_PATH
+            if self.profile is not None
+            else Path(schedule_path).with_name("request-control.json"),
+            clock=clock,
         )
         self.timeseries = TimeSeriesHost(
             packages=self.packages,
@@ -1282,6 +1285,8 @@ class TimeSeriesRuntime(ReadonlyRuntime):
     def read_service(self, *, profile=CPI_PROFILE):
         # Dedicated connection with server-enforced session READ ONLY. Never call
         # build_service: GET does not require Garage/BLS credentials or clients.
+        if self.profile is None:
+            raise WebError("postgres_unbound", 503)
         connection = self.connect(
             **self.profile.connection_kwargs(),
             autocommit=True,
@@ -1518,6 +1523,7 @@ def create_timeseries_preview(
     worker_control=None,
     financial_options=None,
     tdx_runtime=None,
+    release_read_profile=None,
     tdx_stock_local_read=False,
     index_roster_read_session=None,
     index_kline_read_session=None,
@@ -1532,6 +1538,8 @@ def create_timeseries_preview(
     stock_weekly_projection_active_from=None,
     calendar_read_host=None,
     calendar_write_binding=None,
+    archive_index_session=None,
+    archive_stock_jobs=None,
     tdx_execution_read_session=None,
     tdx_workbench_read_session=None,
     tdx_execution_schema=None,
@@ -1551,7 +1559,20 @@ def create_timeseries_preview(
         isolated_etf_list_origin,
     )
 
-    full_workbench_read_only = dev_origin == FULL_WORKBENCH_READ_ORIGIN
+    if settings.cpi_identity is None and release_read_profile is None:
+        raise ValueError("readonly_pg_binding_required")
+    if release_read_profile is not None:
+        from market_data_foundation.web.release_profile import ReleaseReadProfile
+
+        require(
+            isinstance(release_read_profile, ReleaseReadProfile)
+            and dev_origin == release_read_profile.origin
+            and not tdx_etf_list_isolated,
+            "release_read_profile_binding",
+        )
+    full_workbench_read_only = (
+        release_read_profile is not None or dev_origin == FULL_WORKBENCH_READ_ORIGIN
+    )
     if tdx_etf_list_isolated or tdx_etf_list_writer is not None:
         require(
             tdx_etf_list_isolated is True and isolated_etf_list_origin(dev_origin),
@@ -1673,6 +1694,7 @@ def create_timeseries_preview(
     # new data never traverses the old canonical schema or publication model.
     app = create_app(package_host=runtime.packages)
     app.state.mdf_dev_read_origin = dev_origin
+    app.state.mdf_release_read_profile = release_read_profile
     app.state.mdf_etf_list_isolated = tdx_etf_list_isolated
     app.state.tdx_etf_list_writer = tdx_etf_list_writer
     app.state.mdf_unified_dev_macro_operations = allow_unified_dev_macro_operations
@@ -1766,6 +1788,7 @@ def create_timeseries_preview(
     app.include_router(
         tdx_router(
             tdx_runtime,
+            archive_stock_jobs=archive_stock_jobs,
             stock_weekly_read_session=stock_weekly_read_session,
             stock_weekly_materialized=stock_weekly_materialized,
             stock_weekly_projection_active_from=stock_weekly_projection_active_from,
@@ -1796,6 +1819,7 @@ def create_timeseries_preview(
         execution_schema=tdx_execution_schema,
         workbench_schema=tdx_workbench_schema,
         execution_session=tdx_execution_read_session,
+        archive_index_session=archive_index_session,
         index_roster_read_session=index_roster_read_session,
         workbench_session=tdx_workbench_read_session,
         calendar_host=calendar_read_host,

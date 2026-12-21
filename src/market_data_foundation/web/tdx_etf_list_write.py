@@ -375,17 +375,20 @@ class EtfListWriter:
         artifact = self.directory / KIND / identity
         stage = artifact / "staged.json"
         previous_state = job["state"]
+        from market_data_foundation.runtime.retained_artifacts import retained_stage
+
+        staged_read = retained_stage(stage, resuming=previous_state != "QUEUED")
         mode = job.get("acquisition_mode", "live")
         job.setdefault("started_at", self.clock().isoformat())
         job["state"] = "RUNNING"
         self._save(job)
-        publishing = previous_state != "QUEUED" and stage.exists()
+        publishing = previous_state != "QUEUED" and staged_read is not None
         requests = None
         try:
             with self.ledger_scope() as ledger:
                 clock = getattr(ledger, "server_now", self.clock)
-                if stage.exists():
-                    value, provenance, requests = json.loads(stage.read_bytes())
+                if staged_read is not None:
+                    value, provenance, requests = json.loads(staged_read.read_bytes())
                 else:
                     require(
                         previous_state == "QUEUED"

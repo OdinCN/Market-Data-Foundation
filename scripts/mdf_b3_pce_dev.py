@@ -159,6 +159,9 @@ class PreviewHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def refuse_request(self, request):
+        return self.respond(403)
+
     def dispatch(self):
         try:
             require(
@@ -181,8 +184,9 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 client=self.client_address,
                 server=self.listener,
             )
-            if not self.request_admitted(Request(scope)):
-                return self.respond(403)
+            request = Request(scope)
+            if not self.request_admitted(request):
+                return self.refuse_request(request)
             lengths = self.headers.get_all("Content-Length", [])
             require(
                 len(lengths) <= 1 and "Transfer-Encoding" not in self.headers,

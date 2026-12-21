@@ -43,6 +43,7 @@ from market_data_foundation.domain_contracts.market_universe import (
     canonical_bytes,
     content_id,
 )
+from market_data_foundation.runtime.release_resources import release_root
 
 from .market_dataset_codec import dumps, loads
 from .market_dataset_garage import RUN
@@ -51,9 +52,7 @@ from .postgres_runtime_config import DEFAULT_RUNTIME_PATH, load_pg_config
 SCHEMA = "mdf_market_dataset_dev_r1"
 SCHEMA_REVISION = "market.dataset.physical.r1"
 BINDING = "mdf.market.dataset.dev.r1"
-DDL_PATH = (
-    Path(__file__).resolve().parents[3] / "db/market_dataset/001_market_dataset.sql"
-)
+DDL_PATH = release_root() / "db/market_dataset/001_market_dataset.sql"
 LOCK_ID = 7163301503
 
 

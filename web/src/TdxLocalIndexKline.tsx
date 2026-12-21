@@ -15,6 +15,7 @@ import {
   beijingInputToIso,
   beijingInstantKey,
   formatBeijingTime,
+  toBeijingIso,
 } from "./beijingTime";
 import type { FamilyProps, RuntimeAssetReader } from "./RuntimeFamily";
 import { useVisiblePolling } from "./useVisiblePolling";
@@ -238,18 +239,25 @@ function validDate(date: string) {
   );
 }
 
-function Query({ transport, generation }: FamilyProps) {
-  const [period, setPeriod] = useState<Period>("1d");
+function Query({ transport, generation, route }: FamilyProps) {
+  const [period, setPeriod] = useState<Period>(
+    route.fields.get("period") === "1w" ? "1w" : "1d",
+  );
   const [mode, setMode] = useState<Mode>("range");
-  const [weeklySource, setWeeklySource] = useState<WeeklySource>("auto");
+  const [weeklySource, setWeeklySource] = useState<WeeklySource>(
+    route.fields.get("weekly_source") === "native" ? "native" : "auto",
+  );
   const [search, setSearch] = useState("");
   const [searched, setSearched] = useState("");
   const [selected, setSelected] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [session, setSession] = useState("");
-  const [history, setHistory] = useState(false);
-  const [cutoff, setCutoff] = useState("");
+  const routeTime = route.fields.get("as_of") ?? "";
+  const [history, setHistory] = useState(Boolean(routeTime));
+  const [cutoff, setCutoff] = useState(
+    toBeijingIso(routeTime).replace(/\+08:00$/, ""),
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Result | null>(null);
@@ -301,7 +309,7 @@ function Query({ transport, generation }: FamilyProps) {
     setPublication(params, choices);
   }
   if (asOf) params.set("as_of", asOf);
-  if (period === "1w" && !crossSection && weeklySource === "native") {
+  if (period === "1w" && weeklySource === "native") {
     params.set("weekly_source", "native");
   }
   if (mode === "range") {
@@ -570,9 +578,23 @@ function Help() {
   );
 }
 
+function RouteQuery(props: FamilyProps) {
+  const version = props.route.fields.get("version");
+  if (version !== null)
+    return (
+      <p role="alert">
+        这个指数 K 线链接包含旧版固定参数 <code>version={version}</code>，
+        无法确认它指行情来源版本还是指数目录版本，未执行查询。
+        如果确认不需要固定版本，可从链接中只移除 <code>version</code> 后重开。
+      </p>
+    );
+  return <Query key={props.route.fields.get("as_of") ?? ""} {...props} />;
+}
+
 export const TDX_LOCAL_INDEX_KLINE_READER: RuntimeAssetReader = {
   asset: { identity: "mdf.market.tdx.index.daily.native", revision: "r1" },
   title,
-  Query,
+  historyCutoff: true,
+  Query: RouteQuery,
   ApiHelp: Help,
 };
